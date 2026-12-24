@@ -69,9 +69,17 @@ def embed(payload: EmbedRequest) -> dict:
 
 @app.post("/train")
 def train(payload: TrainRequest) -> dict:
+    """Fit a collection autoencoder on the supplied 1500-d vectors.
+
+    Training uses reconstruction loss. After the loss is recorded the decoder
+    is discarded and only the encoder is written to disk, matching the README.
+    This HTTP path does not touch MariaDB; ``python -m corpusfit.fit`` reads
+    ``chunks.vector_1500`` and writes ``chunks.vector_256``.
+    """
     matrix = _as_matrix(payload.vectors)
     model = Autoencoder()
     loss = model.train(matrix)
+    model.discard_decoder()
     path = encoder_path(ENCODER_DIR, payload.collection_id)
     model.save_encoder(path)
     return {
@@ -84,6 +92,7 @@ def train(payload: TrainRequest) -> dict:
 
 @app.post("/project")
 def project(payload: ProjectRequest) -> dict:
+    """Project 1500-d vectors through a previously saved collection encoder."""
     matrix = _as_matrix(payload.vectors)
     path = encoder_path(ENCODER_DIR, payload.collection_id)
     try:

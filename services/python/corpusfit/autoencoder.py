@@ -1,4 +1,24 @@
-"""Bottleneck autoencoder: 1500 → 1024 → 512 → 256 → 512 → 1024 → 1500."""
+"""Bottleneck autoencoder that maps 1500-d chunk embeddings onto a 256-d manifold.
+
+Architecture (README):
+
+    encoder:  1500 → 1024 → 512 → 256
+    decoder:   256 →  512 → 1024 → 1500   (used only while training)
+
+Training minimises reconstruction loss: the mean squared error between each
+original 1500-d vector and the vector the decoder rebuilds from the 256-d
+bottleneck. After training the decoder is discarded. Only the encoder is kept,
+and that encoder is what later projects stored chunk vectors (and, at query
+time, question vectors) onto the 256-d nonlinear manifold.
+
+The hidden layers use ReLU, so the map from 1500-d to 256-d is nonlinear.
+A linear projection of the same rank would be ordinary PCA; the extra hidden
+layers let nearby document embeddings stay nearby even when the collection
+does not lie on a flat subspace.
+
+This module is NumPy-only so a user collection can be fitted on CPU without
+a deep-learning framework.
+"""
 
 from __future__ import annotations
 
@@ -10,31 +30,93 @@ from corpusfit import EMBEDDING_DIM, HIDDEN_DIMS, MANIFOLD_DIM
 
 
 def _relu(x: np.ndarray) -> np.ndarray:
+    """Rectified linear unit: keep positive values, zero the rest.
+
+    ReLU is the nonlinearity that makes the bottleneck a manifold rather than
+    a linear subspace. It is applied after every layer except the final
+    reconstruction layer, which must be free to reproduce signed embedding
+    coordinates.
+    """
     return np.maximum(x, 0.0)
 
 
 def _relu_grad(x: np.ndarray) -> np.ndarray:
+    """Derivative of ReLU with respect to its pre-activation.
+
+    The gradient is 1 where the pre-activation was positive and 0 otherwise.
+    Backpropagation multiplies the incoming gradient by this mask.
+    """
     return (x > 0).astype(x.dtype)
 
 
 class Autoencoder:
+    """Feed-forward bottleneck autoencoder for one collection's embeddings.
+
+    Layer widths are fixed by the package constants:
+
+        1500 → 1024 → 512 → 256 → 512 → 1024 → 1500
+
+    ``bottleneck_index`` is 3, meaning the first three weight matrices are
+    the encoder (they produce the 256-d code) and the remaining three are
+    the decoder (they rebuild 1500-d from that code).
+    """
+
     def __init__(self, rng: np.random.Generator | None = None) -> None:
+        # A fixed default seed keeps skeleton /train runs reproducible. Callers
+        # that want a different initialisation can pass their own generator.
         rng = rng or np.random.default_rng(0)
+
+        # Full stack used during training. After discard_decoder() only the
+        # first three layers remain meaningful.
         dims = [EMBEDDING_DIM, *HIDDEN_DIMS, MANIFOLD_DIM, *reversed(HIDDEN_DIMS), EMBEDDING_DIM]
-        self.weights: list[np.ndarray] = []
-        self.biases: list[np.ndarray] = []
+        self.weights: list[np.ndarray | None] = []
+        self.biases: list[np.ndarray | None] = []
         for fan_in, fan_out in zip(dims, dims[1:]):
+            # He initialisation: variance 2/fan_in is the usual choice when the
+            # following activation is ReLU, and it also works for the linear
+            # output layer at this scale.
             scale = np.sqrt(2.0 / fan_in)
             self.weights.append(rng.normal(0.0, scale, size=(fan_in, fan_out)))
             self.biases.append(np.zeros(fan_out, dtype=np.float64))
-        self.bottleneck_index = 3  # after 1500→1024→512→256
+
+        # Encoder layers are indices 0, 1, 2. Index 3 is the first decoder layer.
+        self.bottleneck_index = 3
+        self.decoder_discarded = False
+
+    def _require_decoder(self) -> None:
+        """Refuse reconstruction after the decoder weights have been dropped."""
+        if self.decoder_discarded:
+            raise RuntimeError(
+                "decoder was discarded after training; only encode() is available"
+            )
+
+    def _layer(self, index: int) -> tuple[np.ndarray, np.ndarray]:
+        """Return one weight matrix and bias, or raise if that layer is gone."""
+        weight = self.weights[index]
+        bias = self.biases[index]
+        if weight is None or bias is None:
+            raise RuntimeError(f"layer {index} is no longer available")
+        return weight, bias
 
     def _forward(self, x: np.ndarray) -> tuple[list[np.ndarray], list[np.ndarray]]:
+        """Run the full autoencoder and keep every activation for backprop.
+
+        Returns ``(activations, preacts)``:
+
+        - ``activations[0]`` is the input batch.
+        - ``activations[i+1]`` is the output of layer ``i``.
+        - ``preacts[i]`` is the affine result ``hidden @ W + b`` before ReLU.
+
+        Hidden layers (including the 256-d bottleneck) apply ReLU. The last
+        layer is linear so the reconstruction can match the original embedding.
+        """
+        self._require_decoder()
         activations = [x]
         preacts: list[np.ndarray] = []
         hidden = x
         last = len(self.weights) - 1
-        for i, (weight, bias) in enumerate(zip(self.weights, self.biases)):
+        for i in range(len(self.weights)):
+            weight, bias = self._layer(i)
             z = hidden @ weight + bias
             preacts.append(z)
             hidden = z if i == last else _relu(z)
@@ -42,14 +124,38 @@ class Autoencoder:
         return activations, preacts
 
     def encode(self, x: np.ndarray) -> np.ndarray:
-        hidden = x
+        """Project 1500-d rows onto the 256-d nonlinear manifold.
+
+        Only the encoder layers run. This is the operation used after training
+        to fill ``chunks.vector_256`` and, later, to project a question vector.
+        ReLU is applied at the bottleneck, so every stored 256-d coordinate is
+        non-negative.
+        """
+        if x.ndim == 1:
+            x = x.reshape(1, -1)
+        if x.ndim != 2 or x.shape[1] != EMBEDDING_DIM:
+            raise ValueError(f"expected vectors of shape (N, {EMBEDDING_DIM})")
+        hidden = np.asarray(x, dtype=np.float64)
         for i in range(self.bottleneck_index):
-            hidden = _relu(hidden @ self.weights[i] + self.biases[i])
+            weight, bias = self._layer(i)
+            hidden = _relu(hidden @ weight + bias)
+        if hidden.shape[1] != MANIFOLD_DIM:
+            raise RuntimeError("encoder output is not 256-dimensional")
         return hidden
 
     def reconstruct(self, x: np.ndarray) -> np.ndarray:
+        """Encode then decode. Available only while the decoder is still present."""
         activations, _ = self._forward(x)
         return activations[-1]
+
+    def reconstruction_loss(self, vectors: np.ndarray) -> float:
+        """Mean squared reconstruction error over ``vectors``.
+
+        This is the training objective. It can be measured before the decoder
+        is discarded, which is useful for tests and for logging.
+        """
+        recon = self.reconstruct(vectors)
+        return float(np.mean((recon - vectors) ** 2))
 
     def train(
         self,
@@ -58,46 +164,107 @@ class Autoencoder:
         lr: float = 1e-3,
         batch_size: int = 32,
     ) -> float:
+        """Fit encoder and decoder to ``vectors`` with reconstruction loss.
+
+        ``vectors`` must have shape ``(N, 1500)``. Each epoch shuffles the
+        rows, walks them in mini-batches, and takes a gradient step on the
+        mean squared error between the reconstruction and the original batch.
+
+        Returns the mean reconstruction loss of the last epoch. The decoder
+        is still present when this method returns; the collection fitter
+        discards it immediately afterwards.
+        """
+        self._require_decoder()
         if vectors.ndim != 2 or vectors.shape[1] != EMBEDDING_DIM:
             raise ValueError(f"expected vectors of shape (N, {EMBEDDING_DIM})")
         n = vectors.shape[0]
         if n == 0:
             raise ValueError("no vectors to train on")
+        if epochs < 1:
+            raise ValueError("epochs must be at least 1")
+        if batch_size < 1:
+            raise ValueError("batch_size must be at least 1")
+
+        data = np.asarray(vectors, dtype=np.float64)
+        if not np.all(np.isfinite(data)):
+            raise ValueError("training vectors must be finite")
+        # Shuffle seed is independent of the weight-initialisation seed so a
+        # reloaded encoder and a freshly trained one stay comparable in tests.
         rng = np.random.default_rng(1)
         last_loss = 0.0
         for _ in range(epochs):
             order = rng.permutation(n)
             epoch_loss = 0.0
             for start in range(0, n, batch_size):
-                batch = vectors[order[start : start + batch_size]]
+                batch = data[order[start : start + batch_size]]
                 activations, preacts = self._forward(batch)
                 recon = activations[-1]
+
+                # Reconstruction loss for this batch: mean of squared residuals.
                 error = recon - batch
                 epoch_loss += float(np.mean(error ** 2)) * batch.shape[0]
+
+                # d/d(recon) of mean((recon - batch)^2) = 2/B * (recon - batch).
                 grad = (2.0 / batch.shape[0]) * error
+
+                # Backpropagate from the output layer toward the input.
                 for i in reversed(range(len(self.weights))):
+                    weight, _bias = self._layer(i)
+                    # Gradient of a linear layer y = xW + b.
                     dw = activations[i].T @ grad
                     db = grad.sum(axis=0)
                     if i > 0:
-                        grad = (grad @ self.weights[i].T) * _relu_grad(preacts[i - 1])
-                    self.weights[i] -= lr * dw
-                    self.biases[i] -= lr * db
+                        # Push the gradient through this layer, then through
+                        # the ReLU that produced the previous activation.
+                        grad = (grad @ weight.T) * _relu_grad(preacts[i - 1])
+                    self.weights[i] = weight - lr * dw
+                    bias = self.biases[i]
+                    assert bias is not None
+                    self.biases[i] = bias - lr * db
             last_loss = epoch_loss / n
         return last_loss
 
+    def discard_decoder(self) -> None:
+        """Drop decoder weights so only the encoder remains.
+
+        README: the encoder is retained and the decoder is discarded after
+        training. Query-time projection never needs to reconstruct 1500-d
+        vectors; re-ranking uses the original ``vector_1500`` values instead.
+        """
+        for i in range(self.bottleneck_index, len(self.weights)):
+            self.weights[i] = None
+            self.biases[i] = None
+        self.decoder_discarded = True
+
     def save_encoder(self, path: Path) -> None:
+        """Write only the encoder weights to ``path`` (a ``.npz`` file).
+
+        Decoder matrices are omitted even if they have not been discarded yet,
+        so a saved file cannot be used to reconstruct embeddings.
+        """
+        path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {}
+        payload: dict[str, np.ndarray] = {}
         for i in range(self.bottleneck_index):
-            payload[f"w{i}"] = self.weights[i]
-            payload[f"b{i}"] = self.biases[i]
+            weight, bias = self._layer(i)
+            payload[f"w{i}"] = weight
+            payload[f"b{i}"] = bias
         np.savez(path, **payload)
 
     @classmethod
     def load_encoder(cls, path: Path) -> "Autoencoder":
+        """Rebuild an encoder-only model from a file written by ``save_encoder``.
+
+        A fresh autoencoder is allocated so the layer shapes match, then the
+        three encoder matrices are overwritten from disk and the decoder is
+        discarded. The returned object can ``encode`` but cannot ``reconstruct``.
+        """
         model = cls()
-        data = np.load(path)
-        for i in range(model.bottleneck_index):
-            model.weights[i] = data[f"w{i}"]
-            model.biases[i] = data[f"b{i}"]
+        # Copy arrays out of the archive so Windows can delete the file after
+        # the context manager closes the zip handle.
+        with np.load(path) as data:
+            for i in range(model.bottleneck_index):
+                model.weights[i] = np.array(data[f"w{i}"], copy=True)
+                model.biases[i] = np.array(data[f"b{i}"], copy=True)
+        model.discard_decoder()
         return model
