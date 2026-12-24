@@ -40,6 +40,11 @@ export function totalPages(pages: number[]): number {
   return pages.reduce((sum, value) => sum + value, 0);
 }
 
+/** Pages already trained plus pages from documents added afterwards. */
+export function combinedPageTotal(trainedPages: number, addedPages: number): number {
+  return trainedPages + addedPages;
+}
+
 export function isOverPageLimit(total: number, limit = PAGE_LIMIT): boolean {
   return total > limit;
 }

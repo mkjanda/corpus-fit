@@ -15,6 +15,7 @@ from corpusfit.pages import (  # noqa: E402
     CHARS_PER_PAGE,
     PAGE_LIMIT,
     PageLimitError,
+    enforce_combined_page_limit,
     enforce_page_limit,
     estimate_pages_from_text,
     measure_file,
@@ -40,6 +41,12 @@ class PageCountTests(unittest.TestCase):
         enforce_page_limit(PAGE_LIMIT)
         with self.assertRaises(PageLimitError):
             enforce_page_limit(PAGE_LIMIT + 1)
+
+    def test_combined_limit_includes_trained_pages(self) -> None:
+        self.assertEqual(enforce_combined_page_limit(48, 2), 50)
+        with self.assertRaises(PageLimitError) as raised:
+            enforce_combined_page_limit(48, 3)
+        self.assertIn("already trained", str(raised.exception))
 
 
 if __name__ == "__main__":

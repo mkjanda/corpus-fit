@@ -1,0 +1,88 @@
+import { NextResponse } from "next/server";
+import { pythonFetch } from "@/lib/python-service";
+import {
+  SESSION_COOKIE,
+  newSessionToken,
+  readSessionId,
+  sessionCookieOptions,
+} from "@/lib/session";
+
+export const runtime = "nodejs";
+export const maxDuration = 300;
+
+export async function POST(request: Request) {
+  const existing = await readSessionId();
+  const sessionId = existing || newSessionToken();
+  const form = await request.formData();
+  const files = form.getAll("files").filter((item): item is File => item instanceof File);
+  const corpusId = Number(form.get("corpusId"));
+  if (!Number.isInteger(corpusId) || corpusId < 1) {
+    return NextResponse.json(
+      { error: "Train a collection before adding documents." },
+      { status: 400 },
+    );
+  }
+  if (files.length === 0) {
+    return NextResponse.json(
+      { error: "Upload at least one new document before incremental training." },
+      { status: 400 },
+    );
+  }
+
+  const outbound = new FormData();
+  outbound.append("session_id", sessionId);
+  outbound.append("corpus_id", String(corpusId));
+  for (const file of files) {
+    outbound.append("files", file, file.name);
+  }
+
+  let pythonResponse: Response;
+  try {
+    pythonResponse = await pythonFetch("/collections/increment", {
+      method: "POST",
+      body: outbound,
+    });
+  } catch (error) {
+    const response = NextResponse.json(
+      {
+        error:
+          error instanceof Error
+            ? `Python service is not reachable: ${error.message}`
+            : "Python service is not reachable. Start it to train a collection.",
+      },
+      { status: 503 },
+    );
+    if (!existing) {
+      response.cookies.set(SESSION_COOKIE, sessionId, sessionCookieOptions());
+    }
+    return response;
+  }
+
+  if (!pythonResponse.ok || !pythonResponse.body) {
+    const payload = await pythonResponse.json().catch(() => ({}));
+    const response = NextResponse.json(
+      {
+        error:
+          (payload as { detail?: string }).detail ||
+          `Incremental training failed with HTTP ${pythonResponse.status}.`,
+      },
+      { status: pythonResponse.status || 502 },
+    );
+    if (!existing) {
+      response.cookies.set(SESSION_COOKIE, sessionId, sessionCookieOptions());
+    }
+    return response;
+  }
+
+  const response = new NextResponse(pythonResponse.body, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/x-ndjson; charset=utf-8",
+      "Cache-Control": "no-store",
+    },
+  });
+  if (!existing) {
+    response.cookies.set(SESSION_COOKIE, sessionId, sessionCookieOptions());
+  }
+  return response;
+}

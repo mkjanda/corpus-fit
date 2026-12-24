@@ -27,6 +27,12 @@ def encoder_path(root: Path, collection_id: str) -> Path:
     return Path(root) / f"{safe}.npz"
 
 
+def checkpoint_path(root: Path, collection_id: str) -> Path:
+    """Return the trainable checkpoint path that sits beside the encoder file."""
+    encoder = encoder_path(root, collection_id)
+    return encoder.with_name(f"{encoder.stem}.train.npz")
+
+
 def project_vectors(encoder_file: Path, vectors: np.ndarray) -> np.ndarray:
     """Load a saved encoder and map ``vectors`` from 1500-d to 256-d.
 
