@@ -13,9 +13,10 @@ The 1911 Britannica encoder is trained offline and shipped with the system. User
 - Incremental addition to an existing user collection triggers a retrain of that collection only
 - Two-stage retrieval: 256-dimensional manifold search followed by 1500-dimensional re-ranking
 - Passage preview with highlighted spans that contributed to the answer
-- On-screen activity log with selectable verbosity and color-coded stages
+- On-screen developer log with selectable verbosity (`error`, `warn`, `info`, `debug`) and color-coded levels
 - Lightweight identity via long-lived httpOnly cookie (optional display name or PIN)
 - 20 questions per day per user
+- 50 pages of uploaded documents per collection
 
 ## Architecture
 
@@ -37,9 +38,17 @@ The autoencoder is a small feed-forward network (1500 → 1024 → 512 → 256) 
 
 Reduced vectors and original embeddings are both stored. At query time the 256-d index supplies candidates; the original 1500-d vectors re-rank them before the passages are sent to the language model.
 
+## Web page
+
+The home page is the training and question interface. Upload PDF, Word, Markdown, or text files with the file button or drag-and-drop area, remove files, then train. After a successful train, ask questions against that collection.
+
+PDF page counts are read from the file. Word, Markdown, and plain text do not carry a reliable printed page count, so those files are estimated at 3,000 characters per page. The page and the train endpoint both enforce a 50-page collection limit.
+
+Each browser session may ask 20 questions per UTC day. The count is stored on the server under `var/question-quota.json`, keyed by the session cookie, and mirrored in `localStorage` so a reload keeps the same remaining count.
+
 ## On-screen log
 
-The interface includes an activity log that records ingestion, embedding, training, projection, and retrieval steps. Verbosity is selectable (minimal / normal / debug). Entries are color-coded by stage so the pipeline is visible without requiring the user to read source. The log is intended to make the system’s behavior inspectable in a résumé setting.
+The interface includes a developer log that records uploads, removals, page-limit checks, training progress, retrieval steps, question counts, timings, and errors. Verbosity is selectable (`error`, `warn`, `info`, `debug`). Choosing a level shows that level and every stricter one. Entries are color-coded by level.
 
 ## Stack
 
@@ -70,6 +79,12 @@ npm run dev
 ```
 
 The web app listens on http://localhost:3000.
+
+```
+npm test
+```
+
+The unit tests cover the 50-page estimate, the 20-question daily cap, and log verbosity filtering. They do not need MariaDB.
 
 Python service (from `services/python`):
 

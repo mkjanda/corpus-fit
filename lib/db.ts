@@ -29,6 +29,23 @@ export async function withConnection<T>(
   }
 }
 
+export async function pingDatabase(): Promise<{ reachable: boolean; detail: string }> {
+  if (!isDatabaseConfigured()) {
+    return { reachable: false, detail: "DATABASE_URL is not set" };
+  }
+  try {
+    await withConnection(async (conn) => {
+      await conn.query("SELECT 1");
+    });
+    return { reachable: true, detail: "ok" };
+  } catch (error) {
+    return {
+      reachable: false,
+      detail: error instanceof Error ? error.message : "database unreachable",
+    };
+  }
+}
+
 /** Lists corpora for a session. Returns [] when the database is not configured. */
 export async function listCorporaForSession(
   sessionId: string,

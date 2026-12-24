@@ -178,6 +178,7 @@ def fit_corpus(
     lr: float = DEFAULT_LR,
     batch_size: int = DEFAULT_BATCH_SIZE,
     encoder_root: Path | None = None,
+    on_progress=None,
 ) -> FitResult:
     """Train, project, and store 256-d vectors for one corpus.
 
@@ -189,16 +190,57 @@ def fit_corpus(
     conn = connection or connect()
     try:
         chunk_ids, vectors = load_chunk_vectors(conn, corpus_id)
+        if on_progress is not None:
+            on_progress(
+                {
+                    "stage": "train",
+                    "message": (
+                        f"Loaded {len(chunk_ids)} chunk vectors "
+                        f"({EMBEDDING_DIM}-d) for corpus {corpus_id}."
+                    ),
+                }
+            )
         model = Autoencoder()
+
+        def _on_epoch(epoch: int, total: int, loss: float) -> None:
+            if on_progress is None:
+                return
+            on_progress(
+                {
+                    "stage": "train",
+                    "epoch": epoch,
+                    "epochs": total,
+                    "loss": loss,
+                    "message": (
+                        f"Training epoch {epoch}/{total}: "
+                        f"reconstruction loss {loss:.6f}."
+                    ),
+                }
+            )
+
         # Reconstruction loss: decoder rebuilds 1500-d from the 256-d code.
         loss = model.train(
-            vectors, epochs=epochs, lr=lr, batch_size=batch_size
+            vectors,
+            epochs=epochs,
+            lr=lr,
+            batch_size=batch_size,
+            on_epoch=_on_epoch,
         )
         # README: keep the encoder, discard the decoder after training.
         model.discard_decoder()
         root = Path(encoder_root) if encoder_root is not None else encoder_dir()
         path = encoder_path(root, str(corpus_id))
         model.save_encoder(path)
+        if on_progress is not None:
+            on_progress(
+                {
+                    "stage": "project",
+                    "message": (
+                        f"Decoder discarded. Projecting {len(chunk_ids)} "
+                        f"chunks onto the {MANIFOLD_DIM}-d manifold."
+                    ),
+                }
+            )
         projected = model.encode(vectors)
         write_vector_256(conn, chunk_ids, projected)
         conn.commit()

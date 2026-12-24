@@ -22,6 +22,7 @@ a deep-learning framework.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -163,6 +164,7 @@ class Autoencoder:
         epochs: int = 25,
         lr: float = 1e-3,
         batch_size: int = 32,
+        on_epoch: Callable[[int, int, float], None] | None = None,
     ) -> float:
         """Fit encoder and decoder to ``vectors`` with reconstruction loss.
 
@@ -192,7 +194,7 @@ class Autoencoder:
         # reloaded encoder and a freshly trained one stay comparable in tests.
         rng = np.random.default_rng(1)
         last_loss = 0.0
-        for _ in range(epochs):
+        for epoch in range(1, epochs + 1):
             order = rng.permutation(n)
             epoch_loss = 0.0
             for start in range(0, n, batch_size):
@@ -222,6 +224,8 @@ class Autoencoder:
                     assert bias is not None
                     self.biases[i] = bias - lr * db
             last_loss = epoch_loss / n
+            if on_epoch is not None:
+                on_epoch(epoch, epochs, last_loss)
         return last_loss
 
     def discard_decoder(self) -> None:
