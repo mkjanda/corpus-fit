@@ -74,9 +74,7 @@ No accounts. A long random token is stored in an httpOnly cookie on first use an
 
 ## Status
 
-Résumé project. User-collection training, incremental training, retrieval, and the training page are implemented on this branch. The Britannica encoder and index, third-party language-model answers, and URL collection builds are not included.
-
-The synthetic known-item evaluator is not on this branch. It lives only on pull request #10 and was not copied here.
+Résumé project. User-collection training, incremental training, retrieval, the training page, and the synthetic known-item evaluator are implemented on this branch. The Britannica encoder and index, third-party language-model answers, and URL collection builds are not included.
 
 ## Setup
 
