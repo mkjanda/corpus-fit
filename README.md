@@ -55,3 +55,29 @@ No accounts. A long random token is stored in an httpOnly cookie on first use an
 ## Status
 
 Résumé project. The Britannica encoder and index are pre-built. User-collection training, retrieval, and the web interface are under construction.
+
+## Setup
+
+This repository is a runnable skeleton. Britannica encoder weights, the Britannica index, and model credentials are not included.
+
+Copy `.env.example` to `.env.local` and fill in local values. Do not commit secrets. Apply `db_schema/schema.sql` to MariaDB when a database is available.
+
+Next.js (from the repository root):
+
+```
+npm install
+npm run dev
+```
+
+The web app listens on http://localhost:3000.
+
+Python service (from `services/python`):
+
+```
+python -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+python -m corpusfit
+```
+
+On Unix, activate with `source .venv/bin/activate`. The service listens on http://127.0.0.1:8000 and exposes `/health`, `/embed`, `/train`, and `/project`. Until a third-party embedding model is configured, `/embed` returns deterministic stub vectors for local pipeline checks.

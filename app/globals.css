@@ -1,0 +1,152 @@
+:root {
+  --bg: #f4efe6;
+  --ink: #1c1915;
+  --muted: #5c564c;
+  --panel: #fffdf8;
+  --line: #d7cfc0;
+  --accent: #7a2e1f;
+  --ingest: #3d5a40;
+  --embed: #2f4d6e;
+  --train: #6b4c2a;
+  --project: #5a3d6e;
+  --retrieve: #7a2e1f;
+  --debug: #4a453d;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: Georgia, "Times New Roman", serif;
+}
+
+main {
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 2rem 1.25rem 3rem;
+}
+
+h1 {
+  font-size: 2rem;
+  margin: 0 0 0.35rem;
+}
+
+.lede {
+  color: var(--muted);
+  margin: 0 0 1.5rem;
+  line-height: 1.45;
+}
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 1rem 1.1rem;
+  margin-bottom: 1rem;
+}
+
+label {
+  display: block;
+  font-size: 0.9rem;
+  margin-bottom: 0.35rem;
+}
+
+select,
+textarea,
+input,
+button {
+  font: inherit;
+}
+
+textarea,
+select,
+input[type="text"],
+input[type="password"] {
+  width: 100%;
+  padding: 0.55rem 0.65rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: #fff;
+}
+
+textarea {
+  min-height: 5.5rem;
+  resize: vertical;
+}
+
+.row {
+  display: flex;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+  align-items: end;
+  margin-top: 0.75rem;
+}
+
+.row > div {
+  flex: 1 1 180px;
+}
+
+button {
+  background: var(--accent);
+  color: #fff;
+  border: 0;
+  border-radius: 6px;
+  padding: 0.55rem 1rem;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.answer {
+  white-space: pre-wrap;
+  line-height: 1.5;
+}
+
+.status {
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+
+.log-toolbar {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.75rem;
+  align-items: center;
+  margin-bottom: 0.6rem;
+}
+
+.log {
+  max-height: 280px;
+  overflow: auto;
+  font-family: Consolas, "Courier New", monospace;
+  font-size: 0.82rem;
+  background: #1c1915;
+  color: #f4efe6;
+  border-radius: 6px;
+  padding: 0.7rem;
+}
+
+.log-entry {
+  margin: 0 0 0.35rem;
+}
+
+.log-entry.ingest { color: #9dcea3; }
+.log-entry.embed { color: #9bb8d9; }
+.log-entry.train { color: #e0c08a; }
+.log-entry.project { color: #cbb3e0; }
+.log-entry.retrieve { color: #e3a394; }
+.log-entry.debug { color: #b9b3a8; }
+
+footer.note {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
