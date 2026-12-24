@@ -89,3 +89,12 @@ python -m corpusfit.ingest path\to\document.md
 ```
 
 Each document starts a new corpus. `chunks.metadata` stores the chunk start offset in the cleaned Markdown.
+
+Train a collection autoencoder on `chunks.vector_1500`, project the rows onto the 256-d manifold, and write `chunks.vector_256`:
+
+```
+python -m corpusfit.fit
+python -m corpusfit.fit --corpus-id 1
+```
+
+The network is 1500 → 1024 → 512 → 256 and is trained with reconstruction loss. The encoder is saved under `services/python/var/encoders`; the decoder is discarded after training. Each corpus is fitted on its own embeddings only.
