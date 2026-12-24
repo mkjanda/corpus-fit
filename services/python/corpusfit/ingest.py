@@ -17,7 +17,7 @@ from typing import Sequence
 from urllib.parse import unquote, urlparse
 
 from corpusfit.chunk import DEFAULT_MAX_CHARS, MarkdownChunk, chunk_markdown
-from corpusfit.qwen_embed import EmbeddingError, embed_texts
+from corpusfit.qwen_embed import EmbeddingError, embed_texts, qwen_reachable
 
 _SERVICE_ROOT = Path(__file__).resolve().parents[1]
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -66,15 +66,32 @@ def ingest_markdown(
     *,
     max_chars: int = DEFAULT_MAX_CHARS,
     connection=None,
+    corpus_id: int | None = None,
+    session_id: str | None = None,
+    embed_fn=None,
 ) -> IngestResult:
-    """Chunk, embed, and insert one cleaned Markdown document."""
+    """Chunk, embed, and insert one cleaned Markdown document.
+
+    CLI ingest still starts a new corpus and leaves ``session_id`` blank.
+    The web pipeline passes ``session_id`` and may append later files to the
+    same ``corpus_id``.
+    """
     cleaned = _normalize_newlines(markdown)
     chunks = chunk_markdown(cleaned, max_chars=max_chars)
-    vectors = embed_texts([chunk.body for chunk in chunks]) if chunks else []
+    embedder = embed_fn or embed_texts
+    vectors = embedder([chunk.body for chunk in chunks]) if chunks else []
     owns_connection = connection is None
     conn = connection or connect()
     try:
-        result = _insert_document(conn, filename, cleaned, chunks, vectors)
+        result = _insert_document(
+            conn,
+            filename,
+            cleaned,
+            chunks,
+            vectors,
+            corpus_id=corpus_id,
+            session_id=session_id,
+        )
         conn.commit()
         return result
     except Exception:
@@ -157,15 +174,74 @@ def database_url() -> str:
     return _DEFAULT_DATABASE_URL
 
 
-def _insert_document(conn, filename: str, markdown: str, chunks: Sequence[MarkdownChunk], vectors: Sequence[Sequence[float]]) -> IngestResult:
+def pipeline_embed_texts(texts: Sequence[str]) -> tuple[list[list[float]], bool]:
+    """Embed collection chunks with local Qwen, or stub vectors if Qwen is down.
+
+    The CLI still calls ``qwen_embed.embed_texts`` directly. The web train path
+    uses this helper so a missing local model is logged and the rest of the
+    pipeline can still run for a résumé check. Stub vectors are not Qwen
+    embeddings.
+    """
+    if not texts:
+        return [], False
+    # Match retrieve.normalize_question so a trailing newline on the last
+    # document chunk does not produce a different stub hash than the question.
+    cleaned = [
+        str(text).replace("\r\n", "\n").replace("\r", "\n").strip() for text in texts
+    ]
+    if qwen_reachable():
+        return embed_texts(cleaned), False
+    from corpusfit.embed import embed_texts as stub_embed
+
+    matrix, stub = stub_embed(cleaned)
+    return matrix.tolist(), stub
+
+
+def corpus_session_id(conn, corpus_id: int) -> str | None:
+    """Return the session token stored on ``corpus_id``, or None."""
+    mark = _param(conn)
+    with conn.cursor() as cursor:
+        cursor.execute(
+            f"SELECT session_id FROM corpus WHERE id = {mark}",
+            (corpus_id,),
+        )
+        row = cursor.fetchone()
+    if not row:
+        raise IngestError(f"corpus {corpus_id} was not found")
+    value = row[0]
+    return None if value is None else str(value)
+
+
+def _insert_document(
+    conn,
+    filename: str,
+    markdown: str,
+    chunks: Sequence[MarkdownChunk],
+    vectors: Sequence[Sequence[float]],
+    *,
+    corpus_id: int | None = None,
+    session_id: str | None = None,
+) -> IngestResult:
     if len(chunks) != len(vectors):
         raise IngestError("chunk and embedding counts do not match")
     mark = _param(conn)
     with conn.cursor() as cursor:
-        cursor.execute(
-            "INSERT INTO corpus (session_id, last_access) VALUES (NULL, NOW())"
-        )
-        corpus_id = int(cursor.lastrowid)
+        if corpus_id is None:
+            if session_id is None:
+                cursor.execute(
+                    "INSERT INTO corpus (session_id, last_access) VALUES (NULL, NOW())"
+                )
+            else:
+                cursor.execute(
+                    f"INSERT INTO corpus (session_id, last_access) VALUES ({mark}, NOW())",
+                    (session_id,),
+                )
+            corpus_id = int(cursor.lastrowid)
+        else:
+            cursor.execute(
+                f"UPDATE corpus SET last_access = NOW() WHERE id = {mark}",
+                (corpus_id,),
+            )
         cursor.execute(
             f"INSERT INTO documents (filename, corpus_id, markdown) VALUES ({mark}, {mark}, {mark})",
             (filename, corpus_id, markdown),
