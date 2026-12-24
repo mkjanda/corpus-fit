@@ -22,6 +22,7 @@ a deep-learning framework.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -163,6 +164,7 @@ class Autoencoder:
         epochs: int = 25,
         lr: float = 1e-3,
         batch_size: int = 32,
+        on_epoch: Callable[[int, int, float], None] | None = None,
     ) -> float:
         """Fit encoder and decoder to ``vectors`` with reconstruction loss.
 
@@ -192,7 +194,7 @@ class Autoencoder:
         # reloaded encoder and a freshly trained one stay comparable in tests.
         rng = np.random.default_rng(1)
         last_loss = 0.0
-        for _ in range(epochs):
+        for epoch in range(1, epochs + 1):
             order = rng.permutation(n)
             epoch_loss = 0.0
             for start in range(0, n, batch_size):
@@ -222,6 +224,8 @@ class Autoencoder:
                     assert bias is not None
                     self.biases[i] = bias - lr * db
             last_loss = epoch_loss / n
+            if on_epoch is not None:
+                on_epoch(epoch, epochs, last_loss)
         return last_loss
 
     def discard_decoder(self) -> None:
@@ -268,3 +272,39 @@ class Autoencoder:
                 model.biases[i] = np.array(data[f"b{i}"], copy=True)
         model.discard_decoder()
         return model
+
+    def save_checkpoint(self, path: Path) -> None:
+        """Write encoder and decoder weights so later fine-tuning can resume.
+
+        Query-time retrieval still loads only the encoder file. The checkpoint
+        exists so an incremental train can continue from the same weights
+        instead of fitting a new autoencoder from scratch.
+        """
+        self._require_decoder()
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload: dict[str, np.ndarray] = {}
+        for i in range(len(self.weights)):
+            weight, bias = self._layer(i)
+            payload[f"w{i}"] = weight
+            payload[f"b{i}"] = bias
+        np.savez(path, **payload)
+
+    @classmethod
+    def load_checkpoint(cls, path: Path) -> "Autoencoder":
+        """Rebuild a trainable autoencoder from ``save_checkpoint``."""
+        model = cls()
+        with np.load(path) as data:
+            for i in range(len(model.weights)):
+                model.weights[i] = np.array(data[f"w{i}"], copy=True)
+                model.biases[i] = np.array(data[f"b{i}"], copy=True)
+        model.decoder_discarded = False
+        return model
+
+    def restore_encoder_weights(self, encoder: "Autoencoder") -> None:
+        """Copy encoder layers from a previously saved encoder-only model."""
+        for i in range(self.bottleneck_index):
+            weight, bias = encoder._layer(i)
+            self.weights[i] = np.array(weight, copy=True)
+            self.biases[i] = np.array(bias, copy=True)
+        self.decoder_discarded = False

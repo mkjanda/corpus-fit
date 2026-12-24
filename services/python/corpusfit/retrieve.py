@@ -341,6 +341,7 @@ def load_chunk_vectors_1500(
 def embed_and_project_question(
     chunks: Sequence[MarkdownChunk],
     encoder_file: Path,
+    embed_fn=None,
 ) -> list[QuestionChunk]:
     """Embed question chunks with local Qwen and project them to 256-d.
 
@@ -353,8 +354,9 @@ def embed_and_project_question(
     encoder_file = Path(encoder_file)
     if not encoder_file.is_file():
         raise RetrieveError(f"no encoder at {encoder_file}")
+    embedder = embed_fn or embed_texts
     try:
-        raw_vectors = embed_texts([chunk.body for chunk in chunks])
+        raw_vectors = embedder([chunk.body for chunk in chunks])
     except EmbeddingError as exc:
         raise RetrieveError(str(exc)) from exc
     matrix_1500 = np.asarray(raw_vectors, dtype=np.float64)
@@ -416,6 +418,8 @@ def retrieve(
     encoder_root: Path | None = None,
     max_chars: int = DEFAULT_MAX_CHARS,
     manifold_threshold: float = MANIFOLD_COSINE_MIN,
+    embed_fn=None,
+    encoder_file: Path | None = None,
 ) -> RetrieveResult:
     """Retrieve ranked passages for ``question`` from corpus ``corpus_id``.
 
@@ -430,8 +434,12 @@ def retrieve(
     cleaned = normalize_question(question)
     markdown_chunks = chunk_question(cleaned, max_chars=max_chars)
     root = Path(encoder_root) if encoder_root is not None else encoder_dir()
-    encoder_file = encoder_path(root, str(corpus_id))
-    question_chunks = embed_and_project_question(markdown_chunks, encoder_file)
+    resolved_encoder = (
+        Path(encoder_file) if encoder_file is not None else encoder_path(root, str(corpus_id))
+    )
+    question_chunks = embed_and_project_question(
+        markdown_chunks, resolved_encoder, embed_fn=embed_fn
+    )
 
     owns_connection = connection is None
     conn = connection or connect()

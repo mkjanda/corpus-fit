@@ -21,6 +21,7 @@ CREATE TABLE documents (
   filename VARCHAR(512) NOT NULL,
   corpus_id BIGINT UNSIGNED NOT NULL,
   markdown MEDIUMTEXT NOT NULL,
+  page_count INT UNSIGNED NOT NULL DEFAULT 0,
   PRIMARY KEY (id),
   CONSTRAINT documents_corpus
     FOREIGN KEY (corpus_id)

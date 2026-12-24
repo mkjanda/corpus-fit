@@ -108,6 +108,19 @@ class AutoencoderTrainTests(unittest.TestCase):
             with np.load(path) as saved:
                 self.assertEqual(sorted(saved.files), ["b0", "b1", "b2", "w0", "w1", "w2"])
 
+    def test_checkpoint_round_trip_keeps_decoder_for_finetune(self) -> None:
+        vectors = _synthetic_vectors(6)
+        model = Autoencoder(rng=np.random.default_rng(0))
+        model.train(vectors, epochs=3, batch_size=6)
+        expected = model.encode(vectors)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "collection.train.npz"
+            model.save_checkpoint(path)
+            loaded = Autoencoder.load_checkpoint(path)
+            self.assertFalse(loaded.decoder_discarded)
+            np.testing.assert_allclose(loaded.encode(vectors), expected)
+            loaded.train(vectors, epochs=2, batch_size=6)
+
 
 class VectorParseTests(unittest.TestCase):
     def test_parse_json_text_and_bytes(self) -> None:

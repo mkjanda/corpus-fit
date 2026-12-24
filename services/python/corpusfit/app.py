@@ -1,18 +1,34 @@
-"""HTTP API for embedding, training, and projection."""
+"""HTTP API for embedding, training, projection, collection builds, and retrieval."""
 
 from __future__ import annotations
 
+import json
 import os
+import queue
+import tempfile
+import threading
 from pathlib import Path
 
 import numpy as np
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from corpusfit import EMBEDDING_DIM, MANIFOLD_DIM
 from corpusfit.autoencoder import Autoencoder
 from corpusfit.embed import embed_texts
+from corpusfit.fit import FitError
+from corpusfit.ingest import IngestError, connect
+from corpusfit.pages import PageLimitError
+from corpusfit.pipeline import (
+    ask_collection,
+    build_collection,
+    increment_collection,
+    page_counts_payload,
+)
 from corpusfit.project import encoder_path, project_vectors
+from corpusfit.qwen_embed import qwen_reachable
+from corpusfit.retrieve import RetrieveError
 
 ROOT = Path(__file__).resolve().parents[1]
 ENCODER_DIR = Path(os.environ.get("CORPUSFIT_ENCODER_DIR", ROOT / "var" / "encoders"))
@@ -34,6 +50,12 @@ class ProjectRequest(BaseModel):
     vectors: list[list[float]]
 
 
+class AskRequest(BaseModel):
+    question: str
+    corpus_id: int
+    session_id: str
+
+
 def _as_matrix(vectors: list[list[float]]) -> np.ndarray:
     matrix = np.asarray(vectors, dtype=np.float64)
     if matrix.ndim != 2 or matrix.shape[1] != EMBEDDING_DIM:
@@ -44,13 +66,59 @@ def _as_matrix(vectors: list[list[float]]) -> np.ndarray:
     return matrix
 
 
+def _database_status() -> dict:
+    try:
+        conn = connect()
+        try:
+            ping = getattr(conn, "ping", None)
+            if callable(ping):
+                try:
+                    ping(reconnect=False)
+                except TypeError:
+                    ping()
+            else:
+                with conn.cursor() as cursor:
+                    cursor.execute("SELECT 1")
+                    cursor.fetchone()
+        finally:
+            conn.close()
+        return {"reachable": True, "detail": "ok"}
+    except Exception as exc:
+        return {"reachable": False, "detail": str(exc)}
+
+
+def _safe_name(filename: str | None) -> str:
+    name = Path(filename or "upload.bin").name
+    return name or "upload.bin"
+
+
+async def _save_uploads(files: list[UploadFile], directory: Path) -> list[Path]:
+    saved: list[Path] = []
+    for upload in files:
+        target = directory / _safe_name(upload.filename)
+        if target.exists():
+            stem = target.stem
+            suffix = target.suffix
+            index = 2
+            while target.exists():
+                target = directory / f"{stem}-{index}{suffix}"
+                index += 1
+        data = await upload.read()
+        target.write_bytes(data)
+        saved.append(target)
+    return saved
+
+
 @app.get("/health")
 def health() -> dict:
+    database = _database_status()
     return {
         "ok": True,
         "embedding_dim": EMBEDDING_DIM,
         "manifold_dim": MANIFOLD_DIM,
         "encoder_dir": str(ENCODER_DIR),
+        "qwen_reachable": qwen_reachable(),
+        "database": database,
     }
 
 
@@ -104,3 +172,194 @@ def project(payload: ProjectRequest) -> dict:
         "dim": MANIFOLD_DIM,
         "vectors": projected.tolist(),
     }
+
+
+@app.post("/pages")
+async def pages(files: list[UploadFile] = File(...)) -> dict:
+    """Count PDF pages and estimate pages for Word and text uploads."""
+    if not files:
+        raise HTTPException(status_code=400, detail="upload at least one file")
+    with tempfile.TemporaryDirectory(prefix="corpusfit-pages-") as tmp:
+        paths = await _save_uploads(files, Path(tmp))
+        try:
+            return page_counts_payload(paths)
+        except PageLimitError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/collections/build")
+async def collections_build(
+    session_id: str = Form(...),
+    files: list[UploadFile] = File(...),
+) -> StreamingResponse:
+    """Ingest uploaded documents and train one collection, streaming NDJSON."""
+    if not files:
+        raise HTTPException(status_code=400, detail="upload at least one file")
+
+    tmp = tempfile.TemporaryDirectory(prefix="corpusfit-build-")
+    try:
+        paths = await _save_uploads(files, Path(tmp.name))
+    except Exception:
+        tmp.cleanup()
+        raise
+
+    events: queue.Queue[dict | None] = queue.Queue()
+
+    def on_progress(event: dict) -> None:
+        events.put(event)
+
+    def worker() -> None:
+        try:
+            result = build_collection(
+                paths, session_id=session_id, on_progress=on_progress
+            )
+            events.put(
+                {
+                    "type": "done",
+                    "stage": "project",
+                    "level": "info",
+                    "percent": 100,
+                    "message": f"Training finished for collection {result.corpus_id}.",
+                    "corpus_id": result.corpus_id,
+                    "document_count": result.document_count,
+                    "chunk_count": result.chunk_count,
+                    "page_count": result.page_count,
+                    "reconstruction_loss": result.reconstruction_loss,
+                    "stub_embeddings": result.stub_embeddings,
+                    "elapsed_ms": result.elapsed_ms,
+                }
+            )
+        except (PageLimitError, IngestError, FitError, RetrieveError) as exc:
+            events.put(
+                {
+                    "type": "error",
+                    "stage": "train",
+                    "level": "error",
+                    "message": str(exc),
+                }
+            )
+        except Exception as exc:
+            events.put(
+                {
+                    "type": "error",
+                    "stage": "train",
+                    "level": "error",
+                    "message": f"training failed: {exc}",
+                }
+            )
+        finally:
+            events.put(None)
+            tmp.cleanup()
+
+    threading.Thread(target=worker, daemon=True).start()
+
+    def stream():
+        while True:
+            item = events.get()
+            if item is None:
+                break
+            yield json.dumps(item) + "\n"
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson")
+
+
+@app.post("/collections/increment")
+async def collections_increment(
+    session_id: str = Form(...),
+    corpus_id: int = Form(...),
+    files: list[UploadFile] = File(...),
+) -> StreamingResponse:
+    """Add documents to a trained collection and fine-tune, streaming NDJSON."""
+    if not files:
+        raise HTTPException(status_code=400, detail="upload at least one file")
+    if corpus_id < 1:
+        raise HTTPException(status_code=400, detail="corpus_id is required")
+
+    tmp = tempfile.TemporaryDirectory(prefix="corpusfit-increment-")
+    try:
+        paths = await _save_uploads(files, Path(tmp.name))
+    except Exception:
+        tmp.cleanup()
+        raise
+
+    events: queue.Queue[dict | None] = queue.Queue()
+
+    def on_progress(event: dict) -> None:
+        events.put(event)
+
+    def worker() -> None:
+        try:
+            result = increment_collection(
+                paths,
+                corpus_id=corpus_id,
+                session_id=session_id,
+                on_progress=on_progress,
+            )
+            events.put(
+                {
+                    "type": "done",
+                    "stage": "project",
+                    "level": "info",
+                    "percent": 100,
+                    "message": (
+                        f"Incremental training finished for collection {result.corpus_id}."
+                    ),
+                    "corpus_id": result.corpus_id,
+                    "document_count": result.document_count,
+                    "chunk_count": result.chunk_count,
+                    "page_count": result.page_count,
+                    "reconstruction_loss": result.reconstruction_loss,
+                    "stub_embeddings": result.stub_embeddings,
+                    "elapsed_ms": result.elapsed_ms,
+                }
+            )
+        except (PageLimitError, IngestError, FitError, RetrieveError) as exc:
+            events.put(
+                {
+                    "type": "error",
+                    "stage": "train",
+                    "level": "error",
+                    "message": str(exc),
+                }
+            )
+        except Exception as exc:
+            events.put(
+                {
+                    "type": "error",
+                    "stage": "train",
+                    "level": "error",
+                    "message": f"incremental training failed: {exc}",
+                }
+            )
+        finally:
+            events.put(None)
+            tmp.cleanup()
+
+    threading.Thread(target=worker, daemon=True).start()
+
+    def stream():
+        while True:
+            item = events.get()
+            if item is None:
+                break
+            yield json.dumps(item) + "\n"
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson")
+
+
+@app.post("/retrieve")
+def retrieve_http(payload: AskRequest) -> dict:
+    """Retrieve ranked passages for one question against a trained collection."""
+    question = payload.question.strip()
+    if not question:
+        raise HTTPException(status_code=400, detail="A question is required.")
+    try:
+        return ask_collection(
+            question, payload.corpus_id, session_id=payload.session_id
+        )
+    except RetrieveError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except IngestError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"retrieval failed: {exc}") from exc

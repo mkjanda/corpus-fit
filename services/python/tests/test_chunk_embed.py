@@ -94,9 +94,11 @@ class IngestHelperTests(unittest.TestCase):
         self.assertEqual(result.corpus_id, 11)
         self.assertEqual(result.document_id, 22)
         statements = [call.args[0] for call in cursor.execute.call_args_list]
-        self.assertTrue(statements[0].startswith("INSERT INTO corpus"))
-        self.assertIn("NOW()", statements[0])
-        self.assertIn("NULL", statements[0])
+        insert_corpus = next(sql for sql in statements if sql.startswith("INSERT INTO corpus"))
+        self.assertIn("NOW()", insert_corpus)
+        self.assertIn("NULL", insert_corpus)
+        document_sql = next(sql for sql in statements if sql.startswith("INSERT INTO documents"))
+        self.assertIn("page_count", document_sql)
         chunk_call = cursor.execute.call_args_list[-1]
         self.assertIn("document_id", chunk_call.args[0])
         metadata = json.loads(chunk_call.args[1][3])

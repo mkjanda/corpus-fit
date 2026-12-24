@@ -1,7 +1,8 @@
 """Chunk cleaned Markdown, embed with local Qwen, and store the rows.
 
-Each document currently starts a new corpus. ``session_id`` is left blank and
-``corpus.last_access`` is set to NOW() on insert. When convert.py is present,
+CLI ingest starts a new corpus. ``session_id`` is left blank and
+``corpus.last_access`` is set to NOW() on insert. The web pipeline can append
+later documents to an existing ``corpus_id``. When convert.py is present,
 Word, PDF, and text files are converted to Markdown before chunking.
 """
 
@@ -17,7 +18,7 @@ from typing import Sequence
 from urllib.parse import unquote, urlparse
 
 from corpusfit.chunk import DEFAULT_MAX_CHARS, MarkdownChunk, chunk_markdown
-from corpusfit.qwen_embed import EmbeddingError, embed_texts
+from corpusfit.qwen_embed import EmbeddingError, embed_texts, qwen_reachable
 
 _SERVICE_ROOT = Path(__file__).resolve().parents[1]
 _REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -66,15 +67,34 @@ def ingest_markdown(
     *,
     max_chars: int = DEFAULT_MAX_CHARS,
     connection=None,
+    corpus_id: int | None = None,
+    session_id: str | None = None,
+    embed_fn=None,
+    page_count: int | None = None,
 ) -> IngestResult:
-    """Chunk, embed, and insert one cleaned Markdown document."""
+    """Chunk, embed, and insert one cleaned Markdown document.
+
+    CLI ingest still starts a new corpus and leaves ``session_id`` blank.
+    The web pipeline passes ``session_id`` and may append later files to the
+    same ``corpus_id``.
+    """
     cleaned = _normalize_newlines(markdown)
     chunks = chunk_markdown(cleaned, max_chars=max_chars)
-    vectors = embed_texts([chunk.body for chunk in chunks]) if chunks else []
+    embedder = embed_fn or embed_texts
+    vectors = embedder([chunk.body for chunk in chunks]) if chunks else []
     owns_connection = connection is None
     conn = connection or connect()
     try:
-        result = _insert_document(conn, filename, cleaned, chunks, vectors)
+        result = _insert_document(
+            conn,
+            filename,
+            cleaned,
+            chunks,
+            vectors,
+            corpus_id=corpus_id,
+            session_id=session_id,
+            page_count=page_count,
+        )
         conn.commit()
         return result
     except Exception:
@@ -157,18 +177,133 @@ def database_url() -> str:
     return _DEFAULT_DATABASE_URL
 
 
-def _insert_document(conn, filename: str, markdown: str, chunks: Sequence[MarkdownChunk], vectors: Sequence[Sequence[float]]) -> IngestResult:
-    if len(chunks) != len(vectors):
-        raise IngestError("chunk and embedding counts do not match")
+def pipeline_embed_texts(texts: Sequence[str]) -> tuple[list[list[float]], bool]:
+    """Embed collection chunks with local Qwen, or stub vectors if Qwen is down.
+
+    The CLI still calls ``qwen_embed.embed_texts`` directly. The web train path
+    uses this helper so a missing local model is logged and the rest of the
+    pipeline can still run for a résumé check. Stub vectors are not Qwen
+    embeddings.
+    """
+    if not texts:
+        return [], False
+    # Match retrieve.normalize_question so a trailing newline on the last
+    # document chunk does not produce a different stub hash than the question.
+    cleaned = [
+        str(text).replace("\r\n", "\n").replace("\r", "\n").strip() for text in texts
+    ]
+    if qwen_reachable():
+        return embed_texts(cleaned), False
+    from corpusfit.embed import embed_texts as stub_embed
+
+    matrix, stub = stub_embed(cleaned)
+    return matrix.tolist(), stub
+
+
+def _estimate_pages(markdown: str) -> int:
+    stripped = markdown.strip()
+    if not stripped:
+        return 0
+    return max(1, (len(stripped) + 2999) // 3000)
+
+
+def ensure_document_page_count(conn) -> None:
+    """Add ``documents.page_count`` when an older schema is still in use."""
+    with conn.cursor() as cursor:
+        try:
+            cursor.execute(
+                "ALTER TABLE documents ADD COLUMN IF NOT EXISTS "
+                "page_count INT UNSIGNED NOT NULL DEFAULT 0"
+            )
+        except Exception:
+            cursor.execute("SHOW COLUMNS FROM documents LIKE 'page_count'")
+            if cursor.fetchone() is None:
+                raise
+
+
+def corpus_stored_page_count(conn, corpus_id: int) -> int:
+    """Return the stored or estimated page total for documents already in a corpus."""
+    ensure_document_page_count(conn)
     mark = _param(conn)
     with conn.cursor() as cursor:
         cursor.execute(
-            "INSERT INTO corpus (session_id, last_access) VALUES (NULL, NOW())"
+            f"SELECT page_count, markdown FROM documents WHERE corpus_id = {mark}",
+            (corpus_id,),
         )
-        corpus_id = int(cursor.lastrowid)
+        rows = cursor.fetchall()
+    total = 0
+    for page_count, markdown in rows:
+        stored = int(page_count or 0)
+        if stored > 0:
+            total += stored
+        else:
+            total += _estimate_pages(markdown or "")
+    return total
+
+
+def corpus_document_count(conn, corpus_id: int) -> int:
+    mark = _param(conn)
+    with conn.cursor() as cursor:
         cursor.execute(
-            f"INSERT INTO documents (filename, corpus_id, markdown) VALUES ({mark}, {mark}, {mark})",
-            (filename, corpus_id, markdown),
+            f"SELECT COUNT(*) FROM documents WHERE corpus_id = {mark}",
+            (corpus_id,),
+        )
+        row = cursor.fetchone()
+    return int(row[0] if row else 0)
+
+
+def corpus_session_id(conn, corpus_id: int) -> str | None:
+    """Return the session token stored on ``corpus_id``, or None."""
+    mark = _param(conn)
+    with conn.cursor() as cursor:
+        cursor.execute(
+            f"SELECT session_id FROM corpus WHERE id = {mark}",
+            (corpus_id,),
+        )
+        row = cursor.fetchone()
+    if not row:
+        raise IngestError(f"corpus {corpus_id} was not found")
+    value = row[0]
+    return None if value is None else str(value)
+
+
+def _insert_document(
+    conn,
+    filename: str,
+    markdown: str,
+    chunks: Sequence[MarkdownChunk],
+    vectors: Sequence[Sequence[float]],
+    *,
+    corpus_id: int | None = None,
+    session_id: str | None = None,
+    page_count: int | None = None,
+) -> IngestResult:
+    if len(chunks) != len(vectors):
+        raise IngestError("chunk and embedding counts do not match")
+    ensure_document_page_count(conn)
+    stored_pages = int(page_count) if page_count is not None else _estimate_pages(markdown)
+    mark = _param(conn)
+    with conn.cursor() as cursor:
+        if corpus_id is None:
+            if session_id is None:
+                cursor.execute(
+                    "INSERT INTO corpus (session_id, last_access) VALUES (NULL, NOW())"
+                )
+            else:
+                cursor.execute(
+                    f"INSERT INTO corpus (session_id, last_access) VALUES ({mark}, NOW())",
+                    (session_id,),
+                )
+            corpus_id = int(cursor.lastrowid)
+        else:
+            cursor.execute(
+                f"UPDATE corpus SET last_access = NOW() WHERE id = {mark}",
+                (corpus_id,),
+            )
+        cursor.execute(
+            "INSERT INTO documents (filename, corpus_id, markdown, page_count) "
+            f"VALUES ({mark}, {mark}, {mark}, {mark})",
+            (filename, corpus_id, markdown, stored_pages),
         )
         document_id = int(cursor.lastrowid)
         for chunk, vector in zip(chunks, vectors):
