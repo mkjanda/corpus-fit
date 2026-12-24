@@ -34,6 +34,7 @@ type PendingFile = {
   pages: number;
   method: PageMethod;
   detail: string;
+  trained: boolean;
 };
 
 type Quota = {
@@ -84,6 +85,7 @@ async function inspectLocally(file: File): Promise<PendingFile> {
         pages,
         method: "pdf-pages",
         detail: `${pages} PDF page${pages === 1 ? "" : "s"} counted in the browser.`,
+        trained: false,
       };
     }
   }
@@ -101,6 +103,7 @@ async function inspectLocally(file: File): Promise<PendingFile> {
       ext === ".pdf" || ext === ".docx"
         ? `Estimated ${pages} page${pages === 1 ? "" : "s"} from file size until the server recounts.`
         : `Estimated ${pages} page${pages === 1 ? "" : "s"} at 3,000 characters per page.`,
+    trained: false,
   };
 }
 
@@ -132,9 +135,12 @@ export default function HomePage() {
   const [verbosity, setVerbosity] = useState<LogLevel>("info");
   const [log, setLog] = useState<LogEntry[]>([]);
 
+  const trainedFiles = useMemo(() => files.filter((item) => item.trained), [files]);
+  const pendingFiles = useMemo(() => files.filter((item) => !item.trained), [files]);
   const pageTotal = useMemo(() => totalPages(files.map((item) => item.pages)), [files]);
   const overLimit = isOverPageLimit(pageTotal);
   const questionsLeft = remainingQuestions(quota.used, quota.limit);
+  const canAskNow = Boolean(trainedCorpusId) && pendingFiles.length === 0 && !collectionDirty;
 
   function append(level: LogLevel, source: string, message: string) {
     logId.current += 1;
@@ -266,7 +272,9 @@ export default function HomePage() {
         append(
           "info",
           "pages",
-          `Server page count: ${payload.total_pages} of ${PAGE_LIMIT} in ${elapsed} ms.`,
+          trainedCorpusId
+            ? `Server page count for the combined collection: ${payload.total_pages} of ${PAGE_LIMIT} in ${elapsed} ms.`
+            : `Server page count: ${payload.total_pages} of ${PAGE_LIMIT} in ${elapsed} ms.`,
         );
       }
     } catch (error) {
@@ -281,22 +289,43 @@ export default function HomePage() {
 
     const counted = totalPages(next.map((item) => item.pages));
     if (isOverPageLimit(counted)) {
-      append("error", "pages", `Rejected upload: ${counted} pages exceeds the ${PAGE_LIMIT}-page limit.`);
+      append(
+        "error",
+        "pages",
+        trainedCorpusId
+          ? `Rejected upload: ${counted} pages including already trained documents exceeds the ${PAGE_LIMIT}-page limit.`
+          : `Rejected upload: ${counted} pages exceeds the ${PAGE_LIMIT}-page limit.`,
+      );
       setFileError(
-        `This collection would be ${counted} pages. Remove files until the total is ${PAGE_LIMIT} or fewer.`,
+        trainedCorpusId
+          ? `This collection would be ${counted} pages including documents already trained. Remove new files until the total is ${PAGE_LIMIT} or fewer.`
+          : `This collection would be ${counted} pages. Remove files until the total is ${PAGE_LIMIT} or fewer.`,
       );
     }
     setFiles(next);
-    setCollectionDirty(true);
-    setTrainedCorpusId(null);
+    if (trainedCorpusId) {
+      setCollectionDirty(true);
+      append(
+        "info",
+        "upload",
+        `Collection ${trainedCorpusId} is still trained. New files wait for an incremental train.`,
+      );
+    }
   }
 
   function removeFile(id: string) {
     const target = files.find((item) => item.id === id);
-    setFiles((prev) => prev.filter((item) => item.id !== id));
-    setCollectionDirty(true);
-    setTrainedCorpusId(null);
+    if (target?.trained) {
+      setFileError("Trained documents stay in this collection. Add more files and train incrementally.");
+      append("warn", "upload", `Kept trained document ${target.file.name}; the finished collection was not cleared.`);
+      return;
+    }
+    const next = files.filter((item) => item.id !== id);
+    setFiles(next);
     setFileError("");
+    if (trainedCorpusId) {
+      setCollectionDirty(next.some((item) => !item.trained));
+    }
     if (target) {
       append("info", "upload", `Removed ${target.file.name}.`);
     }
@@ -390,6 +419,7 @@ export default function HomePage() {
             finished = true;
             setTrainedCorpusId(event.corpus_id);
             setCollectionDirty(false);
+            setFiles((prev) => prev.map((item) => ({ ...item, trained: true })));
             await fetch("/api/collection", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
@@ -421,14 +451,150 @@ export default function HomePage() {
     }
   }
 
+  async function onIncrementalTrain() {
+    if (training) {
+      return;
+    }
+    setTrainError("");
+    if (!trainedCorpusId) {
+      setTrainError("Train the collection before adding documents.");
+      append("error", "train", "Incremental train clicked before a collection was trained.");
+      return;
+    }
+    if (pendingFiles.length === 0) {
+      setTrainError("Upload at least one new document before incremental training.");
+      append("error", "train", "Incremental train clicked with no new documents.");
+      return;
+    }
+    if (overLimit) {
+      setTrainError(
+        `This collection is ${pageTotal} pages including documents already trained. The limit is ${PAGE_LIMIT}.`,
+      );
+      append(
+        "error",
+        "train",
+        `Incremental train blocked: ${pageTotal} pages exceeds ${PAGE_LIMIT} for the combined collection.`,
+      );
+      return;
+    }
+
+    setTraining(true);
+    setProgress(2);
+    setProgressMessage("Starting incremental training…");
+    append(
+      "info",
+      "train",
+      `Incremental train started for collection ${trainedCorpusId}: ${pendingFiles.length} new file(s), ${pageTotal} pages in the combined collection.`,
+    );
+    const started = performance.now();
+
+    try {
+      const form = new FormData();
+      form.append("corpusId", String(trainedCorpusId));
+      for (const item of pendingFiles) {
+        form.append("files", item.file, item.file.name);
+      }
+      const response = await fetch("/api/train/increment", { method: "POST", body: form });
+      const contentType = response.headers.get("content-type") || "";
+      if (!response.ok || !contentType.includes("ndjson")) {
+        const payload = await response.json().catch(() => ({}));
+        const message = payload.error || `Incremental training failed with HTTP ${response.status}.`;
+        setTrainError(message);
+        setProgressMessage(message);
+        append("error", "train", message);
+        return;
+      }
+      if (!response.body) {
+        throw new Error("Incremental training stream was empty.");
+      }
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+      let finished = false;
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) {
+          break;
+        }
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+        for (const line of lines) {
+          if (!line.trim()) {
+            continue;
+          }
+          const event = JSON.parse(line) as {
+            type?: string;
+            level?: LogLevel;
+            stage?: string;
+            message?: string;
+            percent?: number;
+            corpus_id?: number;
+            elapsed_ms?: number;
+            reconstruction_loss?: number;
+            chunk_count?: number;
+            document_count?: number;
+          };
+          if (typeof event.percent === "number") {
+            setProgress(event.percent);
+          }
+          if (event.message) {
+            setProgressMessage(event.message);
+            append(event.level || "info", event.stage || "train", event.message);
+          }
+          if (event.type === "error") {
+            setTrainError(event.message || "Incremental training failed.");
+            finished = true;
+          }
+          if (event.type === "done" && event.corpus_id) {
+            finished = true;
+            setTrainedCorpusId(event.corpus_id);
+            setCollectionDirty(false);
+            setFiles((prev) => prev.map((item) => ({ ...item, trained: true })));
+            await fetch("/api/collection", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ corpusId: event.corpus_id }),
+            });
+            append(
+              "info",
+              "train",
+              `Collection ${event.corpus_id} updated incrementally in ${Math.round(performance.now() - started)} ms` +
+                (event.document_count ? `, ${event.document_count} documents` : "") +
+                (event.chunk_count ? `, ${event.chunk_count} chunks` : "") +
+                (typeof event.reconstruction_loss === "number"
+                  ? `, loss ${event.reconstruction_loss.toFixed(6)}`
+                  : "") +
+                ".",
+            );
+          }
+        }
+      }
+      if (!finished && !trainError) {
+        append("warn", "train", "Incremental training stream ended without a completion event.");
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Incremental training request failed.";
+      setTrainError(message);
+      setProgressMessage(message);
+      append("error", "train", message);
+    } finally {
+      setTraining(false);
+    }
+  }
+
   async function onAsk(event: FormEvent) {
     event.preventDefault();
     setAskError("");
     if (!question.trim() || asking) {
       return;
     }
-    if (!trainedCorpusId || collectionDirty) {
-      setAskError("Train the current file list before asking a question.");
+    if (!canAskNow) {
+      setAskError(
+        pendingFiles.length > 0
+          ? "Train incrementally after adding documents before asking a question."
+          : "Train the current file list before asking a question.",
+      );
       append("error", "ask", "Question blocked because the collection is not trained.");
       return;
     }
@@ -537,8 +703,9 @@ export default function HomePage() {
       <section className="panel" aria-labelledby="upload-heading">
         <h2 id="upload-heading">1. Upload documents</h2>
         <p className="hint">
-          Limit: {PAGE_LIMIT} pages per collection. PDF pages are counted from the file.
-          Word, Markdown, and text files are estimated at 3,000 characters per page.
+          Limit: {PAGE_LIMIT} pages per collection, including documents already trained.
+          PDF pages are counted from the file. Word, Markdown, and text files are estimated
+          at 3,000 characters per page.
         </p>
         <div
           className={`dropzone${dragOver ? " dragover" : ""}`}
@@ -586,16 +753,21 @@ export default function HomePage() {
                     {item.pages} page{item.pages === 1 ? "" : "s"} ·{" "}
                     {item.method === "pdf-pages" ? "counted" : "estimated"} ·{" "}
                     {(item.file.size / 1024).toFixed(1)} KB
+                    {item.trained ? " · trained" : trainedCorpusId ? " · new" : ""}
                   </span>
                 </div>
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={() => removeFile(item.id)}
-                  aria-label={`Remove ${item.file.name}`}
-                >
-                  Remove
-                </button>
+                {item.trained ? (
+                  <span className="hint">In collection</span>
+                ) : (
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={() => removeFile(item.id)}
+                    aria-label={`Remove ${item.file.name}`}
+                  >
+                    Remove
+                  </button>
+                )}
               </li>
             ))}
           </ul>
@@ -605,6 +777,9 @@ export default function HomePage() {
           <div className="meter-label">
             <span>
               {pageTotal} / {PAGE_LIMIT} pages
+              {trainedFiles.length > 0
+                ? ` · ${totalPages(trainedFiles.map((item) => item.pages))} already trained`
+                : ""}
             </span>
             <span>{overLimit ? "Over the limit" : "Within the limit"}</span>
           </div>
@@ -621,20 +796,40 @@ export default function HomePage() {
         <h2 id="train-heading">2. Train the collection</h2>
         <p className="hint">
           Training converts the files, embeds the chunks, fits a bottleneck autoencoder, and
-          writes 256-d vectors. Progress appears below while the run is in flight.
+          writes 256-d vectors. After a collection is trained, add more documents and train
+          incrementally. That keeps the same collection, continues from the saved encoder,
+          and re-projects every chunk if the encoder changes. Progress appears below while
+          the run is in flight.
         </p>
         <div className="row">
           <button
             type="button"
             onClick={() => void onTrain()}
-            disabled={training || files.length === 0 || overLimit}
+            disabled={training || files.length === 0 || overLimit || Boolean(trainedCorpusId)}
           >
-            {training ? "Training…" : "Train collection"}
+            {training && !trainedCorpusId ? "Training…" : "Train collection"}
           </button>
-          {trainedCorpusId && !collectionDirty ? (
-            <p className="ready">Collection {trainedCorpusId} is trained and ready for questions.</p>
+          {trainedCorpusId ? (
+            <button
+              type="button"
+              onClick={() => void onIncrementalTrain()}
+              disabled={training || pendingFiles.length === 0 || overLimit}
+            >
+              {training ? "Training…" : "Train incrementally"}
+            </button>
+          ) : null}
+          {trainedCorpusId && pendingFiles.length === 0 ? (
+            <p className="ready">
+              Collection {trainedCorpusId} is trained and ready for questions. Add documents
+              to train incrementally.
+            </p>
+          ) : trainedCorpusId ? (
+            <p className="hint">
+              Collection {trainedCorpusId} stays trained. Train incrementally to add the new
+              documents.
+            </p>
           ) : (
-            <p className="hint">Train after the file list is final. Changing files requires a new run.</p>
+            <p className="hint">Train after the first file list is ready.</p>
           )}
         </div>
         <div className="progress-block" aria-live="polite">
@@ -678,8 +873,7 @@ export default function HomePage() {
               disabled={
                 asking ||
                 !question.trim() ||
-                !trainedCorpusId ||
-                collectionDirty ||
+                !canAskNow ||
                 !canAskQuestion(quota.used, quota.limit)
               }
             >

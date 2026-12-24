@@ -10,7 +10,7 @@ The 1911 Britannica encoder is trained offline and shipped with the system. User
 
 - Default collection: full text of the 1911 Encyclopædia Britannica
 - User collections from PDF, Word, plain text, and URLs (same-domain, depth-limited, capped)
-- Incremental addition to an existing user collection triggers a retrain of that collection only
+- Incremental addition to an existing user collection fine-tunes that collection only
 - Two-stage retrieval: 256-dimensional manifold search followed by 1500-dimensional re-ranking
 - Passage preview with highlighted spans that contributed to the answer
 - On-screen developer log with selectable verbosity (`error`, `warn`, `info`, `debug`) and color-coded levels
@@ -40,9 +40,15 @@ Reduced vectors and original embeddings are both stored. At query time the 256-d
 
 ## Web page
 
-The home page is the training and question interface. Upload PDF, Word, Markdown, or text files with the file button or drag-and-drop area, remove files, then train. After a successful train, ask questions against that collection.
+The home page is the training and question interface. Upload PDF, Word, Markdown, or text files with the file button or drag-and-drop area, remove files, then train. After a successful train, ask questions against that collection. You can then add more documents and train incrementally without rebuilding the collection from scratch. Changing the file list does not silently clear a finished collection.
 
-PDF page counts are read from the file. Word, Markdown, and plain text do not carry a reliable printed page count, so those files are estimated at 3,000 characters per page. The page and the train endpoint both enforce a 50-page collection limit.
+PDF page counts are read from the file. Word, Markdown, and plain text do not carry a reliable printed page count, so those files are estimated at 3,000 characters per page. The page and the train endpoints both enforce a 50-page collection limit. That limit covers the whole collection, including documents that were already trained.
+
+## Incremental training
+
+After a collection has been trained, new documents are converted, chunked, and embedded, then stored under the existing `corpus_id`. Documents and chunks that were already in the collection stay.
+
+Incremental training continues from the saved autoencoder weights for that corpus. It fine-tunes on the new chunk vectors plus a replay sample of the existing vectors, then saves the updated encoder. If the encoder changes, every chunk in that corpus is re-projected to 256 dimensions so retrieval stays consistent. Query-time ranking, the 0.75 manifold filter, and the dropoff cutoff are unchanged.
 
 Each browser session may ask 20 questions per UTC day. The count is stored on the server under `var/question-quota.json`, keyed by the session cookie, and mirrored in `localStorage` so a reload keeps the same remaining count.
 
@@ -112,7 +118,7 @@ python -m corpusfit.fit
 python -m corpusfit.fit --corpus-id 1
 ```
 
-The network is 1500 → 1024 → 512 → 256 and is trained with reconstruction loss. The encoder is saved under `services/python/var/encoders`; the decoder is discarded after training. Each corpus is fitted on its own embeddings only.
+The network is 1500 → 1024 → 512 → 256 and is trained with reconstruction loss. The encoder is saved under `services/python/var/encoders`; the decoder is discarded after training. A training checkpoint is kept beside the encoder so a later incremental run can continue from the same weights. Each corpus is fitted on its own embeddings only. After an incremental train, if the encoder changed, every chunk in that corpus is re-projected to 256-d.
 
 Retrieve passages for a question against one fitted corpus:
 

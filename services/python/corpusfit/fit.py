@@ -9,6 +9,11 @@ Pipeline for one corpus (a collection):
 4. Project the same 1500-d rows through the encoder.
 5. Write each 256-d result back to ``chunks.vector_256``.
 
+An incremental train keeps the same corpus. It loads the saved weights,
+fine-tunes on the new chunk vectors plus a replay sample of the existing
+vectors, writes the updated encoder, and re-projects every chunk in that
+corpus when the encoder changed so retrieval stays consistent.
+
 Collections are never mixed: each corpus id trains on its own embeddings only.
 The original 1500-d vectors are left unchanged so later retrieval can re-rank
 with them.
@@ -34,7 +39,7 @@ import numpy as np
 from corpusfit import EMBEDDING_DIM, MANIFOLD_DIM
 from corpusfit.autoencoder import Autoencoder
 from corpusfit.ingest import IngestError, _param, connect
-from corpusfit.project import encoder_path
+from corpusfit.project import checkpoint_path, encoder_path
 
 _SERVICE_ROOT = Path(__file__).resolve().parents[1]
 _DEFAULT_ENCODER_DIR = _SERVICE_ROOT / "var" / "encoders"
@@ -44,6 +49,8 @@ _DEFAULT_ENCODER_DIR = _SERVICE_ROOT / "var" / "encoders"
 DEFAULT_EPOCHS = 25
 DEFAULT_LR = 1e-3
 DEFAULT_BATCH_SIZE = 32
+INCREMENTAL_EPOCHS = 12
+REPLAY_FRACTION = 0.25
 
 
 class FitError(RuntimeError):
@@ -58,6 +65,9 @@ class FitResult:
     chunk_count: int
     reconstruction_loss: float
     encoder_path: Path
+    encoder_changed: bool = True
+    replay_count: int = 0
+    new_chunk_count: int = 0
 
 
 def encoder_dir() -> Path:
@@ -170,6 +180,209 @@ def write_vector_256(conn, chunk_ids: Sequence[int], projected: np.ndarray) -> N
             cursor.execute(sql, (payload, int(chunk_id)))
 
 
+def load_chunk_vectors_with_projection(
+    conn, corpus_id: int
+) -> tuple[list[int], np.ndarray, list[bool]]:
+    """Read 1500-d vectors and whether each chunk already has ``vector_256``.
+
+    After the first train every stored chunk has a 256-d projection. Newly
+    ingested chunks leave ``vector_256`` NULL until the incremental train
+    finishes, which is how the fitter tells old rows from new ones.
+    """
+    mark = _param(conn)
+    sql = (
+        "SELECT chunks.id, VEC_ToText(chunks.vector_1500), "
+        "chunks.vector_256 IS NULL "
+        "FROM chunks "
+        "INNER JOIN documents ON documents.id = chunks.document_id "
+        f"WHERE documents.corpus_id = {mark} "
+        "AND chunks.vector_1500 IS NOT NULL "
+        "ORDER BY chunks.id"
+    )
+    with conn.cursor() as cursor:
+        cursor.execute(sql, (corpus_id,))
+        rows = cursor.fetchall()
+    if not rows:
+        raise FitError(
+            f"corpus {corpus_id} has no chunks with vector_1500; "
+            "ingest documents before training"
+        )
+    chunk_ids: list[int] = []
+    vectors: list[np.ndarray] = []
+    is_new: list[bool] = []
+    for chunk_id, raw, missing_projection in rows:
+        chunk_ids.append(int(chunk_id))
+        vectors.append(parse_vector(raw, EMBEDDING_DIM))
+        is_new.append(bool(missing_projection))
+    return chunk_ids, np.vstack(vectors), is_new
+
+
+def replay_sample_indices(
+    existing_count: int,
+    new_count: int,
+    corpus_id: int,
+) -> np.ndarray:
+    """Pick a deterministic replay sample from already-trained chunk rows.
+
+    The sample is at least as large as the new batch when the old collection
+    is big enough, and at least a quarter of the existing rows, so the
+    encoder keeps reconstructing the documents that were already trained.
+    """
+    if existing_count <= 0:
+        return np.zeros(0, dtype=np.int64)
+    quarter = max(1, int(round(existing_count * REPLAY_FRACTION)))
+    take = min(existing_count, max(new_count, quarter))
+    rng = np.random.default_rng(int(corpus_id) + 17)
+    chosen = rng.choice(existing_count, size=take, replace=False)
+    chosen.sort()
+    return chosen.astype(np.int64)
+
+
+def encoder_weights_changed(before: Autoencoder, after: Autoencoder) -> bool:
+    """Return True when any encoder matrix or bias differs."""
+    for i in range(before.bottleneck_index):
+        left_w, left_b = before._layer(i)
+        right_w, right_b = after._layer(i)
+        if not np.array_equal(left_w, right_w) or not np.array_equal(left_b, right_b):
+            return True
+    return False
+
+
+def load_model_for_finetune(root: Path, corpus_id: int) -> Autoencoder:
+    """Resume from the saved checkpoint, or from encoder weights if needed."""
+    check = checkpoint_path(root, str(corpus_id))
+    encoder_file = encoder_path(root, str(corpus_id))
+    if check.is_file():
+        return Autoencoder.load_checkpoint(check)
+    if not encoder_file.is_file():
+        raise FitError(
+            f"corpus {corpus_id} has no saved encoder; train the collection first"
+        )
+    model = Autoencoder()
+    model.restore_encoder_weights(Autoencoder.load_encoder(encoder_file))
+    return model
+
+
+def fine_tune_corpus(
+    corpus_id: int,
+    *,
+    connection=None,
+    epochs: int = INCREMENTAL_EPOCHS,
+    lr: float = DEFAULT_LR,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    encoder_root: Path | None = None,
+    on_progress=None,
+) -> FitResult:
+    """Continue training a saved encoder on new chunks plus a replay sample.
+
+    Existing documents and chunks stay in the corpus. After the encoder is
+    saved, every chunk is re-projected when the encoder weights changed so
+    the 256-d index stays consistent with query-time projection.
+    """
+    owns_connection = connection is None
+    conn = connection or connect()
+    try:
+        root = Path(encoder_root) if encoder_root is not None else encoder_dir()
+        chunk_ids, vectors, is_new = load_chunk_vectors_with_projection(conn, corpus_id)
+        new_mask = np.asarray(is_new, dtype=bool)
+        old_mask = ~new_mask
+        new_count = int(np.sum(new_mask))
+        old_count = int(np.sum(old_mask))
+        if new_count == 0:
+            raise FitError(
+                f"corpus {corpus_id} has no new chunks to add; ingest documents first"
+            )
+        if old_count == 0:
+            raise FitError(
+                f"corpus {corpus_id} has no previously trained chunks; "
+                "run a full train before an incremental train"
+            )
+
+        replay_idx = replay_sample_indices(old_count, new_count, corpus_id)
+        old_vectors = vectors[old_mask]
+        new_vectors = vectors[new_mask]
+        replay_vectors = old_vectors[replay_idx]
+        train_vectors = np.vstack([new_vectors, replay_vectors])
+        if on_progress is not None:
+            on_progress(
+                {
+                    "stage": "train",
+                    "message": (
+                        f"Fine-tuning corpus {corpus_id} on {new_count} new chunks "
+                        f"plus a replay sample of {len(replay_idx)} existing chunks."
+                    ),
+                }
+            )
+
+        model = load_model_for_finetune(root, corpus_id)
+        before = Autoencoder()
+        before.restore_encoder_weights(model)
+
+        def _on_epoch(epoch: int, total: int, loss: float) -> None:
+            if on_progress is None:
+                return
+            on_progress(
+                {
+                    "stage": "train",
+                    "epoch": epoch,
+                    "epochs": total,
+                    "loss": loss,
+                    "message": (
+                        f"Incremental epoch {epoch}/{total}: "
+                        f"reconstruction loss {loss:.6f}."
+                    ),
+                }
+            )
+
+        loss = model.train(
+            train_vectors,
+            epochs=epochs,
+            lr=lr,
+            batch_size=batch_size,
+            on_epoch=_on_epoch,
+        )
+        changed = encoder_weights_changed(before, model)
+        path = encoder_path(root, str(corpus_id))
+        model.save_checkpoint(checkpoint_path(root, str(corpus_id)))
+        model.discard_decoder()
+        model.save_encoder(path)
+
+        if changed:
+            project_ids = chunk_ids
+            project_vectors_1500 = vectors
+            project_message = (
+                f"Encoder weights changed. Re-projecting all {len(chunk_ids)} "
+                f"chunks in corpus {corpus_id} onto the {MANIFOLD_DIM}-d manifold."
+            )
+        else:
+            project_ids = [chunk_id for chunk_id, flag in zip(chunk_ids, is_new) if flag]
+            project_vectors_1500 = new_vectors
+            project_message = (
+                f"Encoder weights were unchanged. Projecting {len(project_ids)} "
+                f"new chunks onto the {MANIFOLD_DIM}-d manifold."
+            )
+        if on_progress is not None:
+            on_progress({"stage": "project", "message": project_message})
+        projected = model.encode(project_vectors_1500)
+        write_vector_256(conn, project_ids, projected)
+        conn.commit()
+        return FitResult(
+            corpus_id=corpus_id,
+            chunk_count=len(chunk_ids),
+            reconstruction_loss=loss,
+            encoder_path=path,
+            encoder_changed=changed,
+            replay_count=int(len(replay_idx)),
+            new_chunk_count=new_count,
+        )
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        if owns_connection:
+            conn.close()
+
+
 def fit_corpus(
     corpus_id: int,
     *,
@@ -226,10 +439,12 @@ def fit_corpus(
             batch_size=batch_size,
             on_epoch=_on_epoch,
         )
-        # README: keep the encoder, discard the decoder after training.
-        model.discard_decoder()
         root = Path(encoder_root) if encoder_root is not None else encoder_dir()
         path = encoder_path(root, str(corpus_id))
+        # Keep a trainable checkpoint so a later incremental run can resume.
+        model.save_checkpoint(checkpoint_path(root, str(corpus_id)))
+        # README: keep the encoder, discard the decoder after training.
+        model.discard_decoder()
         model.save_encoder(path)
         if on_progress is not None:
             on_progress(
@@ -249,6 +464,9 @@ def fit_corpus(
             chunk_count=len(chunk_ids),
             reconstruction_loss=loss,
             encoder_path=path,
+            encoder_changed=True,
+            replay_count=0,
+            new_chunk_count=len(chunk_ids),
         )
     except Exception:
         conn.rollback()

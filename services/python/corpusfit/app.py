@@ -20,7 +20,12 @@ from corpusfit.embed import embed_texts
 from corpusfit.fit import FitError
 from corpusfit.ingest import IngestError, connect
 from corpusfit.pages import PageLimitError
-from corpusfit.pipeline import ask_collection, build_collection, page_counts_payload
+from corpusfit.pipeline import (
+    ask_collection,
+    build_collection,
+    increment_collection,
+    page_counts_payload,
+)
 from corpusfit.project import encoder_path, project_vectors
 from corpusfit.qwen_embed import qwen_reachable
 from corpusfit.retrieve import RetrieveError
@@ -240,6 +245,90 @@ async def collections_build(
                     "stage": "train",
                     "level": "error",
                     "message": f"training failed: {exc}",
+                }
+            )
+        finally:
+            events.put(None)
+            tmp.cleanup()
+
+    threading.Thread(target=worker, daemon=True).start()
+
+    def stream():
+        while True:
+            item = events.get()
+            if item is None:
+                break
+            yield json.dumps(item) + "\n"
+
+    return StreamingResponse(stream(), media_type="application/x-ndjson")
+
+
+@app.post("/collections/increment")
+async def collections_increment(
+    session_id: str = Form(...),
+    corpus_id: int = Form(...),
+    files: list[UploadFile] = File(...),
+) -> StreamingResponse:
+    """Add documents to a trained collection and fine-tune, streaming NDJSON."""
+    if not files:
+        raise HTTPException(status_code=400, detail="upload at least one file")
+    if corpus_id < 1:
+        raise HTTPException(status_code=400, detail="corpus_id is required")
+
+    tmp = tempfile.TemporaryDirectory(prefix="corpusfit-increment-")
+    try:
+        paths = await _save_uploads(files, Path(tmp.name))
+    except Exception:
+        tmp.cleanup()
+        raise
+
+    events: queue.Queue[dict | None] = queue.Queue()
+
+    def on_progress(event: dict) -> None:
+        events.put(event)
+
+    def worker() -> None:
+        try:
+            result = increment_collection(
+                paths,
+                corpus_id=corpus_id,
+                session_id=session_id,
+                on_progress=on_progress,
+            )
+            events.put(
+                {
+                    "type": "done",
+                    "stage": "project",
+                    "level": "info",
+                    "percent": 100,
+                    "message": (
+                        f"Incremental training finished for collection {result.corpus_id}."
+                    ),
+                    "corpus_id": result.corpus_id,
+                    "document_count": result.document_count,
+                    "chunk_count": result.chunk_count,
+                    "page_count": result.page_count,
+                    "reconstruction_loss": result.reconstruction_loss,
+                    "stub_embeddings": result.stub_embeddings,
+                    "elapsed_ms": result.elapsed_ms,
+                }
+            )
+        except (PageLimitError, IngestError, FitError, RetrieveError) as exc:
+            events.put(
+                {
+                    "type": "error",
+                    "stage": "train",
+                    "level": "error",
+                    "message": str(exc),
+                }
+            )
+        except Exception as exc:
+            events.put(
+                {
+                    "type": "error",
+                    "stage": "train",
+                    "level": "error",
+                    "message": f"incremental training failed: {exc}",
                 }
             )
         finally:

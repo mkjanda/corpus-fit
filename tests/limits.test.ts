@@ -7,6 +7,7 @@ import {
   countPdfPagesFromBytes,
   estimatePagesFromText,
   isAcceptedFilename,
+  combinedPageTotal,
   isOverPageLimit,
   remainingQuestions,
   totalPages,
@@ -31,6 +32,12 @@ describe("page limits", () => {
     assert.equal(totalPages([10, 20, 20]), 50);
     assert.equal(isOverPageLimit(50), false);
     assert.equal(isOverPageLimit(51), true);
+  });
+
+  it("counts already trained pages toward the same 50-page collection cap", () => {
+    assert.equal(combinedPageTotal(48, 2), 50);
+    assert.equal(isOverPageLimit(combinedPageTotal(48, 2)), false);
+    assert.equal(isOverPageLimit(combinedPageTotal(48, 3)), true);
   });
 
   it("accepts only the documented upload types", () => {

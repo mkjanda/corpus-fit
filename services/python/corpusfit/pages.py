@@ -110,3 +110,22 @@ def enforce_page_limit(total_pages: int, limit: int = PAGE_LIMIT) -> None:
         raise PageLimitError(
             f"collection is {total_pages} pages; the upload limit is {limit} pages"
         )
+
+
+def enforce_combined_page_limit(
+    existing_pages: int,
+    new_pages: int,
+    limit: int = PAGE_LIMIT,
+) -> int:
+    """Reject an incremental upload when trained pages plus new pages exceed the cap.
+
+    The 50-page limit covers the whole collection, not only the files added
+    after the first train.
+    """
+    total = int(existing_pages) + int(new_pages)
+    if total > limit:
+        raise PageLimitError(
+            f"collection would be {total} pages including {existing_pages} already "
+            f"trained; the upload limit is {limit} pages"
+        )
+    return total
