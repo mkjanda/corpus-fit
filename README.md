@@ -74,9 +74,7 @@ No accounts. A long random token is stored in an httpOnly cookie on first use an
 
 ## Status
 
-Résumé project. User-collection training, incremental training, retrieval, and the training page are implemented on this branch. The Britannica encoder and index, third-party language-model answers, and URL collection builds are not included.
-
-The synthetic known-item evaluator is not on this branch. It lives only on pull request #10 and was not copied here.
+Résumé project. User-collection training, incremental training, retrieval, the training page, and the synthetic known-item evaluator are implemented on this branch. The Britannica encoder and index, third-party language-model answers, and URL collection builds are not included.
 
 ## Setup
 
@@ -143,3 +141,11 @@ python -m corpusfit.retrieve --corpus-id 1 --question "What is a piston?"
 ```
 
 The question is chunked with the same rules as documents, embedded with local Qwen, and projected with that corpus encoder. Corpus chunks whose 256-d cosine similarity is greater than 0.75 are re-ranked on their 1500-d vectors. The top 5 to 8 hits are kept, and the cutoff is the steepest consecutive similarity drop in that window.
+
+Score retrieval with synthetic known-item questions built from stored chunks:
+
+```
+python -m corpusfit.known_item --corpus-id 1
+```
+
+Each eligible chunk becomes a question whose relevant set is that chunk id. Neighboring chunks are not treated as relevant. `k` is the same dropoff `keep_count` retrieval already uses. Recall@k and Hit Rate@k are logged per `corpus_id`. `--generate-only` prints the questions without retrieval.
