@@ -1,5 +1,5 @@
 -- MariaDB 12.3.4 schema for corpus_fit.
--- Creates empty corpus and chunks tables. Does not insert rows.
+-- Creates empty corpus, documents, and chunks tables. Does not insert rows.
 
 DROP DATABASE IF EXISTS corpus_fit;
 
@@ -16,16 +16,28 @@ CREATE TABLE corpus (
   PRIMARY KEY (id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+CREATE TABLE documents (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  filename VARCHAR(512) NOT NULL,
+  corpus_id BIGINT UNSIGNED NOT NULL,
+  markdown MEDIUMTEXT NOT NULL,
+  PRIMARY KEY (id),
+  CONSTRAINT documents_corpus
+    FOREIGN KEY (corpus_id)
+    REFERENCES corpus (id)
+    ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 CREATE TABLE chunks (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-  corpus_id BIGINT UNSIGNED NOT NULL,
+  document_id BIGINT UNSIGNED NOT NULL,
   body MEDIUMTEXT,
   vector_1500 VECTOR(1500),
   vector_256 VECTOR(256),
-  metadata MEDIUMTEXT,
+  metadata JSON,
   PRIMARY KEY (id),
-  CONSTRAINT chunks_corpus
-    FOREIGN KEY (corpus_id)
-    REFERENCES corpus (id)
+  CONSTRAINT chunks_document
+    FOREIGN KEY (document_id)
+    REFERENCES documents (id)
     ON DELETE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

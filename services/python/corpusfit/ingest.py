@@ -1,0 +1,281 @@
+"""Chunk cleaned Markdown, embed with local Qwen, and store the rows.
+
+Each document currently starts a new corpus. ``session_id`` is left blank and
+``corpus.last_access`` is set to NOW() on insert. When convert.py is present,
+Word, PDF, and text files are converted to Markdown before chunking.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Sequence
+from urllib.parse import unquote, urlparse
+
+from corpusfit.chunk import DEFAULT_MAX_CHARS, MarkdownChunk, chunk_markdown
+from corpusfit.qwen_embed import EmbeddingError, embed_texts
+
+_SERVICE_ROOT = Path(__file__).resolve().parents[1]
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+_MARKDOWN_SUFFIXES = {".md", ".markdown", ".txt", ".text"}
+_CONVERT_SUFFIXES = {".docx", ".pdf", ".txt", ".text", ".md"}
+_DEFAULT_DATABASE_URL = "mysql://corpusfit:password@127.0.0.1:3306/corpus_fit"
+_ALLOWED_DB_HOSTS = {"127.0.0.1", "localhost"}
+
+
+class IngestError(RuntimeError):
+    """Raised when a document cannot be ingested."""
+
+
+@dataclass(frozen=True)
+class IngestResult:
+    corpus_id: int
+    document_id: int
+    filename: str
+    chunk_count: int
+
+
+def load_cleaned_markdown(path: str | Path) -> tuple[str, str]:
+    """Return ``(filename, cleaned_markdown)`` for a local file."""
+    source = Path(path)
+    if not source.is_file():
+        raise IngestError(f"file not found: {source}")
+    suffix = source.suffix.lower()
+    filename = source.name
+    if suffix in _MARKDOWN_SUFFIXES and suffix not in {".docx", ".pdf"}:
+        markdown = _normalize_newlines(_read_text(source))
+        if suffix in {".txt", ".text"}:
+            markdown = _maybe_convert(source, markdown)
+        return filename, markdown
+    if suffix in _CONVERT_SUFFIXES:
+        markdown = _convert_required(source)
+        return filename, markdown
+    raise IngestError(
+        f"unsupported file type {suffix or '(none)'}; "
+        "expected Markdown, or a Word/PDF/text file when convert.py is present"
+    )
+
+
+def ingest_markdown(
+    markdown: str,
+    filename: str,
+    *,
+    max_chars: int = DEFAULT_MAX_CHARS,
+    connection=None,
+) -> IngestResult:
+    """Chunk, embed, and insert one cleaned Markdown document."""
+    cleaned = _normalize_newlines(markdown)
+    chunks = chunk_markdown(cleaned, max_chars=max_chars)
+    vectors = embed_texts([chunk.body for chunk in chunks]) if chunks else []
+    owns_connection = connection is None
+    conn = connection or connect()
+    try:
+        result = _insert_document(conn, filename, cleaned, chunks, vectors)
+        conn.commit()
+        return result
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        if owns_connection:
+            conn.close()
+
+
+def ingest_file(path: str | Path, *, max_chars: int = DEFAULT_MAX_CHARS) -> IngestResult:
+    filename, markdown = load_cleaned_markdown(path)
+    return ingest_markdown(markdown, filename, max_chars=max_chars)
+
+
+def connect():
+    url = database_url()
+    parsed = urlparse(url)
+    host = (parsed.hostname or "").lower()
+    if host not in _ALLOWED_DB_HOSTS:
+        raise IngestError(f"refusing database host {host or '(none)'}; use localhost")
+    database = (parsed.path or "/").lstrip("/")
+    if not database:
+        raise IngestError("DATABASE_URL must include a database name")
+    user = unquote(parsed.username or "")
+    password = unquote(parsed.password or "")
+    port = parsed.port or 3306
+    errors: list[str] = []
+    try:
+        import mariadb
+
+        conn = mariadb.connect(
+            host=parsed.hostname,
+            port=port,
+            user=user,
+            password=password,
+            database=database,
+        )
+        conn.autocommit = False
+        conn.corpusfit_paramstyle = "qmark"
+        return conn
+    except ImportError:
+        errors.append("mariadb is not installed")
+    except Exception as exc:
+        errors.append(f"mariadb connector: {exc}")
+    try:
+        import pymysql
+    except ImportError as exc:
+        errors.append("pymysql is not installed")
+        raise IngestError("could not connect to MariaDB: " + "; ".join(errors)) from exc
+    try:
+        conn = pymysql.connect(
+            host=parsed.hostname,
+            port=port,
+            user=user,
+            password=password,
+            database=database,
+            charset="utf8mb4",
+            autocommit=False,
+        )
+        conn.corpusfit_paramstyle = "format"
+        return conn
+    except Exception as exc:
+        errors.append(f"pymysql: {exc}")
+        raise IngestError("could not connect to MariaDB: " + "; ".join(errors)) from exc
+
+
+def _param(conn) -> str:
+    return "?" if getattr(conn, "corpusfit_paramstyle", "format") == "qmark" else "%s"
+
+
+def database_url() -> str:
+    env_url = os.environ.get("DATABASE_URL")
+    if env_url:
+        return env_url
+    for candidate in (_REPO_ROOT / ".env.local", _REPO_ROOT / ".env"):
+        loaded = _read_env_value(candidate, "DATABASE_URL")
+        if loaded:
+            return loaded
+    return _DEFAULT_DATABASE_URL
+
+
+def _insert_document(conn, filename: str, markdown: str, chunks: Sequence[MarkdownChunk], vectors: Sequence[Sequence[float]]) -> IngestResult:
+    if len(chunks) != len(vectors):
+        raise IngestError("chunk and embedding counts do not match")
+    mark = _param(conn)
+    with conn.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO corpus (session_id, last_access) VALUES (NULL, NOW())"
+        )
+        corpus_id = int(cursor.lastrowid)
+        cursor.execute(
+            f"INSERT INTO documents (filename, corpus_id, markdown) VALUES ({mark}, {mark}, {mark})",
+            (filename, corpus_id, markdown),
+        )
+        document_id = int(cursor.lastrowid)
+        for chunk, vector in zip(chunks, vectors):
+            cursor.execute(
+                "INSERT INTO chunks (document_id, body, vector_1500, metadata) "
+                f"VALUES ({mark}, {mark}, VEC_FromText({mark}), {mark})",
+                (
+                    document_id,
+                    chunk.body,
+                    json.dumps(list(vector)),
+                    json.dumps(chunk.metadata),
+                ),
+            )
+    return IngestResult(
+        corpus_id=corpus_id,
+        document_id=document_id,
+        filename=filename,
+        chunk_count=len(chunks),
+    )
+
+
+def _maybe_convert(source: Path, fallback: str) -> str:
+    convert_file = _convert_file()
+    if convert_file is None:
+        return fallback
+    return _normalize_newlines(convert_file(source))
+
+
+def _convert_required(source: Path) -> str:
+    convert_file = _convert_file()
+    if convert_file is None:
+        raise IngestError(
+            f"{source.suffix} needs convert.py from the document-to-Markdown converter"
+        )
+    return _normalize_newlines(convert_file(source))
+
+
+def _convert_file():
+    try:
+        from corpusfit.convert import convert_file
+    except ImportError:
+        return None
+    return convert_file
+
+
+def _normalize_newlines(text: str) -> str:
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _read_text(path: Path) -> str:
+    data = path.read_bytes()
+    for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def _read_env_value(path: Path, key: str) -> str | None:
+    if not path.is_file():
+        return None
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, value = line.split("=", 1)
+        if name.strip() == key:
+            return value.strip().strip("'").strip('"')
+    return None
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m corpusfit.ingest",
+        description="Chunk cleaned Markdown, embed with local Qwen, and store the rows.",
+    )
+    parser.add_argument("inputs", nargs="+", help="Markdown files, or convertible documents")
+    parser.add_argument(
+        "--max-chars",
+        type=int,
+        default=DEFAULT_MAX_CHARS,
+        help=f"Maximum characters per chunk (default {DEFAULT_MAX_CHARS})",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if str(_SERVICE_ROOT) not in sys.path:
+        sys.path.insert(0, str(_SERVICE_ROOT))
+    try:
+        for item in args.inputs:
+            result = ingest_file(item, max_chars=args.max_chars)
+            print(
+                f"{result.filename}: corpus_id={result.corpus_id} "
+                f"document_id={result.document_id} chunks={result.chunk_count}"
+            )
+    except (IngestError, EmbeddingError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # pragma: no cover - unexpected IO/database failures
+        print(f"error: ingest failed: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -81,3 +81,11 @@ python -m corpusfit
 ```
 
 On Unix, activate with `source .venv/bin/activate`. The service listens on http://127.0.0.1:8000 and exposes `/health`, `/embed`, `/train`, and `/project`. Until a third-party embedding model is configured, `/embed` returns deterministic stub vectors for local pipeline checks.
+
+Chunk and embed cleaned Markdown with local Qwen (`http://127.0.0.1:11434`) and MariaDB:
+
+```
+python -m corpusfit.ingest path\to\document.md
+```
+
+Each document starts a new corpus. `chunks.metadata` stores the chunk start offset in the cleaned Markdown.
