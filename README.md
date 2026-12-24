@@ -106,3 +106,11 @@ python -m corpusfit.retrieve --corpus-id 1 --question "What is a piston?"
 ```
 
 The question is chunked with the same rules as documents, embedded with local Qwen, and projected with that corpus encoder. Corpus chunks whose 256-d cosine similarity is greater than 0.75 are re-ranked on their 1500-d vectors. The top 5 to 8 hits are kept, and the cutoff is the steepest consecutive similarity drop in that window.
+
+Score retrieval with synthetic known-item questions built from stored chunks:
+
+```
+python -m corpusfit.known_item --corpus-id 1
+```
+
+Each eligible chunk becomes a question whose relevant set is that chunk id. Neighboring chunks are not treated as relevant. `k` is the same dropoff `keep_count` retrieval already uses. Recall@k and Hit Rate@k are logged per `corpus_id`. `--generate-only` prints the questions without retrieval.
