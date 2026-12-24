@@ -98,3 +98,11 @@ python -m corpusfit.fit --corpus-id 1
 ```
 
 The network is 1500 → 1024 → 512 → 256 and is trained with reconstruction loss. The encoder is saved under `services/python/var/encoders`; the decoder is discarded after training. Each corpus is fitted on its own embeddings only.
+
+Retrieve passages for a question against one fitted corpus:
+
+```
+python -m corpusfit.retrieve --corpus-id 1 --question "What is a piston?"
+```
+
+The question is chunked with the same rules as documents, embedded with local Qwen, and projected with that corpus encoder. Corpus chunks whose 256-d cosine similarity is greater than 0.75 are re-ranked on their 1500-d vectors. The top 5 to 8 hits are kept, and the cutoff is the steepest consecutive similarity drop in that window.
