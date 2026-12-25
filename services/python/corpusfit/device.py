@@ -1,9 +1,11 @@
 """Choose CPU or GPU for CorpusFit array work.
 
-The default install includes Torch. CUDA is used when Torch can allocate on a
-local GPU; CuPy is a secondary probe if it is already installed. NumPy is the
-CPU fallback. A GPU is never required: missing drivers, a missing CUDA runtime,
-or a failed allocation all select CPU and keep the rest of the pipeline running.
+The default install includes Torch. Linux PyPI wheels are CUDA-capable; Windows
+PyPI wheels are CPU-only, so a Windows NVIDIA GPU needs the CUDA Torch index
+from the README. CUDA is used when Torch can allocate on a local GPU; CuPy is a
+secondary probe if it is already installed. NumPy is the CPU fallback. A GPU is
+never required: missing drivers, a missing CUDA runtime, or a failed allocation
+all select CPU and keep the rest of the pipeline running.
 
 Qwen embeddings stay on the local Ollama process at ``http://127.0.0.1:11434``.
 This module does not reimplement that model. When Ollama already owns the GPU,
