@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from corpusfit import EMBEDDING_DIM, MANIFOLD_DIM
 from corpusfit.autoencoder import Autoencoder
+from corpusfit.device import selected_device_info
 from corpusfit.embed import embed_texts
 from corpusfit.fit import FitError
 from corpusfit.ingest import IngestError, connect
@@ -119,6 +120,7 @@ def health() -> dict:
         "encoder_dir": str(ENCODER_DIR),
         "qwen_reachable": qwen_reachable(),
         "database": database,
+        "compute": selected_device_info(),
     }
 
 

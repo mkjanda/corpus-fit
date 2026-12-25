@@ -64,7 +64,7 @@ The interface includes a developer log that records uploads, removals, page-limi
 ## Stack
 
 - Next.js (React) frontend and API routes
-- Python service for page counts, ingest, training, projection, and retrieval (CPU-only is sufficient for user collections)
+- Python service for page counts, ingest, training, projection, and retrieval. CPU is sufficient; a usable CUDA GPU is used when Torch or CuPy can run on it
 - MariaDB for corpus, document, and chunk rows, including 1500-d and 256-d vectors
 - Local Qwen embeddings at `http://127.0.0.1:11434` when that service is reachable; otherwise the web train and ask paths use deterministic stub vectors and say so
 
@@ -106,6 +106,14 @@ npm test
 
 The unit tests cover the 50-page estimate, the combined collection page cap, the 20-question daily cap, and log verbosity filtering. They do not need MariaDB.
 
+Python tests (from `services/python`):
+
+```
+python -m unittest discover -s tests
+```
+
+`tests/test_device.py` checks device selection. With no usable GPU it asserts the CPU fallback. When a CUDA GPU and Torch or CuPy are present, it asserts that autoencoder weights and train/project steps run on that device. GPU-only cases are skipped when no GPU is present. The CPU path is always covered. `CORPUSFIT_DEVICE=cpu` forces CPU even if a GPU is visible.
+
 Python service (from `services/python`):
 
 ```
@@ -115,7 +123,9 @@ pip install -r requirements.txt
 python -m corpusfit
 ```
 
-On Unix, activate with `source .venv/bin/activate`. The service listens on http://127.0.0.1:8000 and exposes `/health`, `/embed`, `/train`, `/project`, `/pages`, `/collections/build`, `/collections/increment`, and `/retrieve`. Until a third-party embedding model is configured, `/embed` returns deterministic stub vectors for local pipeline checks. The web train and ask paths call local Qwen when it is reachable.
+On Unix, activate with `source .venv/bin/activate`. The service listens on http://127.0.0.1:8000 and exposes `/health`, `/embed`, `/train`, `/project`, `/pages`, `/collections/build`, `/collections/increment`, and `/retrieve`. `/health` reports the selected compute device. Until a third-party embedding model is configured, `/embed` returns deterministic stub vectors for local pipeline checks. The web train and ask paths call local Qwen when it is reachable. Local Qwen stays on Ollama at `http://127.0.0.1:11434`; CorpusFit does not reimplement those embeddings. If that process already uses the GPU, autoencoder training, projection, and in-process matrix work still use CUDA when Torch or CuPy can allocate on it.
+
+Device selection probes Torch CUDA first, then CuPy. If neither library can run on a GPU, the service logs the choice and uses NumPy on CPU. A GPU is not required. Optional CUDA builds of Torch or CuPy can be installed separately; they are not listed in `requirements.txt`.
 
 Chunk and embed cleaned Markdown with local Qwen and MariaDB:
 

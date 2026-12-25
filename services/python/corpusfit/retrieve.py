@@ -38,6 +38,7 @@ import numpy as np
 
 from corpusfit import EMBEDDING_DIM, MANIFOLD_DIM
 from corpusfit.chunk import DEFAULT_MAX_CHARS, MarkdownChunk, chunk_markdown
+from corpusfit.device import max_cosine_against_matrix
 from corpusfit.fit import FitError, encoder_dir, parse_vector
 from corpusfit.ingest import IngestError, _param, connect
 from corpusfit.project import encoder_path, project_vectors
@@ -174,6 +175,9 @@ def max_cosine_against_questions(
         queries = queries.reshape(1, -1)
     if queries.ndim != 2 or queries.shape[0] == 0:
         raise RetrieveError("question vectors must be a non-empty matrix")
+    gpu_score = max_cosine_against_matrix(corpus_vector, queries)
+    if gpu_score is not None:
+        return gpu_score
     best = -1.0
     for row in queries:
         best = max(best, cosine_similarity(corpus_vector, row))

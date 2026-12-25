@@ -14,6 +14,7 @@ import numpy as np
 
 from corpusfit import EMBEDDING_DIM, MANIFOLD_DIM
 from corpusfit.autoencoder import Autoencoder
+from corpusfit.device import select_device
 
 
 def encoder_path(root: Path, collection_id: str) -> Path:
@@ -47,6 +48,7 @@ def project_vectors(encoder_file: Path, vectors: np.ndarray) -> np.ndarray:
         matrix = matrix.reshape(1, -1)
     if matrix.ndim != 2 or matrix.shape[1] != EMBEDDING_DIM:
         raise ValueError(f"expected vectors of shape (N, {EMBEDDING_DIM})")
+    select_device(log=True)
     model = Autoencoder.load_encoder(encoder_file)
     projected = model.encode(matrix)
     if projected.shape[1] != MANIFOLD_DIM:

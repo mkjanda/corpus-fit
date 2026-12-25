@@ -16,8 +16,10 @@ A linear projection of the same rank would be ordinary PCA; the extra hidden
 layers let nearby document embeddings stay nearby even when the collection
 does not lie on a flat subspace.
 
-This module is NumPy-only so a user collection can be fitted on CPU without
-a deep-learning framework.
+CPU training and projection use NumPy. When a usable CUDA device is present,
+the same steps run on that GPU through Torch or CuPy. Saved encoder files
+stay NumPy ``.npz`` archives so a collection trained on one device still
+loads on the other.
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from pathlib import Path
 import numpy as np
 
 from corpusfit import EMBEDDING_DIM, HIDDEN_DIMS, MANIFOLD_DIM
+from corpusfit.device import as_numpy, device_of, resolve_compute, select_device
 
 
 def _relu(x: np.ndarray) -> np.ndarray:
@@ -62,27 +65,50 @@ class Autoencoder:
     the decoder (they rebuild 1500-d from that code).
     """
 
-    def __init__(self, rng: np.random.Generator | None = None) -> None:
+    def __init__(
+        self,
+        rng: np.random.Generator | None = None,
+        device: str | None = None,
+    ) -> None:
         # A fixed default seed keeps skeleton /train runs reproducible. Callers
         # that want a different initialisation can pass their own generator.
         rng = rng or np.random.default_rng(0)
+        self.compute = resolve_compute(force=device)
+        self.device = self.compute.device
+        self.last_compute_device = self.device
 
         # Full stack used during training. After discard_decoder() only the
         # first three layers remain meaningful.
         dims = [EMBEDDING_DIM, *HIDDEN_DIMS, MANIFOLD_DIM, *reversed(HIDDEN_DIMS), EMBEDDING_DIM]
-        self.weights: list[np.ndarray | None] = []
-        self.biases: list[np.ndarray | None] = []
+        self.weights: list = []
+        self.biases: list = []
         for fan_in, fan_out in zip(dims, dims[1:]):
             # He initialisation: variance 2/fan_in is the usual choice when the
             # following activation is ReLU, and it also works for the linear
             # output layer at this scale.
             scale = np.sqrt(2.0 / fan_in)
-            self.weights.append(rng.normal(0.0, scale, size=(fan_in, fan_out)))
-            self.biases.append(np.zeros(fan_out, dtype=np.float64))
+            self.weights.append(self.compute.from_numpy(rng.normal(0.0, scale, size=(fan_in, fan_out))))
+            self.biases.append(self.compute.from_numpy(np.zeros(fan_out, dtype=np.float64)))
 
         # Encoder layers are indices 0, 1, 2. Index 3 is the first decoder layer.
         self.bottleneck_index = 3
         self.decoder_discarded = False
+
+    @property
+    def parameter_device(self) -> str:
+        """Device that currently holds the first live weight matrix."""
+        for weight in self.weights:
+            if weight is not None:
+                return device_of(weight)
+        return self.device
+
+    def numpy_weights(self) -> list[np.ndarray | None]:
+        """Host copies of every live weight matrix."""
+        return [None if weight is None else as_numpy(weight) for weight in self.weights]
+
+    def numpy_biases(self) -> list[np.ndarray | None]:
+        """Host copies of every live bias vector."""
+        return [None if bias is None else as_numpy(bias) for bias in self.biases]
 
     def _require_decoder(self) -> None:
         """Refuse reconstruction after the decoder weights have been dropped."""
@@ -91,7 +117,7 @@ class Autoencoder:
                 "decoder was discarded after training; only encode() is available"
             )
 
-    def _layer(self, index: int) -> tuple[np.ndarray, np.ndarray]:
+    def _layer(self, index: int):
         """Return one weight matrix and bias, or raise if that layer is gone."""
         weight = self.weights[index]
         bias = self.biases[index]
@@ -99,7 +125,10 @@ class Autoencoder:
             raise RuntimeError(f"layer {index} is no longer available")
         return weight, bias
 
-    def _forward(self, x: np.ndarray) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    def _place(self, array: np.ndarray):
+        return self.compute.from_numpy(np.asarray(array, dtype=np.float64))
+
+    def _forward(self, x) -> tuple[list, list]:
         """Run the full autoencoder and keep every activation for backprop.
 
         Returns ``(activations, preacts)``:
@@ -112,15 +141,17 @@ class Autoencoder:
         layer is linear so the reconstruction can match the original embedding.
         """
         self._require_decoder()
-        activations = [x]
-        preacts: list[np.ndarray] = []
-        hidden = x
+        hidden = x if not isinstance(x, np.ndarray) else self._place(x)
+        self.last_compute_device = device_of(hidden)
+        activations = [hidden]
+        preacts: list = []
         last = len(self.weights) - 1
+        compute = self.compute
         for i in range(len(self.weights)):
             weight, bias = self._layer(i)
-            z = hidden @ weight + bias
+            z = compute.add(compute.matmul(hidden, weight), bias)
             preacts.append(z)
-            hidden = z if i == last else _relu(z)
+            hidden = z if i == last else compute.relu(z)
             activations.append(hidden)
         return activations, preacts
 
@@ -136,18 +167,21 @@ class Autoencoder:
             x = x.reshape(1, -1)
         if x.ndim != 2 or x.shape[1] != EMBEDDING_DIM:
             raise ValueError(f"expected vectors of shape (N, {EMBEDDING_DIM})")
-        hidden = np.asarray(x, dtype=np.float64)
+        hidden = self._place(np.asarray(x, dtype=np.float64))
+        self.last_compute_device = device_of(hidden)
+        compute = self.compute
         for i in range(self.bottleneck_index):
             weight, bias = self._layer(i)
-            hidden = _relu(hidden @ weight + bias)
-        if hidden.shape[1] != MANIFOLD_DIM:
+            hidden = compute.relu(compute.add(compute.matmul(hidden, weight), bias))
+        encoded = compute.to_numpy(hidden)
+        if encoded.shape[1] != MANIFOLD_DIM:
             raise RuntimeError("encoder output is not 256-dimensional")
-        return hidden
+        return encoded
 
     def reconstruct(self, x: np.ndarray) -> np.ndarray:
         """Encode then decode. Available only while the decoder is still present."""
         activations, _ = self._forward(x)
-        return activations[-1]
+        return self.compute.to_numpy(activations[-1])
 
     def reconstruction_loss(self, vectors: np.ndarray) -> float:
         """Mean squared reconstruction error over ``vectors``.
@@ -156,7 +190,8 @@ class Autoencoder:
         is discarded, which is useful for tests and for logging.
         """
         recon = self.reconstruct(vectors)
-        return float(np.mean((recon - vectors) ** 2))
+        host = np.asarray(vectors, dtype=np.float64)
+        return float(np.mean((recon - host) ** 2))
 
     def train(
         self,
@@ -194,35 +229,41 @@ class Autoencoder:
         # reloaded encoder and a freshly trained one stay comparable in tests.
         rng = np.random.default_rng(1)
         last_loss = 0.0
+        compute = self.compute
+        select_device(log=True)
         for epoch in range(1, epochs + 1):
             order = rng.permutation(n)
             epoch_loss = 0.0
             for start in range(0, n, batch_size):
-                batch = data[order[start : start + batch_size]]
+                batch = self._place(data[order[start : start + batch_size]])
+                self.last_compute_device = device_of(batch)
                 activations, preacts = self._forward(batch)
                 recon = activations[-1]
 
                 # Reconstruction loss for this batch: mean of squared residuals.
-                error = recon - batch
-                epoch_loss += float(np.mean(error ** 2)) * batch.shape[0]
+                error = compute.subtract(recon, batch)
+                epoch_loss += compute.mean_square(error) * int(batch.shape[0])
 
                 # d/d(recon) of mean((recon - batch)^2) = 2/B * (recon - batch).
-                grad = (2.0 / batch.shape[0]) * error
+                grad = compute.scale(error, 2.0 / int(batch.shape[0]))
 
                 # Backpropagate from the output layer toward the input.
                 for i in reversed(range(len(self.weights))):
                     weight, _bias = self._layer(i)
                     # Gradient of a linear layer y = xW + b.
-                    dw = activations[i].T @ grad
-                    db = grad.sum(axis=0)
+                    dw = compute.matmul(compute.transpose(activations[i]), grad)
+                    db = compute.sum_rows(grad)
                     if i > 0:
                         # Push the gradient through this layer, then through
                         # the ReLU that produced the previous activation.
-                        grad = (grad @ weight.T) * _relu_grad(preacts[i - 1])
-                    self.weights[i] = weight - lr * dw
+                        grad = compute.multiply(
+                            compute.matmul(grad, compute.transpose(weight)),
+                            compute.relu_grad(preacts[i - 1]),
+                        )
+                    self.weights[i] = compute.subtract(weight, compute.scale(dw, lr))
                     bias = self.biases[i]
                     assert bias is not None
-                    self.biases[i] = bias - lr * db
+                    self.biases[i] = compute.subtract(bias, compute.scale(db, lr))
             last_loss = epoch_loss / n
             if on_epoch is not None:
                 on_epoch(epoch, epochs, last_loss)
@@ -251,25 +292,25 @@ class Autoencoder:
         payload: dict[str, np.ndarray] = {}
         for i in range(self.bottleneck_index):
             weight, bias = self._layer(i)
-            payload[f"w{i}"] = weight
-            payload[f"b{i}"] = bias
+            payload[f"w{i}"] = as_numpy(weight)
+            payload[f"b{i}"] = as_numpy(bias)
         np.savez(path, **payload)
 
     @classmethod
-    def load_encoder(cls, path: Path) -> "Autoencoder":
+    def load_encoder(cls, path: Path, device: str | None = None) -> "Autoencoder":
         """Rebuild an encoder-only model from a file written by ``save_encoder``.
 
         A fresh autoencoder is allocated so the layer shapes match, then the
         three encoder matrices are overwritten from disk and the decoder is
         discarded. The returned object can ``encode`` but cannot ``reconstruct``.
         """
-        model = cls()
+        model = cls(device=device)
         # Copy arrays out of the archive so Windows can delete the file after
         # the context manager closes the zip handle.
         with np.load(path) as data:
             for i in range(model.bottleneck_index):
-                model.weights[i] = np.array(data[f"w{i}"], copy=True)
-                model.biases[i] = np.array(data[f"b{i}"], copy=True)
+                model.weights[i] = model._place(np.array(data[f"w{i}"], copy=True))
+                model.biases[i] = model._place(np.array(data[f"b{i}"], copy=True))
         model.discard_decoder()
         return model
 
@@ -286,18 +327,18 @@ class Autoencoder:
         payload: dict[str, np.ndarray] = {}
         for i in range(len(self.weights)):
             weight, bias = self._layer(i)
-            payload[f"w{i}"] = weight
-            payload[f"b{i}"] = bias
+            payload[f"w{i}"] = as_numpy(weight)
+            payload[f"b{i}"] = as_numpy(bias)
         np.savez(path, **payload)
 
     @classmethod
-    def load_checkpoint(cls, path: Path) -> "Autoencoder":
+    def load_checkpoint(cls, path: Path, device: str | None = None) -> "Autoencoder":
         """Rebuild a trainable autoencoder from ``save_checkpoint``."""
-        model = cls()
+        model = cls(device=device)
         with np.load(path) as data:
             for i in range(len(model.weights)):
-                model.weights[i] = np.array(data[f"w{i}"], copy=True)
-                model.biases[i] = np.array(data[f"b{i}"], copy=True)
+                model.weights[i] = model._place(np.array(data[f"w{i}"], copy=True))
+                model.biases[i] = model._place(np.array(data[f"b{i}"], copy=True))
         model.decoder_discarded = False
         return model
 
@@ -305,6 +346,6 @@ class Autoencoder:
         """Copy encoder layers from a previously saved encoder-only model."""
         for i in range(self.bottleneck_index):
             weight, bias = encoder._layer(i)
-            self.weights[i] = np.array(weight, copy=True)
-            self.biases[i] = np.array(bias, copy=True)
+            self.weights[i] = self._place(as_numpy(weight))
+            self.biases[i] = self._place(as_numpy(bias))
         self.decoder_discarded = False

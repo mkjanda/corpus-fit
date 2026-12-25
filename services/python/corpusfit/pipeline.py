@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Sequence
 
+from corpusfit.device import select_device
 from corpusfit.fit import FitError, encoder_dir, fine_tune_corpus, fit_corpus
 from corpusfit.ingest import (
     IngestError,
@@ -193,7 +194,8 @@ def build_collection(
             level="info",
             percent=55,
             message=(
-                f"Training the 1500-1024-512-256 autoencoder on {chunk_count} chunks."
+                f"Training the 1500-1024-512-256 autoencoder on {chunk_count} chunks "
+                f"using {select_device().name}."
             ),
         )
 
@@ -406,7 +408,7 @@ def increment_collection(
             percent=55,
             message=(
                 f"Continuing from the saved encoder for collection {corpus_id} "
-                f"with {new_chunks} new chunks."
+                f"with {new_chunks} new chunks on {select_device().name}."
             ),
         )
 
