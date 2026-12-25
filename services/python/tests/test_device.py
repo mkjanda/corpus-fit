@@ -20,7 +20,8 @@ from corpusfit.autoencoder import Autoencoder  # noqa: E402
 from corpusfit.device import (  # noqa: E402
     as_numpy,
     device_of,
-    gpu_available,
+    gpu_present,
+    max_cosine_against_matrix,
     reset_device_cache,
     select_device,
 )
@@ -46,9 +47,9 @@ class DeviceSelectionTests(unittest.TestCase):
     def tearDown(self) -> None:
         reset_device_cache()
 
-    def test_no_usable_gpu_selects_cpu(self) -> None:
-        if gpu_available():
-            self.skipTest("a usable GPU is present; CPU fallback is covered separately")
+    def test_no_gpu_selects_cpu(self) -> None:
+        if gpu_present():
+            self.skipTest("a GPU is present; CUDA use is asserted separately")
         with patch.dict(os.environ, {"CORPUSFIT_DEVICE": "auto"}, clear=False):
             reset_device_cache()
             info = select_device()
@@ -73,8 +74,8 @@ class DeviceSelectionTests(unittest.TestCase):
         self.assertEqual(device_of(encoded), "cpu")
 
     def test_cuda_request_falls_back_when_no_gpu(self) -> None:
-        if gpu_available():
-            self.skipTest("a usable GPU is present")
+        if gpu_present():
+            self.skipTest("a GPU is present")
         with patch.dict(os.environ, {"CORPUSFIT_DEVICE": "cuda"}, clear=False):
             reset_device_cache()
             info = select_device()
@@ -114,7 +115,7 @@ class DeviceSelectionTests(unittest.TestCase):
         self.assertAlmostEqual(score, 1.0)
 
 
-@unittest.skipUnless(gpu_available(), "no usable CUDA GPU is present")
+@unittest.skipUnless(gpu_present(), "no GPU is present")
 class GpuUtilizationTests(unittest.TestCase):
     def setUp(self) -> None:
         reset_device_cache()
@@ -130,8 +131,10 @@ class GpuUtilizationTests(unittest.TestCase):
         self.assertIn(info.backend, {"torch", "cupy"})
         self.assertTrue(info.is_cuda)
 
-    def test_model_and_tensors_land_on_the_gpu(self) -> None:
-        model = Autoencoder(rng=np.random.default_rng(0))
+    def test_training_and_projection_run_on_the_gpu(self) -> None:
+        with patch.dict(os.environ, {"CORPUSFIT_DEVICE": "auto"}, clear=False):
+            reset_device_cache()
+            model = Autoencoder(rng=np.random.default_rng(0))
         self.assertEqual(model.device, "cuda")
         self.assertEqual(model.parameter_device, "cuda")
         for weight in model.weights:
@@ -149,7 +152,11 @@ class GpuUtilizationTests(unittest.TestCase):
 
         loss = model.train(vectors, epochs=2, batch_size=6)
         self.assertTrue(np.isfinite(loss))
-        self.assertEqual(model.last_compute_device, "cuda")
+        self.assertEqual(
+            model.last_compute_device,
+            "cuda",
+            "training ran, but it did not stay on the GPU",
+        )
         self.assertEqual(model.parameter_device, "cuda")
         for weight in model.weights:
             self.assertEqual(device_of(weight), "cuda")
@@ -163,11 +170,18 @@ class GpuUtilizationTests(unittest.TestCase):
             self.assertEqual(loaded.parameter_device, "cuda")
             projected = project_vectors(path, vectors)
             self.assertEqual(projected.shape, (6, MANIFOLD_DIM))
-            np.testing.assert_allclose(projected, loaded.encode(vectors))
+            loaded_again = Autoencoder.load_encoder(path)
+            projected_again = loaded_again.encode(vectors)
+            self.assertEqual(
+                loaded_again.last_compute_device,
+                "cuda",
+                "projection ran, but it did not stay on the GPU",
+            )
+            np.testing.assert_allclose(projected, projected_again)
             host_weight = as_numpy(loaded.weights[0])
             self.assertEqual(host_weight.shape, (EMBEDDING_DIM, 1024))
 
-    def test_gpu_cosine_matches_the_cpu_score(self) -> None:
+    def test_retrieval_matrix_work_runs_on_the_gpu(self) -> None:
         left = np.zeros(MANIFOLD_DIM, dtype=np.float64)
         left[0] = 1.0
         questions = np.vstack([left, np.roll(left, 1)])
@@ -176,7 +190,12 @@ class GpuUtilizationTests(unittest.TestCase):
             cpu_score = max_cosine_against_questions(left, questions)
         with patch.dict(os.environ, {"CORPUSFIT_DEVICE": "auto"}, clear=False):
             reset_device_cache()
+            gpu_matrix_score = max_cosine_against_matrix(left, questions)
             gpu_score = max_cosine_against_questions(left, questions)
+        self.assertIsNotNone(
+            gpu_matrix_score,
+            "a GPU is present, but retrieval matrix work stayed on CPU",
+        )
         self.assertAlmostEqual(cpu_score, gpu_score, places=6)
 
 

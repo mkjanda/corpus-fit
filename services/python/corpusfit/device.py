@@ -1,9 +1,9 @@
 """Choose CPU or GPU for CorpusFit array work.
 
-CUDA is used only when a probe against an installed array library succeeds.
-Torch is tried first, then CuPy. NumPy is always available and is the CPU
-fallback. A GPU is never required: missing drivers, missing libraries, or a
-failed allocation all select CPU and keep the rest of the pipeline running.
+The default install includes Torch. CUDA is used when Torch can allocate on a
+local GPU; CuPy is a secondary probe if it is already installed. NumPy is the
+CPU fallback. A GPU is never required: missing drivers, a missing CUDA runtime,
+or a failed allocation all select CPU and keep the rest of the pipeline running.
 
 Qwen embeddings stay on the local Ollama process at ``http://127.0.0.1:11434``.
 This module does not reimplement that model. When Ollama already owns the GPU,
@@ -121,6 +121,47 @@ def gpu_available() -> bool:
     return backend is not None
 
 
+def gpu_present() -> bool:
+    """True when this machine exposes an NVIDIA GPU, even if CUDA cannot run yet.
+
+    Tests skip GPU-only checks only when this is false. If a GPU is visible but
+    training stayed on CPU, those checks fail instead of skipping.
+    """
+    from pathlib import Path
+
+    if any(Path("/dev").glob("nvidia[0-9]*")):
+        return True
+    try:
+        import subprocess
+
+        listed = subprocess.run(
+            ["nvidia-smi", "-L"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if listed.returncode == 0 and "GPU" in (listed.stdout or ""):
+            return True
+    except Exception:
+        pass
+    try:
+        import torch
+
+        if bool(torch.cuda.is_available()) and int(torch.cuda.device_count()) > 0:
+            return True
+    except Exception:
+        pass
+    try:
+        import cupy
+
+        if int(cupy.cuda.runtime.getDeviceCount()) > 0:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def select_device(force: str | None = None, *, log: bool = True) -> DeviceInfo:
     """Pick CPU or CUDA and optionally log the choice.
 
@@ -195,6 +236,7 @@ def selected_device_info() -> dict[str, str | bool]:
         "backend": info.backend,
         "requested": info.requested,
         "gpu_available": gpu_available(),
+        "gpu_present": gpu_present(),
         "reason": info.reason,
     }
 

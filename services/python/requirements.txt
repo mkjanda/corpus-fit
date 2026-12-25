@@ -1,10 +1,9 @@
 fastapi>=0.115.0
 uvicorn>=0.32.0
 numpy>=2.0.0
-# Optional GPU backends. CorpusFit uses CUDA when torch or cupy can run on a
-# local GPU; otherwise training and projection stay on NumPy CPU.
-# torch
-# cupy
+# Default install includes Torch so a usable CUDA GPU is selected automatically.
+# CPU-only machines still install Torch; CUDA is used only when a GPU runtime works.
+torch>=2.2.0
 pydantic>=2.0.0
 python-docx>=1.1.0
 pdfplumber>=0.11.0
