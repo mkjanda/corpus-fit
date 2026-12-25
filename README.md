@@ -64,7 +64,7 @@ The interface includes a developer log that records uploads, removals, page-limi
 ## Stack
 
 - Next.js (React) frontend and API routes
-- Python service for page counts, ingest, training, projection, and retrieval (CPU-only is sufficient for user collections)
+- Python service for page counts, ingest, training, projection, and retrieval. Linux `pip install torch` installs a CUDA-capable wheel. Windows `pip install torch` installs a CPU-only wheel, so a Windows NVIDIA GPU needs the CUDA Torch index. A usable CUDA GPU is used for autoencoder training, projection, and retrieval matrix work; otherwise those steps stay on CPU
 - MariaDB for corpus, document, and chunk rows, including 1500-d and 256-d vectors
 - Local Qwen embeddings at `http://127.0.0.1:11434` when that service is reachable; otherwise the web train and ask paths use deterministic stub vectors and say so
 
@@ -106,6 +106,14 @@ npm test
 
 The unit tests cover the 50-page estimate, the combined collection page cap, the 20-question daily cap, and log verbosity filtering. They do not need MariaDB.
 
+Python tests (from `services/python`):
+
+```
+python -m unittest discover -s tests
+```
+
+`tests/test_device.py` checks device selection. With no GPU it asserts the CPU fallback. When a GPU is present, it fails if autoencoder training, projection, or retrieval matrix work did not run on that GPU. GPU-only cases are skipped only when no GPU is present. The CPU path is always covered. `CORPUSFIT_DEVICE=cpu` forces CPU even if a GPU is visible.
+
 Python service (from `services/python`):
 
 ```
@@ -115,7 +123,27 @@ pip install -r requirements.txt
 python -m corpusfit
 ```
 
-On Unix, activate with `source .venv/bin/activate`. The service listens on http://127.0.0.1:8000 and exposes `/health`, `/embed`, `/train`, `/project`, `/pages`, `/collections/build`, `/collections/increment`, and `/retrieve`. Until a third-party embedding model is configured, `/embed` returns deterministic stub vectors for local pipeline checks. The web train and ask paths call local Qwen when it is reachable.
+On Unix, activate with `source .venv/bin/activate`.
+
+`pip install torch` does not install the same build on every OS. The current PyPI Windows wheel is CPU-only (`2.16.0+cpu`, `torch.version.cuda` is unset). The current PyPI Linux wheel is CUDA-capable (`2.16.0+cu132`). `pip install -r requirements.txt` follows that default, so Linux gets a CUDA-capable Torch and Windows gets a CPU Torch.
+
+On Windows, `pip install -r requirements.txt` is the CPU install and is enough when there is no GPU. When `nvidia-smi` shows a GPU, replace Torch with the CUDA 13.2 wheel after the requirements install:
+
+```
+pip install --upgrade torch --index-url https://download.pytorch.org/whl/cu132
+```
+
+That CUDA wheel still runs on CPU if CUDA later turns out to be unusable. Confirm the build with:
+
+```
+python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda.is_available())"
+```
+
+A Windows GPU install should print a `+cu132` version. If the NVIDIA driver is older than CUDA 13.2, use the matching index from the PyTorch install selector instead of `cu132`.
+
+The service listens on http://127.0.0.1:8000 and exposes `/health`, `/embed`, `/train`, `/project`, `/pages`, `/collections/build`, `/collections/increment`, and `/retrieve`. `/health` reports the selected compute device. Until a third-party embedding model is configured, `/embed` returns deterministic stub vectors for local pipeline checks. The web train and ask paths call local Qwen when it is reachable. Local Qwen stays on Ollama at `http://127.0.0.1:11434`; CorpusFit does not reimplement those embeddings. If that process already uses the GPU, autoencoder training, projection, and in-process matrix work still use CUDA when Torch can allocate on it.
+
+Device selection probes Torch CUDA first, then CuPy if that library is already installed. If no GPU is present, or Torch cannot use a CUDA runtime, the service logs the choice and uses NumPy on CPU. A GPU is not required. `CORPUSFIT_DEVICE=cpu` keeps the CPU path even when a GPU is visible.
 
 Chunk and embed cleaned Markdown with local Qwen and MariaDB:
 

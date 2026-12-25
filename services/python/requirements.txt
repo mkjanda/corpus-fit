@@ -1,6 +1,9 @@
 fastapi>=0.115.0
 uvicorn>=0.32.0
 numpy>=2.0.0
+# Linux PyPI wheels for Torch are CUDA-capable. Windows PyPI wheels are CPU-only.
+# On Windows with an NVIDIA GPU, install the CUDA wheel from the README after this file.
+torch>=2.2.0
 pydantic>=2.0.0
 python-docx>=1.1.0
 pdfplumber>=0.11.0

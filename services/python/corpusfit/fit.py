@@ -38,6 +38,7 @@ import numpy as np
 
 from corpusfit import EMBEDDING_DIM, MANIFOLD_DIM
 from corpusfit.autoencoder import Autoencoder
+from corpusfit.device import as_numpy, select_device
 from corpusfit.ingest import IngestError, _param, connect
 from corpusfit.project import checkpoint_path, encoder_path
 
@@ -243,7 +244,9 @@ def encoder_weights_changed(before: Autoencoder, after: Autoencoder) -> bool:
     for i in range(before.bottleneck_index):
         left_w, left_b = before._layer(i)
         right_w, right_b = after._layer(i)
-        if not np.array_equal(left_w, right_w) or not np.array_equal(left_b, right_b):
+        if not np.array_equal(as_numpy(left_w), as_numpy(right_w)) or not np.array_equal(
+            as_numpy(left_b), as_numpy(right_b)
+        ):
             return True
     return False
 
@@ -314,9 +317,20 @@ def fine_tune_corpus(
                 }
             )
 
+        device = select_device()
         model = load_model_for_finetune(root, corpus_id)
         before = Autoencoder()
         before.restore_encoder_weights(model)
+        if on_progress is not None:
+            on_progress(
+                {
+                    "stage": "train",
+                    "message": (
+                        f"Fine-tuning corpus {corpus_id} on {device.name} "
+                        f"(backend={device.backend})."
+                    ),
+                }
+            )
 
         def _on_epoch(epoch: int, total: int, loss: float) -> None:
             if on_progress is None:
@@ -410,6 +424,17 @@ def fit_corpus(
                     "message": (
                         f"Loaded {len(chunk_ids)} chunk vectors "
                         f"({EMBEDDING_DIM}-d) for corpus {corpus_id}."
+                    ),
+                }
+            )
+        device = select_device()
+        if on_progress is not None:
+            on_progress(
+                {
+                    "stage": "train",
+                    "message": (
+                        f"Training corpus {corpus_id} on {device.name} "
+                        f"(backend={device.backend})."
                     ),
                 }
             )

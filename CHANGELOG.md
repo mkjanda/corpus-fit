@@ -1,0 +1,47 @@
+# Changelog
+
+All notable changes to CorpusFit are recorded here.
+
+## Unreleased
+
+### GPU support
+
+- CorpusFit detects whether a usable CUDA GPU is present and logs the device it chose.
+- When a usable GPU is present, autoencoder training, projection onto the 256-d manifold, and retrieval matrix work run on that GPU.
+- When no GPU is present, or CUDA cannot be used, those steps stay on the CPU. Setting `CORPUSFIT_DEVICE=cpu` keeps the CPU path even if a GPU is visible.
+- Device tests cover CPU selection and use. GPU-only checks skip only when no GPU is present, and they fail if a visible GPU was not used for training, projection, or retrieval matrix work.
+- Default `pip install torch` installs a CUDA-capable wheel on Linux and a CPU-only wheel on Windows. On Windows with an NVIDIA GPU, the documented install upgrades Torch from the CUDA 13.2 index after the requirements install. Windows without a GPU keeps the CPU install.
+
+## master
+
+### Known-item evaluation
+
+- Synthetic known-item questions can be built from stored chunks and scored per collection with Recall@k and Hit Rate@k.
+
+### Incremental training
+
+- A trained user collection can take new documents without a full rebuild. Incremental training continues from the saved encoder, fine-tunes on the new chunks plus a replay sample, and re-projects the collection when the encoder changes.
+
+### Training page
+
+- The home page supports document upload, collection training, questions, retrieved passages, page limits, a daily question cap, and a developer log.
+
+### Question retrieval
+
+- A question is chunked, embedded, projected with the collection encoder, filtered on 256-d cosine similarity, and re-ranked with the original 1500-d vectors.
+
+### Autoencoder projection
+
+- Each collection trains its own bottleneck autoencoder and stores 256-d chunk vectors beside the original 1500-d embeddings.
+
+### Chunking and embeddings
+
+- Cleaned Markdown is chunked, embedded with local Qwen when that service is reachable, and stored in MariaDB.
+
+### Document conversion
+
+- Word, PDF, Markdown, and text uploads can be converted to cleaned Markdown.
+
+### Project skeleton
+
+- The repository includes the Next.js app, Python service skeleton, MariaDB schema, and project README.
