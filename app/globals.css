@@ -25,6 +25,20 @@ body {
   font-family: Georgia, "Times New Roman", serif;
 }
 
+html {
+  scroll-padding-top: 16rem;
+}
+
+button,
+input,
+textarea,
+select,
+.file-button,
+.panel,
+.dropzone {
+  scroll-margin-top: 16rem;
+}
+
 main {
   max-width: 1040px;
   margin: 0 auto;
@@ -312,15 +326,28 @@ button:disabled {
   min-width: 8rem;
 }
 
+.log-dock {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  margin: 0 0 1rem;
+  padding-top: 0.35rem;
+  background: var(--bg);
+}
+
+.log-dock .panel {
+  margin-bottom: 0;
+}
+
 .log {
-  max-height: 320px;
+  max-height: 6.75rem;
   overflow: auto;
   font-family: Consolas, "Courier New", monospace;
   font-size: 0.82rem;
   background: #1c1915;
   color: #f4efe6;
   border-radius: 6px;
-  padding: 0.7rem;
+  padding: 0.55rem 0.65rem;
 }
 
 .log-entry {
@@ -343,10 +370,33 @@ footer.note {
 }
 
 @media (max-width: 700px) {
-  .log-toolbar,
-  .file-list li,
-  .log-controls {
+  html {
+    scroll-padding-top: 18rem;
+  }
+
+  button,
+  input,
+  textarea,
+  select,
+  .file-button,
+  .panel,
+  .dropzone {
+    scroll-margin-top: 18rem;
+  }
+
+  .log {
+    max-height: 5.75rem;
+  }
+
+  .file-list li {
     flex-direction: column;
     align-items: stretch;
+  }
+
+  .log-dock .log-toolbar,
+  .log-dock .log-controls {
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
   }
 }

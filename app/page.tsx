@@ -431,7 +431,7 @@ export default function HomePage() {
               `Collection ${event.corpus_id} trained in ${Math.round(performance.now() - started)} ms` +
                 (event.chunk_count ? `, ${event.chunk_count} chunks` : "") +
                 (typeof event.reconstruction_loss === "number"
-                  ? `, loss ${event.reconstruction_loss.toFixed(6)}`
+                  ? `, reconstruction loss ${event.reconstruction_loss.toFixed(6)}`
                   : "") +
                 ".",
             );
@@ -563,7 +563,7 @@ export default function HomePage() {
                 (event.document_count ? `, ${event.document_count} documents` : "") +
                 (event.chunk_count ? `, ${event.chunk_count} chunks` : "") +
                 (typeof event.reconstruction_loss === "number"
-                  ? `, loss ${event.reconstruction_loss.toFixed(6)}`
+                  ? `, reconstruction loss ${event.reconstruction_loss.toFixed(6)}`
                   : "") +
                 ".",
             );
@@ -635,10 +635,17 @@ export default function HomePage() {
       setHits(payload.hits || []);
       const retrieval = payload.retrieval || {};
       append(
-        "debug",
+        "info",
         "retrieve",
-        `chunks=${retrieval.corpusChunks ?? "?"} candidates=${retrieval.candidates ?? "?"} kept=${retrieval.kept ?? "?"} stub=${Boolean(retrieval.stubEmbeddings)} in ${Math.round(performance.now() - started)} ms.`,
+        `Nearest-neighbor 256-d filter: ${retrieval.candidates ?? "?"} of ${retrieval.corpusChunks ?? "?"} corpus chunks, kept ${retrieval.kept ?? "?"}, stub=${Boolean(retrieval.stubEmbeddings)} in ${Math.round(performance.now() - started)} ms.`,
       );
+      for (const hit of payload.hits || []) {
+        append(
+          "info",
+          "retrieve",
+          `chunk ${hit.chunk_id}: nearest-neighbor 256-d ${Number(hit.similarity_256).toFixed(3)} · 1500-d ${Number(hit.similarity_1500).toFixed(3)}.`,
+        );
+      }
       append(
         "info",
         "ask",
@@ -707,6 +714,18 @@ export default function HomePage() {
           </span>
         </p>
       </section>
+
+      <div className="log-dock">
+        <DeveloperLog
+          entries={log}
+          verbosity={verbosity}
+          onVerbosityChange={(level) => {
+            setVerbosity(level);
+            append("debug", "log", `Verbosity set to ${level}.`);
+          }}
+          onClear={() => setLog([])}
+        />
+      </div>
 
       <div className="workspace">
         <div className="workspace-col">
@@ -930,16 +949,6 @@ export default function HomePage() {
           )}
         </div>
       </div>
-
-      <DeveloperLog
-        entries={log}
-        verbosity={verbosity}
-        onVerbosityChange={(level) => {
-          setVerbosity(level);
-          append("debug", "log", `Verbosity set to ${level}.`);
-        }}
-        onClear={() => setLog([])}
-      />
 
       <footer className="note">
         Résumé project. Britannica weights and third-party model credentials are not stored

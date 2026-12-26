@@ -62,7 +62,7 @@ Incremental training continues from the saved autoencoder weights for that corpu
 
 ## Developer log
 
-The interface includes a developer log that records uploads, removals, page-limit checks, training progress, incremental training, retrieval steps, question counts, timings, and errors. Verbosity is selectable (`error`, `warn`, `info`, `debug`). Choosing a level shows that level and every stricter one. Entries are color-coded by level. The log can be cleared.
+The interface includes a developer log that records uploads, removals, page-limit checks, training progress, incremental training, retrieval steps, question counts, timings, and errors. Training records the reconstruction loss from comparing the forward-pass input matrix with the decoder reconstruction. A question records the nearest-neighbor 256-d candidate count and each kept hit's 256-d and 1500-d scores. The log sits under the service status and stays sticky at the top of the viewport so it remains visible when the cited-fragment list is long. Verbosity is selectable (`error`, `warn`, `info`, `debug`). Choosing a level shows that level and every stricter one. Entries are color-coded by level. The log can be cleared.
 
 ## Stack
 
