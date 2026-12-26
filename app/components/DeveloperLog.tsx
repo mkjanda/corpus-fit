@@ -3,6 +3,27 @@
 import { useEffect, useRef } from "react";
 import { LOG_LEVELS, filterLogs, formatLogTime, type LogEntry, type LogLevel } from "@/lib/log";
 
+function fitLogToCompleteEntries(node: HTMLDivElement) {
+  node.style.height = "";
+  node.scrollTop = node.scrollHeight;
+  const box = node.getBoundingClientRect();
+  const entries = [...node.querySelectorAll<HTMLElement>(".log-entry")];
+  const clippedTop = entries.find((entry) => {
+    const bounds = entry.getBoundingClientRect();
+    return bounds.top < box.top - 0.5 && bounds.bottom > box.top + 0.5;
+  });
+  if (!clippedTop) {
+    return;
+  }
+  const visiblePart = clippedTop.getBoundingClientRect().bottom - box.top;
+  const nextHeight = node.clientHeight - visiblePart;
+  const lastHeight = entries.at(-1)?.getBoundingClientRect().height ?? 0;
+  if (nextHeight >= Math.max(48, lastHeight)) {
+    node.style.height = `${nextHeight}px`;
+    node.scrollTop = node.scrollHeight;
+  }
+}
+
 type Props = {
   entries: LogEntry[];
   verbosity: LogLevel;
@@ -21,9 +42,21 @@ export default function DeveloperLog({
 
   useEffect(() => {
     const node = logRef.current;
-    if (node) {
-      node.scrollTop = node.scrollHeight;
+    if (!node) {
+      return;
     }
+    let lastWidth = node.clientWidth;
+    const fit = () => fitLogToCompleteEntries(node);
+    fit();
+    const observer = new ResizeObserver(() => {
+      if (node.clientWidth === lastWidth) {
+        return;
+      }
+      lastWidth = node.clientWidth;
+      fit();
+    });
+    observer.observe(node);
+    return () => observer.disconnect();
   }, [visible.length, verbosity]);
 
   return (

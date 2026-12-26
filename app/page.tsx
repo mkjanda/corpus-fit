@@ -944,6 +944,7 @@ export default function HomePage() {
         in this repository. Daily questions are counted per session cookie, not per named
         account.
       </footer>
+      <div className="page-scroll-end" aria-hidden="true" />
     </main>
       <div className="log-dock">
         <DeveloperLog
