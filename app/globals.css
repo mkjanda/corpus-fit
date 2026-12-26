@@ -20,15 +20,66 @@ html,
 body {
   margin: 0;
   padding: 0;
+  height: 100%;
   background: var(--bg);
   color: var(--ink);
   font-family: Georgia, "Times New Roman", serif;
 }
 
+.app-shell {
+  height: 100vh;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.app-shell > main {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
 main {
   max-width: 1040px;
+  width: 100%;
   margin: 0 auto;
-  padding: 2rem 1.25rem 3rem;
+  padding: 1.15rem 1.25rem 0.75rem;
+}
+
+.page-scroll-end {
+  height: 2.25rem;
+}
+
+.workspace {
+  display: flex;
+  flex-direction: column;
+}
+
+.workspace-col {
+  min-width: 0;
+}
+
+@media (min-width: 960px) {
+  main {
+    max-width: 1280px;
+    padding-top: 0.45rem;
+  }
+
+  .hero {
+    margin-bottom: 0.55rem;
+  }
+
+  .workspace {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0 1rem;
+    align-items: start;
+  }
+
+  .log-dock .panel {
+    max-width: 1280px;
+  }
 }
 
 .hero {
@@ -290,19 +341,40 @@ button:disabled {
   min-width: 8rem;
 }
 
+.log-dock {
+  flex-shrink: 0;
+  padding: 0.3rem 1.25rem 0.4rem;
+  background: var(--bg);
+  border-top: 1px solid var(--line);
+}
+
+.log-dock .panel {
+  max-width: 1040px;
+  margin: 0 auto;
+  padding: 0.5rem 0.8rem 0.55rem;
+}
+
+.log-dock .log-toolbar {
+  margin-bottom: 0.3rem;
+  align-items: center;
+}
+
 .log {
-  max-height: 320px;
+  max-height: 5.4rem;
   overflow: auto;
   font-family: Consolas, "Courier New", monospace;
   font-size: 0.82rem;
+  line-height: 1.35;
   background: #1c1915;
   color: #f4efe6;
   border-radius: 6px;
-  padding: 0.7rem;
+  padding: 0.45rem 0.65rem;
 }
 
 .log-entry {
-  margin: 0 0 0.35rem;
+  margin: 0 0 0.28rem;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .log-entry.error { color: #ff8d8d; }
@@ -321,10 +393,28 @@ footer.note {
 }
 
 @media (max-width: 700px) {
-  .log-toolbar,
-  .file-list li,
-  .log-controls {
+  .log {
+    max-height: 9.2rem;
+    line-height: 1.4;
+  }
+
+  .file-list li {
     flex-direction: column;
     align-items: stretch;
+  }
+
+  .log-dock .log-toolbar,
+  .log-dock .log-controls {
+    flex-direction: row;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+
+  .log-dock .log-controls label {
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    gap: 0.4rem;
+    min-width: 0;
   }
 }
