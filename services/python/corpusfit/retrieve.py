@@ -9,7 +9,7 @@ and the query-time contract for this collection:
    autoencoder so each question chunk becomes a 256-d manifold vector.
 3. Load the corpus chunks' stored 256-d vectors and keep a corpus chunk when
    its cosine similarity to any question-chunk 256-d vector is greater than
-   0.75. The 256-d stage is the coarse filter.
+   0.45. The 256-d stage is the coarse filter.
 4. Load the original 1500-d vectors for only those surviving chunks.
 5. Rank the survivors by 1500-d cosine similarity to the question chunks and
    keep the top 5 to 8 hits. The exact cutoff is the steepest consecutive
@@ -46,7 +46,7 @@ from corpusfit.qwen_embed import EmbeddingError, embed_texts
 
 # Coarse filter on the autoencoder manifold. A corpus chunk is a candidate
 # only when at least one question chunk is strictly closer than this cosine.
-MANIFOLD_COSINE_MIN = 0.75
+MANIFOLD_COSINE_MIN = 0.45
 
 # After 1500-d re-ranking, return at least this many hits when that many
 # candidates survived the 256-d filter, and never more than MAX_KEEP.
@@ -99,7 +99,7 @@ class RetrieveResult:
     question_chunks: tuple[QuestionChunk, ...]
     # How many corpus chunks had a stored 256-d vector.
     corpus_chunk_count: int
-    # How many of those passed the 0.75 manifold filter.
+    # How many of those passed the 0.45 manifold filter.
     candidate_count: int
     # How many hits the dropoff rule kept (between MIN_KEEP and MAX_KEEP
     # when enough candidates exist).
@@ -397,7 +397,7 @@ def filter_manifold_candidates(
     """Keep corpus chunks whose 256-d cosine to the question is > ``threshold``.
 
     Comparison is cosine similarity on the 256-d manifold. The threshold is
-    strict: a score of exactly 0.75 is discarded. When the question has
+    strict: a score of exactly 0.45 is discarded. When the question has
     several chunks, the corpus chunk's score is the best cosine against any
     of those question chunks.
     """
@@ -545,7 +545,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="python -m corpusfit.retrieve",
         description=(
             "Chunk a question, embed it with local Qwen, project it with the "
-            "corpus autoencoder, filter 256-d neighbors above cosine 0.75, "
+            "corpus autoencoder, filter 256-d neighbors above cosine 0.45, "
             "and re-rank those chunks on their 1500-d vectors."
         ),
     )

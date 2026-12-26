@@ -4,6 +4,12 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Retrieval cutoff
+
+- The 256-d manifold filter keeps a chunk only when cosine similarity is greater than 0.45. A score of exactly 0.45 is discarded.
+- Surviving chunks are still re-ranked on their 1500-d vectors, and the dropoff rule still keeps 5 to 8 hits.
+- The empty-result ask message and the README describe the 0.45 cutoff.
+
 ### GPU support
 
 - CorpusFit detects whether a usable CUDA GPU is present and logs the device it chose.
