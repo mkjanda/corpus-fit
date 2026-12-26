@@ -33,6 +33,7 @@ from corpusfit.pages import (
     measure_files,
 )
 from corpusfit.project import encoder_path
+from corpusfit.qwen_chat import rewrite_from_passages
 from corpusfit.qwen_embed import qwen_reachable
 from corpusfit.retrieve import RetrieveError, retrieve, result_to_dict
 
@@ -477,7 +478,7 @@ def ask_collection(
     session_id: str,
     on_progress: ProgressFn | None = None,
 ) -> dict:
-    """Retrieve passages for a question against one trained user collection."""
+    """Retrieve passages and rewrite the answer with local Qwen chat when available."""
     started = time.perf_counter()
     conn = connect()
     try:
@@ -514,9 +515,11 @@ def ask_collection(
         return vectors
 
     result = retrieve(question, corpus_id, embed_fn=embed_fn)
-    elapsed_ms = int((time.perf_counter() - started) * 1000)
     payload = result_to_dict(result)
     payload["stub_embeddings"] = stub_used
+    rewrite = rewrite_from_passages(question, payload.get("hits") or [])
+    payload.update(rewrite)
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
     payload["elapsed_ms"] = elapsed_ms
     _emit(
         on_progress,
@@ -530,6 +533,25 @@ def ask_collection(
             f"kept={payload['keep_count']} in {elapsed_ms} ms."
         ),
     )
+    if rewrite["rewrite_used"]:
+        _emit(
+            on_progress,
+            type="log",
+            stage="rewrite",
+            level="info",
+            message=f"Answer rewritten with local chat model {rewrite['rewrite_model']}.",
+        )
+    elif rewrite["rewrite_fallback"]:
+        _emit(
+            on_progress,
+            type="log",
+            stage="rewrite",
+            level="warn",
+            message=(
+                "Local Qwen rewrite was unavailable "
+                f"({rewrite['rewrite_fallback']}). Showing retrieved passages."
+            ),
+        )
     return payload
 
 

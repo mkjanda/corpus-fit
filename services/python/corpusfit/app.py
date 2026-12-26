@@ -28,6 +28,7 @@ from corpusfit.pipeline import (
     page_counts_payload,
 )
 from corpusfit.project import encoder_path, project_vectors
+from corpusfit.qwen_chat import chat_model
 from corpusfit.qwen_embed import qwen_reachable
 from corpusfit.retrieve import RetrieveError
 
@@ -119,6 +120,7 @@ def health() -> dict:
         "manifold_dim": MANIFOLD_DIM,
         "encoder_dir": str(ENCODER_DIR),
         "qwen_reachable": qwen_reachable(),
+        "qwen_chat_model": chat_model(),
         "database": database,
         "compute": selected_device_info(),
     }
@@ -351,7 +353,7 @@ async def collections_increment(
 
 @app.post("/retrieve")
 def retrieve_http(payload: AskRequest) -> dict:
-    """Retrieve ranked passages for one question against a trained collection."""
+    """Retrieve ranked passages and, when local Qwen chat is available, rewrite the answer."""
     question = payload.question.strip()
     if not question:
         raise HTTPException(status_code=400, detail="A question is required.")
