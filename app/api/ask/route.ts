@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
+import { formatAskAnswer, type AskHit } from "@/lib/ask-answer";
 import { canAskQuestion } from "@/lib/limits";
 import { pythonFetch } from "@/lib/python-service";
 import { consumeQuestion, readQuota } from "@/lib/quota-store";
@@ -11,27 +12,7 @@ import {
   sessionCookieOptions,
 } from "@/lib/session";
 
-type Hit = {
-  chunk_id: number;
-  document_id: number;
-  similarity_256: number;
-  similarity_1500: number;
-  body: string;
-};
-
-function formatAnswer(question: string, hits: Hit[], stub: boolean): string {
-  if (hits.length === 0) {
-    return "No passages in this collection were close enough to that question on the 256-d manifold (cosine must be greater than 0.45).";
-  }
-  const intro = stub
-    ? "Retrieved passages (stub embeddings; local Qwen was not reachable):"
-    : "Retrieved passages:";
-  const blocks = hits.map((hit, index) => {
-    const preview = hit.body.trim();
-    return `${index + 1}. [1500-d ${hit.similarity_1500.toFixed(3)} · 256-d ${hit.similarity_256.toFixed(3)}]\n${preview}`;
-  });
-  return `${intro}\n\nQuestion: ${question}\n\n${blocks.join("\n\n")}\n\nA language-model rewrite is not configured in this repository, so the answer is the re-ranked passage set.`;
-}
+type Hit = AskHit;
 
 export async function POST(request: Request) {
   const existing = await readSessionId();
@@ -98,6 +79,10 @@ export async function POST(request: Request) {
       corpus_chunk_count?: number;
       candidate_count?: number;
       keep_count?: number;
+      rewritten_answer?: string | null;
+      rewrite_used?: boolean;
+      rewrite_model?: string | null;
+      rewrite_fallback?: string | null;
     };
     if (!response.ok) {
       return attachSession(
@@ -115,9 +100,16 @@ export async function POST(request: Request) {
 
     const nextQuota = await consumeQuestion(sessionId);
     const hits = payload.hits || [];
+    const rewriteUsed = Boolean(payload.rewrite_used && payload.rewritten_answer);
     return attachSession(
       NextResponse.json({
-        answer: formatAnswer(question, hits, Boolean(payload.stub_embeddings)),
+        answer: formatAskAnswer({
+          question,
+          hits,
+          stub: Boolean(payload.stub_embeddings),
+          rewrittenAnswer: rewriteUsed ? payload.rewritten_answer : null,
+          rewriteFallback: payload.rewrite_fallback,
+        }),
         hits,
         quota: nextQuota,
         retrieval: {
@@ -126,6 +118,9 @@ export async function POST(request: Request) {
           candidates: payload.candidate_count,
           kept: payload.keep_count,
           stubEmbeddings: Boolean(payload.stub_embeddings),
+          rewriteUsed,
+          rewriteModel: payload.rewrite_model || null,
+          rewriteFallback: payload.rewrite_fallback || null,
           elapsedMs: payload.elapsed_ms ?? Date.now() - embedStarted,
         },
       }),

@@ -29,6 +29,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def qwen_model() -> str:
+    """Return the embedding model. Chat models are not used here."""
     return os.environ.get("QWEN_EMBED_MODEL", DEFAULT_MODEL)
 
 

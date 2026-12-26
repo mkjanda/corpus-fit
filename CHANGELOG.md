@@ -4,6 +4,14 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Local Qwen answer rewrite
+
+- After retrieval, the ask path rewrites the answer from the question and the retrieved passages with local Qwen chat.
+- The default chat model is `qwen3:14b`. Set `QWEN_CHAT_MODEL` to use another local chat model such as `qwen3:30b`.
+- Embeddings still use `QWEN_EMBED_MODEL`, default `qwen3-embedding:latest`. The chat model is not used for embeddings.
+- Chat requests stay on local Ollama at `http://127.0.0.1:11434`. Non-local hosts and unexpected ports are refused, matching the embedding client.
+- Retrieved passages remain available with the answer. If Ollama or the chat model is unavailable, the ask path falls back to the re-ranked passage answer and says that the rewrite was unavailable.
+
 ### Retrieval cutoff
 
 - The 256-d manifold filter keeps a chunk only when cosine similarity is greater than 0.45. A score of exactly 0.45 is discarded.

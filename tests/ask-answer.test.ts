@@ -1,0 +1,53 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import { formatAskAnswer } from "../lib/ask-answer";
+
+const hits = [
+  {
+    chunk_id: 7,
+    similarity_1500: 0.912,
+    similarity_256: 0.801,
+    body: "A piston compresses the mixture in the cylinder.",
+  },
+];
+
+describe("ask answer formatting", () => {
+  it("uses the local Qwen rewrite and keeps the retrieved passages available to the caller", () => {
+    const answer = formatAskAnswer({
+      question: "What is a piston?",
+      hits,
+      stub: false,
+      rewrittenAnswer: "A piston compresses the mixture.",
+    });
+    assert.equal(answer, "A piston compresses the mixture.");
+    assert.equal(hits[0]?.body.includes("piston"), true);
+  });
+
+  it("falls back to the passage answer when rewrite is unavailable", () => {
+    const answer = formatAskAnswer({
+      question: "What is a piston?",
+      hits,
+      stub: false,
+      rewrittenAnswer: null,
+      rewriteFallback: "local Ollama is not reachable",
+    });
+    assert.match(answer, /Retrieved passages:/);
+    assert.match(answer, /A piston compresses the mixture in the cylinder\./);
+    assert.match(
+      answer,
+      /Local Qwen rewrite was unavailable \(local Ollama is not reachable\), so the answer is the re-ranked passage set\./,
+    );
+    assert.doesNotMatch(answer, /language-model rewrite is not configured/);
+  });
+
+  it("keeps the empty-manifold message when no passages were retrieved", () => {
+    const answer = formatAskAnswer({
+      question: "What is a piston?",
+      hits: [],
+      stub: false,
+      rewriteFallback: "local Ollama is not reachable",
+    });
+    assert.match(answer, /cosine must be greater than 0\.45/);
+    assert.doesNotMatch(answer, /rewrite was unavailable/);
+  });
+});

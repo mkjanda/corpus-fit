@@ -8,7 +8,7 @@ The intended default collection is the 1911 Encyclopædia Britannica. That encod
 
 ## Features
 
-- Training page at `/`: upload documents, train a collection, ask questions, and read retrieved passages
+- Training page at `/`: upload documents, train a collection, ask questions, and read a rewritten answer plus the retrieved passages
 - User collections from PDF, Word (`.docx`), Markdown, and plain text
 - Incremental addition to a trained user collection fine-tunes that collection only
 - Two-stage retrieval: 256-dimensional manifold search followed by 1500-dimensional re-ranking
@@ -17,7 +17,7 @@ The intended default collection is the 1911 Encyclopædia Britannica. That encod
 - 20 questions per day per session
 - 50 pages of uploaded documents per collection, including documents already trained
 
-A language-model rewrite is not configured. The answer panel shows the re-ranked passages. URL ingestion, Britannica search, highlighted answer spans, and optional display name or PIN are not implemented on this branch.
+After retrieval, the ask path rewrites the answer with local Qwen chat when Ollama is reachable. The default chat model is `qwen3:14b` (`QWEN_CHAT_MODEL`). Embeddings still use `QWEN_EMBED_MODEL`, default `qwen3-embedding:latest`. The chat model is not used for embeddings. Retrieved passages stay available under the answer. If Ollama or the chat model is unavailable, the answer falls back to the re-ranked passages and says so. URL ingestion, Britannica search, highlighted answer spans, and optional display name or PIN are not implemented on this branch.
 
 ## Architecture
 
@@ -32,7 +32,10 @@ question → embed → project → 256-d nearest neighbors
                               ↓
                     re-rank with 1500-d cosine
                               ↓
-                    top passages shown as the answer
+                    top passages
+                              ↓
+                    local Qwen chat rewrite
+                    (fallback: show passages)
 ```
 
 The autoencoder is a small feed-forward network (1500 → 1024 → 512 → 256) trained with reconstruction loss on the collection’s own embeddings. The non-linear bottleneck preserves nearest-neighbor structure more faithfully than a linear projection of the same rank for many document sets. The encoder is retained; the decoder is discarded after training. Every user collection receives its own encoder trained only on its embeddings.
@@ -43,7 +46,7 @@ Reduced vectors and original embeddings are both stored. At query time the 256-d
 
 The home page is the training and question interface. It shows live status for the Python service, local Qwen, MariaDB, and the daily question count.
 
-Upload PDF, Word, Markdown, or text files with the file button or drag-and-drop area, remove files that are not yet trained, then train. Progress messages stream while the run converts, embeds, trains, and projects. After a successful train, ask questions against that collection.
+Upload PDF, Word, Markdown, or text files with the file button or drag-and-drop area, remove files that are not yet trained, then train. Progress messages stream while the run converts, embeds, trains, and projects. After a successful train, ask questions against that collection. The answer panel shows the local Qwen rewrite when chat is available, and it still lists the retrieved passages.
 
 PDF page counts are read from the file. Word, Markdown, and plain text do not carry a reliable printed page count, so those files are estimated at 3,000 characters per page. The page and the train endpoints both enforce a 50-page collection limit. That limit covers the whole collection, including documents that were already trained.
 
@@ -66,7 +69,7 @@ The interface includes a developer log that records uploads, removals, page-limi
 - Next.js (React) frontend and API routes
 - Python service for page counts, ingest, training, projection, and retrieval. Linux `pip install torch` installs a CUDA-capable wheel. Windows `pip install torch` installs a CPU-only wheel, so a Windows NVIDIA GPU needs the CUDA Torch index. A usable CUDA GPU is used for autoencoder training, projection, and retrieval matrix work; otherwise those steps stay on CPU
 - MariaDB for corpus, document, and chunk rows, including 1500-d and 256-d vectors
-- Local Qwen embeddings at `http://127.0.0.1:11434` when that service is reachable; otherwise the web train and ask paths use deterministic stub vectors and say so
+- Local Qwen at `http://127.0.0.1:11434`: embeddings with `QWEN_EMBED_MODEL` (default `qwen3-embedding:latest`) and answer rewrite with `QWEN_CHAT_MODEL` (default `qwen3:14b`). Chat and embeddings stay on that local Ollama host and port. If embeddings are unreachable, the web train and ask paths use deterministic stub vectors and say so. If chat is unreachable, ask falls back to the retrieved passages
 
 ## Identity and limits
 
@@ -74,7 +77,7 @@ No accounts. A long random token is stored in an httpOnly cookie on first use an
 
 ## Status
 
-Résumé project. User-collection training, incremental training, retrieval, the training page, and the synthetic known-item evaluator are implemented on this branch. The Britannica encoder and index, third-party language-model answers, and URL collection builds are not included.
+Résumé project. User-collection training, incremental training, retrieval, local Qwen answer rewrite, the training page, and the synthetic known-item evaluator are implemented on this branch. The Britannica encoder and index, third-party language-model answers, and URL collection builds are not included.
 
 ## Setup
 
@@ -85,9 +88,11 @@ Copy `.env.example` to `.env.local` and fill in local values. Do not commit secr
 - `DATABASE_URL`: MariaDB connection for `corpus_fit`
 - `PYTHON_SERVICE_URL`: Python service URL, default `http://127.0.0.1:8000`
 - `EMBEDDING_API_URL` and `EMBEDDING_API_KEY`: unused until a third-party embedding client is added
-- `LLM_API_URL` and `LLM_API_KEY`: unused until a language-model rewrite is added
+- `LLM_API_URL` and `LLM_API_KEY`: unused; the rewrite uses local Ollama instead of a third-party language-model API
+- `QWEN_EMBED_MODEL`: local embedding model, default `qwen3-embedding:latest`
+- `QWEN_CHAT_MODEL`: local chat model for the answer rewrite, default `qwen3:14b`
 
-The Python ingest path also reads `DATABASE_URL` from the environment or from `.env.local`. Local Qwen is expected at `http://127.0.0.1:11434` and does not use those API key fields.
+The Python ingest path also reads `DATABASE_URL` from the environment or from `.env.local`. Local Qwen is expected at `http://127.0.0.1:11434` and does not use those API key fields. CorpusFit refuses to send embedding or chat data to a non-local host, and it refuses any Qwen URL whose port is not 11434.
 
 Apply `db_schema/schema.sql` to MariaDB 11.7 or later when a database is available. That schema includes `documents.page_count`, which incremental training uses for the combined 50-page limit.
 
@@ -104,7 +109,7 @@ The web app listens on http://localhost:3000.
 npm test
 ```
 
-The unit tests cover the 50-page estimate, the combined collection page cap, the 20-question daily cap, and log verbosity filtering. They do not need MariaDB.
+The unit tests cover the 50-page estimate, the combined collection page cap, the 20-question daily cap, log verbosity filtering, and ask-answer formatting for a successful rewrite and a passage fallback. They do not need MariaDB.
 
 Python tests (from `services/python`):
 
@@ -141,7 +146,7 @@ python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda
 
 A Windows GPU install should print a `+cu132` version. If the NVIDIA driver is older than CUDA 13.2, use the matching index from the PyTorch install selector instead of `cu132`.
 
-The service listens on http://127.0.0.1:8000 and exposes `/health`, `/embed`, `/train`, `/project`, `/pages`, `/collections/build`, `/collections/increment`, and `/retrieve`. `/health` reports the selected compute device. Until a third-party embedding model is configured, `/embed` returns deterministic stub vectors for local pipeline checks. The web train and ask paths call local Qwen when it is reachable. Local Qwen stays on Ollama at `http://127.0.0.1:11434`; CorpusFit does not reimplement those embeddings. If that process already uses the GPU, autoencoder training, projection, and in-process matrix work still use CUDA when Torch can allocate on it.
+The service listens on http://127.0.0.1:8000 and exposes `/health`, `/embed`, `/train`, `/project`, `/pages`, `/collections/build`, `/collections/increment`, and `/retrieve`. `/health` reports the selected compute device and the configured chat model. Until a third-party embedding model is configured, `/embed` returns deterministic stub vectors for local pipeline checks. The web train path calls local Qwen embeddings when that service is reachable. After retrieval, the web ask path rewrites the answer with the local chat model when Ollama lists that model. Local Qwen stays on Ollama at `http://127.0.0.1:11434`; CorpusFit does not reimplement those embeddings or the chat model. If that process already uses the GPU, autoencoder training, projection, and in-process matrix work still use CUDA when Torch can allocate on it.
 
 Device selection probes Torch CUDA first, then CuPy if that library is already installed. If no GPU is present, or Torch cannot use a CUDA runtime, the service logs the choice and uses NumPy on CPU. A GPU is not required. `CORPUSFIT_DEVICE=cpu` keeps the CPU path even when a GPU is visible.
 
@@ -168,7 +173,7 @@ Retrieve passages for a question against one fitted corpus:
 python -m corpusfit.retrieve --corpus-id 1 --question "What is a piston?"
 ```
 
-The question is chunked with the same rules as documents, embedded with local Qwen, and projected with that corpus encoder. Corpus chunks whose 256-d cosine similarity is greater than 0.45 are re-ranked on their 1500-d vectors. The top 5 to 8 hits are kept, and the cutoff is the steepest consecutive similarity drop in that window.
+The question is chunked with the same rules as documents, embedded with local Qwen, and projected with that corpus encoder. Corpus chunks whose 256-d cosine similarity is greater than 0.45 are re-ranked on their 1500-d vectors. The top 5 to 8 hits are kept, and the cutoff is the steepest consecutive similarity drop in that window. The retrieve CLI prints those passages. The web ask path then rewrites the answer from the question and those passages when local Qwen chat is available.
 
 Score retrieval with synthetic known-item questions built from stored chunks:
 

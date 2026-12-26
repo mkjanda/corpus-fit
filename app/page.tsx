@@ -639,7 +639,15 @@ export default function HomePage() {
         "retrieve",
         `chunks=${retrieval.corpusChunks ?? "?"} candidates=${retrieval.candidates ?? "?"} kept=${retrieval.kept ?? "?"} stub=${Boolean(retrieval.stubEmbeddings)} in ${Math.round(performance.now() - started)} ms.`,
       );
-      append("info", "ask", "Answer ready from re-ranked passages.");
+      append(
+        "info",
+        "ask",
+        retrieval.rewriteUsed
+          ? `Answer rewritten with local chat model ${retrieval.rewriteModel || "qwen3:14b"}.`
+          : retrieval.rewriteFallback
+            ? `Local Qwen rewrite was unavailable (${retrieval.rewriteFallback}). Showing retrieved passages.`
+            : "Answer ready from re-ranked passages.",
+      );
     } catch (error) {
       const message = error instanceof Error ? error.message : "request failed";
       setAskError("The question could not be processed.");
@@ -855,8 +863,8 @@ export default function HomePage() {
           {questionsLeft} of {QUESTION_DAILY_LIMIT} questions remaining today. The count
           resets at midnight UTC and is stored for this browser session.
           {health && !health.python.qwenReachable
-            ? " Local Qwen is down, so retrieval uses stub embeddings and usually matches only close wording from the uploaded files."
-            : ""}
+            ? " Local Qwen is down, so retrieval uses stub embeddings, the answer falls back to retrieved passages, and matching usually needs close wording from the uploaded files."
+            : " When local Qwen chat is available, the answer is rewritten from the retrieved passages."}
         </p>
         <form onSubmit={onAsk}>
           <label htmlFor="question">Question</label>
@@ -913,7 +921,7 @@ export default function HomePage() {
       ) : (
         <section className="panel">
           <h2>Answer</h2>
-          <p className="empty">Ask a question after training to see retrieved passages here.</p>
+          <p className="empty">Ask a question after training to see the rewritten answer and retrieved passages here.</p>
         </section>
       )}
 
