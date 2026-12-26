@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,10 +17,10 @@ from typing import Sequence
 from urllib.parse import unquote, urlparse
 
 from corpusfit.chunk import DEFAULT_MAX_CHARS, MarkdownChunk, chunk_markdown
+from corpusfit.envfile import env_setting
 from corpusfit.qwen_embed import EmbeddingError, embed_texts, qwen_reachable
 
 _SERVICE_ROOT = Path(__file__).resolve().parents[1]
-_REPO_ROOT = Path(__file__).resolve().parents[3]
 _MARKDOWN_SUFFIXES = {".md", ".markdown", ".txt", ".text"}
 _CONVERT_SUFFIXES = {".docx", ".pdf", ".txt", ".text", ".md"}
 _DEFAULT_DATABASE_URL = "mysql://corpusfit:password@127.0.0.1:3306/corpus_fit"
@@ -167,14 +166,7 @@ def _param(conn) -> str:
 
 
 def database_url() -> str:
-    env_url = os.environ.get("DATABASE_URL")
-    if env_url:
-        return env_url
-    for candidate in (_REPO_ROOT / ".env.local", _REPO_ROOT / ".env"):
-        loaded = _read_env_value(candidate, "DATABASE_URL")
-        if loaded:
-            return loaded
-    return _DEFAULT_DATABASE_URL
+    return env_setting("DATABASE_URL", _DEFAULT_DATABASE_URL)
 
 
 def pipeline_embed_texts(texts: Sequence[str]) -> tuple[list[list[float]], bool]:
@@ -361,19 +353,6 @@ def _read_text(path: Path) -> str:
         except UnicodeDecodeError:
             continue
     return data.decode("utf-8", errors="replace")
-
-
-def _read_env_value(path: Path, key: str) -> str | None:
-    if not path.is_file():
-        return None
-    for raw_line in path.read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        name, value = line.split("=", 1)
-        if name.strip() == key:
-            return value.strip().strip("'").strip('"')
-    return None
 
 
 def build_parser() -> argparse.ArgumentParser:

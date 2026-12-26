@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -52,6 +53,16 @@ class LocalChatGuardTests(unittest.TestCase):
 
 
 class ChatModelDefaultTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self._root = Path(self._tmp.name)
+        self._root_patch = patch("corpusfit.envfile._REPO_ROOT", self._root)
+        self._root_patch.start()
+
+    def tearDown(self) -> None:
+        self._root_patch.stop()
+        self._tmp.cleanup()
+
     def test_default_chat_model_is_qwen3_14b(self) -> None:
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("QWEN_CHAT_MODEL", None)
@@ -72,6 +83,64 @@ class ChatModelDefaultTests(unittest.TestCase):
             self.assertEqual(qwen_model(), DEFAULT_MODEL)
             self.assertEqual(qwen_model(), "qwen3-embedding:latest")
             self.assertNotEqual(qwen_model(), chat_model())
+
+    def test_chat_model_reads_env_local_when_process_env_is_unset(self) -> None:
+        (self._root / ".env.local").write_text(
+            "QWEN_CHAT_MODEL=qwen3:30b\n",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("QWEN_CHAT_MODEL", None)
+            self.assertEqual(chat_model(), "qwen3:30b")
+
+    def test_embed_model_reads_env_local_when_process_env_is_unset(self) -> None:
+        (self._root / ".env.local").write_text(
+            "QWEN_EMBED_MODEL=qwen3-embedding:8b\n",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("QWEN_EMBED_MODEL", None)
+            self.assertEqual(qwen_model(), "qwen3-embedding:8b")
+
+    def test_process_env_wins_over_env_local_for_chat_model(self) -> None:
+        (self._root / ".env.local").write_text(
+            "QWEN_CHAT_MODEL=from-file\n",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {"QWEN_CHAT_MODEL": "from-process"}):
+            self.assertEqual(chat_model(), "from-process")
+
+    def test_process_env_wins_over_env_local_for_embed_model(self) -> None:
+        (self._root / ".env.local").write_text(
+            "QWEN_EMBED_MODEL=from-file\n",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {"QWEN_EMBED_MODEL": "from-process"}):
+            self.assertEqual(qwen_model(), "from-process")
+
+    def test_env_file_is_used_when_env_local_is_missing(self) -> None:
+        (self._root / ".env").write_text(
+            "QWEN_CHAT_MODEL=from-dotenv\nQWEN_EMBED_MODEL=embed-from-dotenv\n",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("QWEN_CHAT_MODEL", None)
+            os.environ.pop("QWEN_EMBED_MODEL", None)
+            self.assertEqual(chat_model(), "from-dotenv")
+            self.assertEqual(qwen_model(), "embed-from-dotenv")
+
+    def test_env_local_wins_over_env_file(self) -> None:
+        (self._root / ".env.local").write_text(
+            "QWEN_CHAT_MODEL=from-local\n",
+            encoding="utf-8",
+        )
+        (self._root / ".env").write_text(
+            "QWEN_CHAT_MODEL=from-dotenv\n",
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("QWEN_CHAT_MODEL", None)
+            self.assertEqual(chat_model(), "from-local")
 
 
 class RewriteFallbackTests(unittest.TestCase):

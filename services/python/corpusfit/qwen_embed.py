@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 import urllib.error
 import urllib.request
 from typing import Sequence
 from urllib.parse import urlparse
 
 from corpusfit import EMBEDDING_DIM
+from corpusfit.envfile import env_setting
 
 QWEN_BASE_URL = "http://127.0.0.1:11434"
 QWEN_EMBED_PATH = "/v1/embeddings"
@@ -30,7 +30,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def qwen_model() -> str:
     """Return the embedding model. Chat models are not used here."""
-    return os.environ.get("QWEN_EMBED_MODEL", DEFAULT_MODEL)
+    return env_setting("QWEN_EMBED_MODEL", DEFAULT_MODEL)
 
 
 def embed_url() -> str:
