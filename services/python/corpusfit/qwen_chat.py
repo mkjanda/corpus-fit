@@ -9,13 +9,13 @@ to the chat model.
 from __future__ import annotations
 
 import json
-import os
 import re
 import urllib.error
 import urllib.request
 from typing import Sequence
 from urllib.parse import urlparse
 
+from corpusfit.envfile import env_setting
 from corpusfit.qwen_embed import QWEN_BASE_URL, qwen_reachable
 
 QWEN_CHAT_PATH = "/api/chat"
@@ -35,7 +35,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def chat_model() -> str:
-    return os.environ.get("QWEN_CHAT_MODEL", DEFAULT_CHAT_MODEL)
+    return env_setting("QWEN_CHAT_MODEL", DEFAULT_CHAT_MODEL)
 
 
 def chat_url() -> str:

@@ -4,6 +4,12 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Qwen model keys from `.env.local`
+
+- When `QWEN_CHAT_MODEL` or `QWEN_EMBED_MODEL` is unset in the process environment, the Python service reads them from repo-root `.env.local`, then `.env`.
+- A process environment value still wins over the file. If neither the environment nor the files set them, the defaults stay `qwen3:14b` and `qwen3-embedding:latest`.
+- A Linux deployment can put those keys in `.env.local` and restart the Python service.
+
 ### Two-column training page
 
 - On laptop and desktop widths (960px and wider), the home page places collection upload and training in the left column and asking and answers in the right column.
