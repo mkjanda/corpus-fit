@@ -665,6 +665,7 @@ export default function HomePage() {
   }
 
   return (
+    <div className="app-shell">
     <main>
       <header className="hero">
         <p className="eyebrow">Document question answering</p>
@@ -714,18 +715,6 @@ export default function HomePage() {
           </span>
         </p>
       </section>
-
-      <div className="log-dock">
-        <DeveloperLog
-          entries={log}
-          verbosity={verbosity}
-          onVerbosityChange={(level) => {
-            setVerbosity(level);
-            append("debug", "log", `Verbosity set to ${level}.`);
-          }}
-          onClear={() => setLog([])}
-        />
-      </div>
 
       <div className="workspace">
         <div className="workspace-col">
@@ -956,5 +945,17 @@ export default function HomePage() {
         account.
       </footer>
     </main>
+      <div className="log-dock">
+        <DeveloperLog
+          entries={log}
+          verbosity={verbosity}
+          onVerbosityChange={(level) => {
+            setVerbosity(level);
+            append("debug", "log", `Verbosity set to ${level}.`);
+          }}
+          onClear={() => setLog([])}
+        />
+      </div>
+    </div>
   );
 }

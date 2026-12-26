@@ -20,29 +20,31 @@ html,
 body {
   margin: 0;
   padding: 0;
+  height: 100%;
   background: var(--bg);
   color: var(--ink);
   font-family: Georgia, "Times New Roman", serif;
 }
 
-html {
-  scroll-padding-top: 16rem;
+.app-shell {
+  height: 100vh;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
 }
 
-button,
-input,
-textarea,
-select,
-.file-button,
-.panel,
-.dropzone {
-  scroll-margin-top: 16rem;
+.app-shell > main {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
 }
 
 main {
   max-width: 1040px;
+  width: 100%;
   margin: 0 auto;
-  padding: 2rem 1.25rem 3rem;
+  padding: 2rem 1.25rem 1.5rem;
 }
 
 .workspace {
@@ -64,6 +66,10 @@ main {
     grid-template-columns: 1fr 1fr;
     gap: 0 1rem;
     align-items: start;
+  }
+
+  .log-dock .panel {
+    max-width: 1280px;
   }
 }
 
@@ -327,20 +333,25 @@ button:disabled {
 }
 
 .log-dock {
-  position: sticky;
-  top: 0;
-  z-index: 30;
-  margin: 0 0 1rem;
-  padding-top: 0.35rem;
+  flex-shrink: 0;
+  padding: 0.45rem 1.25rem 0.7rem;
   background: var(--bg);
+  border-top: 1px solid var(--line);
 }
 
 .log-dock .panel {
-  margin-bottom: 0;
+  max-width: 1040px;
+  margin: 0 auto;
+  padding: 0.7rem 0.9rem 0.8rem;
+}
+
+.log-dock .log-toolbar {
+  margin-bottom: 0.45rem;
+  align-items: center;
 }
 
 .log {
-  max-height: 6.75rem;
+  max-height: 6.25rem;
   overflow: auto;
   font-family: Consolas, "Courier New", monospace;
   font-size: 0.82rem;
@@ -370,22 +381,8 @@ footer.note {
 }
 
 @media (max-width: 700px) {
-  html {
-    scroll-padding-top: 18rem;
-  }
-
-  button,
-  input,
-  textarea,
-  select,
-  .file-button,
-  .panel,
-  .dropzone {
-    scroll-margin-top: 18rem;
-  }
-
   .log {
-    max-height: 5.75rem;
+    max-height: 5.5rem;
   }
 
   .file-list li {

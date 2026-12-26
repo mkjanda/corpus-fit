@@ -8,7 +8,7 @@ All notable changes to CorpusFit are recorded here.
 
 - On laptop and desktop widths (960px and wider), the home page places collection upload and training in the left column and asking and answers in the right column.
 - On narrower phone screens, those sections stay in a single-column stack.
-- The developer log sits under the service status and stays sticky at the top of the viewport so a long cited-fragment list cannot push it out of view.
+- The developer log stays in a reserved band at the bottom of the viewport so it remains visible without covering upload, train, ask, answer, or citation content.
 - After a question, the log records the nearest-neighbor 256-d candidate count and each kept hit's 256-d and 1500-d scores. After training, it records the reconstruction loss that compares the forward-pass input matrix with the decoder reconstruction.
 
 ### Local Qwen answer rewrite
