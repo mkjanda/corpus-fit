@@ -708,222 +708,228 @@ export default function HomePage() {
         </p>
       </section>
 
-      <section className="panel" aria-labelledby="upload-heading">
-        <h2 id="upload-heading">1. Upload documents</h2>
-        <p className="hint">
-          Limit: {PAGE_LIMIT} pages per collection, including documents already trained.
-          PDF pages are counted from the file. Word, Markdown, and text files are estimated
-          at 3,000 characters per page.
-        </p>
-        <div
-          className={`dropzone${dragOver ? " dragover" : ""}`}
-          onDragOver={(event) => {
-            event.preventDefault();
-            setDragOver(true);
-          }}
-          onDragLeave={() => setDragOver(false)}
-          onDrop={onDrop}
-        >
-          <p>Drag files here, or choose them from disk.</p>
-          <input
-            ref={fileInputRef}
-            id="file-input"
-            type="file"
-            multiple
-            accept=".pdf,.docx,.txt,.text,.md"
-            onChange={(event) => {
-              if (event.target.files) {
-                void addFiles(event.target.files);
-                event.target.value = "";
-              }
-            }}
-          />
-          <label className="file-button" htmlFor="file-input">
-            Choose files
-          </label>
-        </div>
-
-        {fileError ? (
-          <p className="banner error" role="alert">
-            {fileError}
-          </p>
-        ) : null}
-
-        {files.length === 0 ? (
-          <p className="empty">No documents uploaded yet.</p>
-        ) : (
-          <ul className="file-list">
-            {files.map((item) => (
-              <li key={item.id}>
-                <div>
-                  <strong>{item.file.name}</strong>
-                  <span>
-                    {item.pages} page{item.pages === 1 ? "" : "s"} ·{" "}
-                    {item.method === "pdf-pages" ? "counted" : "estimated"} ·{" "}
-                    {(item.file.size / 1024).toFixed(1)} KB
-                    {item.trained ? " · trained" : trainedCorpusId ? " · new" : ""}
-                  </span>
-                </div>
-                {item.trained ? (
-                  <span className="hint">In collection</span>
-                ) : (
-                  <button
-                    type="button"
-                    className="secondary"
-                    onClick={() => removeFile(item.id)}
-                    aria-label={`Remove ${item.file.name}`}
-                  >
-                    Remove
-                  </button>
-                )}
-              </li>
-            ))}
-          </ul>
-        )}
-
-        <div className={`meter${overLimit ? " over" : ""}`}>
-          <div className="meter-label">
-            <span>
-              {pageTotal} / {PAGE_LIMIT} pages
-              {trainedFiles.length > 0
-                ? ` · ${totalPages(trainedFiles.map((item) => item.pages))} already trained`
-                : ""}
-            </span>
-            <span>{overLimit ? "Over the limit" : "Within the limit"}</span>
-          </div>
-          <div className="meter-track" aria-hidden="true">
-            <div
-              className="meter-fill"
-              style={{ width: `${Math.min(100, (pageTotal / PAGE_LIMIT) * 100)}%` }}
-            />
-          </div>
-        </div>
-      </section>
-
-      <section className="panel" aria-labelledby="train-heading">
-        <h2 id="train-heading">2. Train the collection</h2>
-        <p className="hint">
-          Training converts the files, embeds the chunks, fits a bottleneck autoencoder, and
-          writes 256-d vectors. After a collection is trained, add more documents and train
-          incrementally. That keeps the same collection, continues from the saved encoder,
-          and re-projects every chunk if the encoder changes. Progress appears below while
-          the run is in flight.
-        </p>
-        <div className="row">
-          <button
-            type="button"
-            onClick={() => void onTrain()}
-            disabled={training || files.length === 0 || overLimit || Boolean(trainedCorpusId)}
-          >
-            {training && !trainedCorpusId ? "Training…" : "Train collection"}
-          </button>
-          {trainedCorpusId ? (
-            <button
-              type="button"
-              onClick={() => void onIncrementalTrain()}
-              disabled={training || pendingFiles.length === 0 || overLimit}
-            >
-              {training ? "Training…" : "Train incrementally"}
-            </button>
-          ) : null}
-          {trainedCorpusId && pendingFiles.length === 0 ? (
-            <p className="ready">
-              Collection {trainedCorpusId} is trained and ready for questions. Add documents
-              to train incrementally.
-            </p>
-          ) : trainedCorpusId ? (
+      <div className="workspace">
+        <div className="workspace-col">
+          <section className="panel" aria-labelledby="upload-heading">
+            <h2 id="upload-heading">1. Upload documents</h2>
             <p className="hint">
-              Collection {trainedCorpusId} stays trained. Train incrementally to add the new
-              documents.
+              Limit: {PAGE_LIMIT} pages per collection, including documents already trained.
+              PDF pages are counted from the file. Word, Markdown, and text files are estimated
+              at 3,000 characters per page.
             </p>
+            <div
+              className={`dropzone${dragOver ? " dragover" : ""}`}
+              onDragOver={(event) => {
+                event.preventDefault();
+                setDragOver(true);
+              }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={onDrop}
+            >
+              <p>Drag files here, or choose them from disk.</p>
+              <input
+                ref={fileInputRef}
+                id="file-input"
+                type="file"
+                multiple
+                accept=".pdf,.docx,.txt,.text,.md"
+                onChange={(event) => {
+                  if (event.target.files) {
+                    void addFiles(event.target.files);
+                    event.target.value = "";
+                  }
+                }}
+              />
+              <label className="file-button" htmlFor="file-input">
+                Choose files
+              </label>
+            </div>
+
+            {fileError ? (
+              <p className="banner error" role="alert">
+                {fileError}
+              </p>
+            ) : null}
+
+            {files.length === 0 ? (
+              <p className="empty">No documents uploaded yet.</p>
+            ) : (
+              <ul className="file-list">
+                {files.map((item) => (
+                  <li key={item.id}>
+                    <div>
+                      <strong>{item.file.name}</strong>
+                      <span>
+                        {item.pages} page{item.pages === 1 ? "" : "s"} ·{" "}
+                        {item.method === "pdf-pages" ? "counted" : "estimated"} ·{" "}
+                        {(item.file.size / 1024).toFixed(1)} KB
+                        {item.trained ? " · trained" : trainedCorpusId ? " · new" : ""}
+                      </span>
+                    </div>
+                    {item.trained ? (
+                      <span className="hint">In collection</span>
+                    ) : (
+                      <button
+                        type="button"
+                        className="secondary"
+                        onClick={() => removeFile(item.id)}
+                        aria-label={`Remove ${item.file.name}`}
+                      >
+                        Remove
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+
+            <div className={`meter${overLimit ? " over" : ""}`}>
+              <div className="meter-label">
+                <span>
+                  {pageTotal} / {PAGE_LIMIT} pages
+                  {trainedFiles.length > 0
+                    ? ` · ${totalPages(trainedFiles.map((item) => item.pages))} already trained`
+                    : ""}
+                </span>
+                <span>{overLimit ? "Over the limit" : "Within the limit"}</span>
+              </div>
+              <div className="meter-track" aria-hidden="true">
+                <div
+                  className="meter-fill"
+                  style={{ width: `${Math.min(100, (pageTotal / PAGE_LIMIT) * 100)}%` }}
+                />
+              </div>
+            </div>
+          </section>
+
+          <section className="panel" aria-labelledby="train-heading">
+            <h2 id="train-heading">2. Train the collection</h2>
+            <p className="hint">
+              Training converts the files, embeds the chunks, fits a bottleneck autoencoder, and
+              writes 256-d vectors. After a collection is trained, add more documents and train
+              incrementally. That keeps the same collection, continues from the saved encoder,
+              and re-projects every chunk if the encoder changes. Progress appears below while
+              the run is in flight.
+            </p>
+            <div className="row">
+              <button
+                type="button"
+                onClick={() => void onTrain()}
+                disabled={training || files.length === 0 || overLimit || Boolean(trainedCorpusId)}
+              >
+                {training && !trainedCorpusId ? "Training…" : "Train collection"}
+              </button>
+              {trainedCorpusId ? (
+                <button
+                  type="button"
+                  onClick={() => void onIncrementalTrain()}
+                  disabled={training || pendingFiles.length === 0 || overLimit}
+                >
+                  {training ? "Training…" : "Train incrementally"}
+                </button>
+              ) : null}
+              {trainedCorpusId && pendingFiles.length === 0 ? (
+                <p className="ready">
+                  Collection {trainedCorpusId} is trained and ready for questions. Add documents
+                  to train incrementally.
+                </p>
+              ) : trainedCorpusId ? (
+                <p className="hint">
+                  Collection {trainedCorpusId} stays trained. Train incrementally to add the new
+                  documents.
+                </p>
+              ) : (
+                <p className="hint">Train after the first file list is ready.</p>
+              )}
+            </div>
+            <div className="progress-block" aria-live="polite">
+              <div className="meter-label">
+                <span>Training progress</span>
+                <span>{progress}%</span>
+              </div>
+              <div className="meter-track">
+                <div className="meter-fill train" style={{ width: `${progress}%` }} />
+              </div>
+              <p className="progress-message">{progressMessage}</p>
+            </div>
+            {trainError ? (
+              <p className="banner error" role="alert">
+                {trainError}
+              </p>
+            ) : null}
+          </section>
+        </div>
+
+        <div className="workspace-col">
+          <section className="panel" aria-labelledby="ask-heading">
+            <h2 id="ask-heading">3. Ask a question</h2>
+            <p className="hint">
+              {questionsLeft} of {QUESTION_DAILY_LIMIT} questions remaining today. The count
+              resets at midnight UTC and is stored for this browser session.
+              {health && !health.python.qwenReachable
+                ? " Local Qwen is down, so retrieval uses stub embeddings, the answer falls back to retrieved passages, and matching usually needs close wording from the uploaded files."
+                : " When local Qwen chat is available, the answer is rewritten from the retrieved passages."}
+            </p>
+            <form onSubmit={onAsk}>
+              <label htmlFor="question">Question</label>
+              <textarea
+                id="question"
+                value={question}
+                onChange={(event) => setQuestion(event.target.value)}
+                placeholder="Ask about a fact, definition, or passage in the trained documents"
+                disabled={!canAskQuestion(quota.used, quota.limit)}
+              />
+              <div className="row">
+                <button
+                  type="submit"
+                  disabled={
+                    asking ||
+                    !question.trim() ||
+                    !canAskNow ||
+                    !canAskQuestion(quota.used, quota.limit)
+                  }
+                >
+                  {asking ? "Searching…" : "Ask"}
+                </button>
+              </div>
+            </form>
+            {!canAskQuestion(quota.used, quota.limit) ? (
+              <p className="banner warn" role="status">
+                You have used all {QUESTION_DAILY_LIMIT} questions for today.
+              </p>
+            ) : null}
+            {askError ? (
+              <p className="banner error" role="alert">
+                {askError}
+              </p>
+            ) : null}
+          </section>
+
+          {answer ? (
+            <section className="panel" aria-labelledby="answer-heading">
+              <h2 id="answer-heading">Answer</h2>
+              <p className="answer">{answer}</p>
+              {hits.length > 0 ? (
+                <ol className="hits">
+                  {hits.map((hit) => (
+                    <li key={hit.chunk_id}>
+                      <span>
+                        1500-d {hit.similarity_1500.toFixed(3)} · 256-d {hit.similarity_256.toFixed(3)}
+                      </span>
+                      <p>{hit.body}</p>
+                    </li>
+                  ))}
+                </ol>
+              ) : null}
+            </section>
           ) : (
-            <p className="hint">Train after the first file list is ready.</p>
+            <section className="panel">
+              <h2>Answer</h2>
+              <p className="empty">Ask a question after training to see the rewritten answer and retrieved passages here.</p>
+            </section>
           )}
         </div>
-        <div className="progress-block" aria-live="polite">
-          <div className="meter-label">
-            <span>Training progress</span>
-            <span>{progress}%</span>
-          </div>
-          <div className="meter-track">
-            <div className="meter-fill train" style={{ width: `${progress}%` }} />
-          </div>
-          <p className="progress-message">{progressMessage}</p>
-        </div>
-        {trainError ? (
-          <p className="banner error" role="alert">
-            {trainError}
-          </p>
-        ) : null}
-      </section>
-
-      <section className="panel" aria-labelledby="ask-heading">
-        <h2 id="ask-heading">3. Ask a question</h2>
-        <p className="hint">
-          {questionsLeft} of {QUESTION_DAILY_LIMIT} questions remaining today. The count
-          resets at midnight UTC and is stored for this browser session.
-          {health && !health.python.qwenReachable
-            ? " Local Qwen is down, so retrieval uses stub embeddings, the answer falls back to retrieved passages, and matching usually needs close wording from the uploaded files."
-            : " When local Qwen chat is available, the answer is rewritten from the retrieved passages."}
-        </p>
-        <form onSubmit={onAsk}>
-          <label htmlFor="question">Question</label>
-          <textarea
-            id="question"
-            value={question}
-            onChange={(event) => setQuestion(event.target.value)}
-            placeholder="Ask about a fact, definition, or passage in the trained documents"
-            disabled={!canAskQuestion(quota.used, quota.limit)}
-          />
-          <div className="row">
-            <button
-              type="submit"
-              disabled={
-                asking ||
-                !question.trim() ||
-                !canAskNow ||
-                !canAskQuestion(quota.used, quota.limit)
-              }
-            >
-              {asking ? "Searching…" : "Ask"}
-            </button>
-          </div>
-        </form>
-        {!canAskQuestion(quota.used, quota.limit) ? (
-          <p className="banner warn" role="status">
-            You have used all {QUESTION_DAILY_LIMIT} questions for today.
-          </p>
-        ) : null}
-        {askError ? (
-          <p className="banner error" role="alert">
-            {askError}
-          </p>
-        ) : null}
-      </section>
-
-      {answer ? (
-        <section className="panel" aria-labelledby="answer-heading">
-          <h2 id="answer-heading">Answer</h2>
-          <p className="answer">{answer}</p>
-          {hits.length > 0 ? (
-            <ol className="hits">
-              {hits.map((hit) => (
-                <li key={hit.chunk_id}>
-                  <span>
-                    1500-d {hit.similarity_1500.toFixed(3)} · 256-d {hit.similarity_256.toFixed(3)}
-                  </span>
-                  <p>{hit.body}</p>
-                </li>
-              ))}
-            </ol>
-          ) : null}
-        </section>
-      ) : (
-        <section className="panel">
-          <h2>Answer</h2>
-          <p className="empty">Ask a question after training to see the rewritten answer and retrieved passages here.</p>
-        </section>
-      )}
+      </div>
 
       <DeveloperLog
         entries={log}

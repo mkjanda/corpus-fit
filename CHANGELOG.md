@@ -4,6 +4,11 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Two-column training page
+
+- On laptop and desktop widths (960px and wider), the home page places collection upload and training in the left column and asking and answers in the right column.
+- On narrower phone screens, those sections stay in a single-column stack.
+
 ### Local Qwen answer rewrite
 
 - After retrieval, the ask path rewrites the answer from the question and the retrieved passages with local Qwen chat.

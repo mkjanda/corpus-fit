@@ -31,6 +31,28 @@ main {
   padding: 2rem 1.25rem 3rem;
 }
 
+.workspace {
+  display: flex;
+  flex-direction: column;
+}
+
+.workspace-col {
+  min-width: 0;
+}
+
+@media (min-width: 960px) {
+  main {
+    max-width: 1280px;
+  }
+
+  .workspace {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 0 1rem;
+    align-items: start;
+  }
+}
+
 .hero {
   margin-bottom: 1.25rem;
 }

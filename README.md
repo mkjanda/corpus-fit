@@ -44,7 +44,7 @@ Reduced vectors and original embeddings are both stored. At query time the 256-d
 
 ## Training page
 
-The home page is the training and question interface. It shows live status for the Python service, local Qwen, MariaDB, and the daily question count.
+The home page is the training and question interface. It shows live status for the Python service, local Qwen, MariaDB, and the daily question count. On laptop and desktop widths (960px and wider), upload and training sit in the left column and asking and answers sit in the right column. On narrower phone screens, those sections stay in a single-column stack.
 
 Upload PDF, Word, Markdown, or text files with the file button or drag-and-drop area, remove files that are not yet trained, then train. Progress messages stream while the run converts, embeds, trains, and projects. After a successful train, ask questions against that collection. The answer panel shows the local Qwen rewrite when chat is available, and it still lists the retrieved passages.
 
