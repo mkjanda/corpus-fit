@@ -109,7 +109,7 @@ def build_collection(
         stage="ingest",
         level="info",
         percent=10,
-        message=f"Page check passed: {total_pages} of 50 pages.",
+        message=f"Page check passed: {total_pages} of 150 pages.",
     )
 
     stub_used = not qwen_reachable()
@@ -558,9 +558,9 @@ def ask_collection(
 def page_counts_payload(paths: Sequence[Path]) -> dict:
     counts, total = measure_files(list(paths))
     return {
-        "limit": 50,
+        "limit": 150,
         "total_pages": total,
-        "over_limit": total > 50,
+        "over_limit": total > 150,
         "files": [
             {
                 "filename": item.filename,

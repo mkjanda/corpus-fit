@@ -14,7 +14,7 @@ from pathlib import Path
 from corpusfit.convert import ConversionError, convert_file
 from corpusfit.ingest import load_cleaned_markdown
 
-PAGE_LIMIT = 50
+PAGE_LIMIT = 150
 CHARS_PER_PAGE = 3000
 SUPPORTED_SUFFIXES = {".pdf", ".docx", ".txt", ".text", ".md"}
 

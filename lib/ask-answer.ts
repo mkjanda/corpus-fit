@@ -20,7 +20,7 @@ export function formatPassageAnswer(
   stub: boolean,
 ): string {
   if (hits.length === 0) {
-    return "No passages in this collection were close enough to that question on the 256-d manifold (cosine must be greater than 0.45).";
+    return "No passages in this collection were close enough to that question on the 256-d manifold (cosine must be greater than 0.6).";
   }
   const intro = stub
     ? "Retrieved passages (stub embeddings; local Qwen was not reachable):"

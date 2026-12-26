@@ -46,7 +46,7 @@ from corpusfit.qwen_embed import EmbeddingError, embed_texts
 
 # Coarse filter on the autoencoder manifold. A corpus chunk is a candidate
 # only when at least one question chunk is strictly closer than this cosine.
-MANIFOLD_COSINE_MIN = 0.45
+MANIFOLD_COSINE_MIN = 0.55
 
 # After 1500-d re-ranking, return at least this many hits when that many
 # candidates survived the 256-d filter, and never more than MAX_KEEP.
