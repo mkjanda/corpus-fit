@@ -96,20 +96,25 @@ class ManifoldFilterTests(unittest.TestCase):
     def test_keeps_only_cosine_strictly_above_threshold(self) -> None:
         question = _question_chunk(_unit(MANIFOLD_DIM, 0))
         close = _unit(MANIFOLD_DIM, 0)
-        # Mix enough of another axis that cosine falls to 0.75 exactly:
-        # cos = 0.75 when the other component is sqrt(1-0.75^2).
+        self.assertEqual(MANIFOLD_COSINE_MIN, 0.45)
+        # Mix enough of another axis that cosine falls to 0.45 exactly:
+        # cos = 0.45 when the other component is sqrt(1-0.45^2).
         boundary = np.zeros(MANIFOLD_DIM, dtype=np.float64)
-        boundary[0] = 0.75
-        boundary[1] = float(np.sqrt(1.0 - 0.75 ** 2))
+        boundary[0] = 0.45
+        boundary[1] = float(np.sqrt(1.0 - 0.45 ** 2))
+        # Cosine 0.50 is above the 0.45 cutoff.
+        above = np.zeros(MANIFOLD_DIM, dtype=np.float64)
+        above[0] = 0.50
+        above[1] = float(np.sqrt(1.0 - 0.50 ** 2))
         far = _unit(MANIFOLD_DIM, 1)
         kept = filter_manifold_candidates(
             [question],
-            [1, 2, 3],
-            np.vstack([close, boundary, far]),
+            [1, 2, 3, 4],
+            np.vstack([close, boundary, above, far]),
             threshold=MANIFOLD_COSINE_MIN,
         )
-        self.assertEqual([chunk_id for chunk_id, _score in kept], [1])
-        self.assertGreater(kept[0][1], MANIFOLD_COSINE_MIN)
+        self.assertEqual([chunk_id for chunk_id, _score in kept], [1, 3])
+        self.assertTrue(all(score > MANIFOLD_COSINE_MIN for _chunk_id, score in kept))
 
 
 class DropoffTests(unittest.TestCase):
@@ -180,7 +185,7 @@ class RetrievePipelineTests(unittest.TestCase):
     def test_retrieve_filters_then_reranks_and_applies_dropoff(self) -> None:
         question_1500 = _unit(EMBEDDING_DIM, 0)
         question_256 = _unit(MANIFOLD_DIM, 0)
-        # Eight close manifold neighbors plus one far chunk. After the 0.75
+        # Eight close manifold neighbors plus one far chunk. After the 0.45
         # filter the far chunk is gone. 1500-d scores then drop sharply
         # after the sixth survivor, so dropoff keeps six hits.
         load_256_rows = []

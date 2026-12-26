@@ -456,7 +456,7 @@ def max_cosine_against_matrix(
     """Best cosine on the selected GPU, or ``None`` to keep the CPU path.
 
     Returning ``None`` lets retrieval keep its existing NumPy loop when no
-    usable GPU is present, which preserves the 0.75 threshold tests.
+    usable GPU is present, which preserves the manifold threshold tests.
     """
     info = select_device(log=False)
     if not info.is_cuda:
