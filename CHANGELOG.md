@@ -4,6 +4,14 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Streaming sliding-window chunking and bounded `documents.markdown` storage
+
+- Replaced full-document token-span materialization in `services/python/corpusfit/chunk.py` with a bounded `collections.deque` sliding-window generator (`iter_chunks(...)`) holding at most `max_tokens + 1` spans in memory while producing byte-for-byte identical chunks to `chunk_markdown(...)` (now a thin `list(iter_chunks(...))` wrapper), plus O(1) `estimate_chunk_count(...)`.
+- Eliminated redundant file reads and double document conversions across `ingest.py`, `pages.py`, `pipeline.py`, and `app/page.tsx`: `load_cleaned_markdown()` reads `.txt`/`.text`/`.tab` files once, `measure_file()` stream-counts characters for text/Markdown/`.tab` files without running `convert_file()`, skips full PDF text extraction during page counting, caches `.docx` Markdown when requested by `build_collection()` / `increment_collection()`, and `inspectLocally()` in `app/page.tsx` only calls `file.arrayBuffer()` for PDFs and estimates large text files (>2 MiB) from `file.size`.
+- Updated `ingest_markdown()` and `pipeline.py` to pull chunks lazily from `iter_chunks()` straight into Ollama embedding batches and incremental MariaDB commits instead of pre-chunking all documents into memory first, emitting an immediate `stage="embedding"` progress event with `estimated: true` (smoothly bumping if `completed` exceeds the estimate) and finalizing with exact `completed == total` and `estimated: false` for both `/collections/build` and `/collections/increment`.
+- Added bounded UTF-8 truncation (`truncate_markdown_for_storage`, configurable via `CORPUSFIT_DOCUMENT_MARKDOWN_MAX_BYTES`, default 4 MiB, hard-capped at 15 MiB) for `documents.markdown` so huge documents never exceed MariaDB's 16 MiB `MEDIUMTEXT` or default `max_allowed_packet` limits while keeping `documents.page_count` accurate and persisting every chunk in full in `chunks.body`, logging an `INFO` notice when truncated.
+- Updated `lib/train-stream.ts`, `app/components/EmbeddingProgressBar.tsx`, and `app/page.tsx` to support `estimated?: boolean` on embedding progress events (displaying `Embedded <n> / ~<est> chunks · <pct>%` while streaming and switching to exact counts on completion).
+
 ### Long-running embedding/training timeouts and per-chunk progress bar
 
 - Replaced default Node `fetch` (`undici`) calls in `lib/python-service.ts` with a dedicated `undici` `Agent` configured with `headersTimeout: 0` and `bodyTimeout: 0` by default (configurable via `PYTHON_SERVICE_TIMEOUT_MS`, with a 30-second TCP connect timeout), fixing `UND_ERR_BODY_TIMEOUT` / `Error: failed to pipe response` when proxying multi-minute embedding or training streams from FastAPI. Added `serverExternalPackages: ["undici"]` in `next.config.ts`.

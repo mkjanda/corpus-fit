@@ -354,13 +354,190 @@ class PerChunkEmbeddingProgressTests(unittest.TestCase):
             if ev.get("type") == "progress" and ev.get("stage") == "embedding"
         ]
         self.assertGreater(result.chunk_count, 1)
-        total = embed_events[0]["total"]
-        self.assertGreater(total, 1)
-        self.assertEqual(
-            [ev["completed"] for ev in embed_events],
-            list(range(0, total + 1)),
-        )
+        # First event starts immediately at completed=0 with estimated=True.
+        self.assertEqual(embed_events[0]["completed"], 0)
+        self.assertTrue(embed_events[0]["estimated"])
+        self.assertGreater(embed_events[0]["total"], 1)
+        # Final event locks onto exact total with estimated=False.
+        self.assertFalse(embed_events[-1]["estimated"])
+        self.assertEqual(embed_events[-1]["completed"], embed_events[-1]["total"])
+        actual_total = embed_events[-1]["total"]
+        self.assertGreater(actual_total, 1)
+        # Completed counts advance monotonically from 0 through actual_total, ending on exact finish.
+        streaming_counts = [ev["completed"] for ev in embed_events[:-1]]
+        self.assertEqual(streaming_counts, list(range(0, actual_total + 1)))
+        self.assertTrue(all(ev["estimated"] is True for ev in embed_events[:-1]))
         self.assertTrue(all("message" not in ev for ev in embed_events))
+
+    def test_build_collection_converts_tab_once_bumps_low_estimate_and_emits_truncation_log(
+        self,
+    ) -> None:
+        from corpusfit.convert import convert_file as real_convert_file
+
+        cursor = MagicMock()
+        cursor.lastrowid = 1
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+        conn.cursor.return_value.__exit__.return_value = False
+        events: list[dict] = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tab = Path(tmp) / "entries.tab"
+            # Dense 1-char tokens separated by tabs so actual chunks exceed the char/4 estimate.
+            rows = ["k\tv"] + [f"{i}\t" + " ".join(["x"] * 40) for i in range(40)]
+            tab.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+            convert_calls = 0
+
+            def counting_convert(path):
+                nonlocal convert_calls
+                convert_calls += 1
+                return real_convert_file(path)
+
+            with (
+                patch.dict(os.environ, {"CORPUSFIT_DOCUMENT_MARKDOWN_MAX_BYTES": "512"}),
+                patch("corpusfit.convert.convert_file", side_effect=counting_convert),
+                patch("corpusfit.pipeline.connect", return_value=conn),
+                patch("corpusfit.pipeline.ensure_document_page_count"),
+                patch("corpusfit.pipeline.qwen_reachable", return_value=False),
+                patch("corpusfit.ingest.qwen_reachable", return_value=False),
+                patch("corpusfit.pipeline.fit_corpus") as fit_mock,
+            ):
+                fit_mock.return_value = type(
+                    "Fit", (), {"chunk_count": 10, "reconstruction_loss": 0.01}
+                )()
+                build_collection(
+                    [tab],
+                    session_id="sess-tab",
+                    document_types=["fiction"],
+                    on_progress=events.append,
+                )
+
+        # Converted exactly once across measure_files + streaming ingest.
+        self.assertEqual(convert_calls, 1)
+
+        embed_events = [
+            ev
+            for ev in events
+            if ev.get("type") == "progress" and ev.get("stage") == "embedding"
+        ]
+        self.assertTrue(embed_events[0]["estimated"])
+        self.assertFalse(embed_events[-1]["estimated"])
+        self.assertEqual(embed_events[-1]["completed"], embed_events[-1]["total"])
+        # Estimate bumped smoothly when completed passed the initial estimate.
+        totals_while_estimated = [ev["total"] for ev in embed_events[:-1]]
+        self.assertGreater(max(totals_while_estimated), totals_while_estimated[0])
+        for ev in embed_events:
+            self.assertLessEqual(ev["completed"], ev["total"])
+
+        # Oversized documents.markdown logged an INFO event to the Developer Log stream.
+        self.assertTrue(
+            any(
+                ev.get("level") == "info"
+                and "truncated documents.markdown preview" in str(ev.get("message") or "")
+                for ev in events
+            )
+        )
+
+    def test_increment_collection_emits_estimated_then_exact_embedding_progress(self) -> None:
+        from corpusfit.pipeline import increment_collection
+        from corpusfit.project import encoder_path
+
+        cursor = MagicMock()
+        cursor.lastrowid = 1
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+        conn.cursor.return_value.__exit__.return_value = False
+        events: list[dict] = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            encoder_path(root, "12").write_bytes(b"encoder")
+            doc = root / "added.md"
+            doc.write_text(
+                "# Added\n\n" + " ".join(f"item{i}" for i in range(300)) + "\n",
+                encoding="utf-8",
+            )
+            with (
+                patch("corpusfit.pipeline.connect", return_value=conn),
+                patch("corpusfit.pipeline.encoder_dir", return_value=root),
+                patch("corpusfit.pipeline.corpus_session_id", return_value="sess-inc"),
+                patch("corpusfit.pipeline.corpus_stored_page_count", return_value=1),
+                patch("corpusfit.pipeline.corpus_document_count", return_value=1),
+                patch("corpusfit.pipeline.ensure_document_page_count"),
+                patch("corpusfit.pipeline.qwen_reachable", return_value=False),
+                patch("corpusfit.ingest.qwen_reachable", return_value=False),
+                patch("corpusfit.pipeline.fine_tune_corpus") as ft_mock,
+            ):
+                ft_mock.return_value = type(
+                    "Fit",
+                    (),
+                    {
+                        "chunk_count": 6,
+                        "reconstruction_loss": 0.02,
+                        "encoder_changed": True,
+                    },
+                )()
+                increment_collection(
+                    [doc],
+                    corpus_id=12,
+                    session_id="sess-inc",
+                    document_types=["fiction"],
+                    on_progress=events.append,
+                )
+
+        embed_events = [
+            ev
+            for ev in events
+            if ev.get("type") == "progress" and ev.get("stage") == "embedding"
+        ]
+        self.assertGreaterEqual(len(embed_events), 3)
+        self.assertEqual(embed_events[0]["completed"], 0)
+        self.assertTrue(embed_events[0]["estimated"])
+        self.assertFalse(embed_events[-1]["estimated"])
+        self.assertEqual(embed_events[-1]["completed"], embed_events[-1]["total"])
+
+    def test_ingest_markdown_streams_chunks_lazily_without_full_pre_materialization(
+        self,
+    ) -> None:
+        from corpusfit.chunk import MarkdownChunk
+
+        cursor = MagicMock()
+        cursor.lastrowid = 1
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+        conn.cursor.return_value.__exit__.return_value = False
+
+        yielded = 0
+        yielded_at_embed: list[int] = []
+
+        def lazy_chunks():
+            nonlocal yielded
+            for idx in range(6):
+                yielded += 1
+                yield MarkdownChunk(
+                    body=f"chunk {idx}",
+                    start_char=idx * 8,
+                    end_char=(idx + 1) * 8,
+                    index=idx,
+                    token_count=2,
+                )
+
+        def fake_embed(items):
+            yielded_at_embed.append(yielded)
+            return [[0.0] * EMBEDDING_DIM for _ in items]
+
+        result = ingest_markdown(
+            "chunk 0 chunk 1 chunk 2 chunk 3 chunk 4 chunk 5",
+            "lazy.md",
+            connection=conn,
+            embed_fn=fake_embed,
+            precomputed_chunks=lazy_chunks(),
+            persist_batch_size=2,
+        )
+        self.assertEqual(result.chunk_count, 6)
+        # Each embed batch only pulled 2 chunks from the generator so far (2, 4, 6), never 6 upfront.
+        self.assertEqual(yielded_at_embed, [2, 4, 6])
 
 
 class DatabaseReconnectTests(unittest.TestCase):

@@ -35,8 +35,12 @@ const EmbeddingProgressBar = memo(function EmbeddingProgressBar({ store }: Props
   }
 
   const percent = embeddingProgressPercent(state.completed, state.total);
-  const label = formatEmbeddingProgressLabel(state.completed, state.total);
-  const complete = state.completed >= state.total;
+  const label = formatEmbeddingProgressLabel(
+    state.completed,
+    state.total,
+    state.estimated,
+  );
+  const complete = !state.estimated && state.completed >= state.total;
 
   return (
     <div

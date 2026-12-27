@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import deque
+from collections.abc import Iterator
 import math
 import re
 from dataclasses import dataclass
@@ -10,6 +12,7 @@ FICTION_MAX_TOKENS = 128
 DEFAULT_MAX_TOKENS = 256
 NONFICTION_MAX_TOKENS = 512
 DEFAULT_OVERLAP_RATIO = 0.25
+DEFAULT_CHARS_PER_TOKEN = 4.0
 
 DOCUMENT_TYPE_TOKENS: dict[str | None, int] = {
     "fiction": FICTION_MAX_TOKENS,
@@ -170,6 +173,113 @@ def _resolve_window(
     return resolved_max, resolved_overlap
 
 
+def estimate_chunk_count(
+    char_count: int,
+    max_tokens: int | None = None,
+    *,
+    overlap_tokens: int | None = None,
+    overlap_ratio: float = DEFAULT_OVERLAP_RATIO,
+    document_type: str | None = None,
+    chars_per_token: float = DEFAULT_CHARS_PER_TOKEN,
+) -> int:
+    """Estimate the number of chunks from a character/byte count without tokenizing."""
+    resolved_max, resolved_overlap = _resolve_window(
+        max_tokens=max_tokens,
+        overlap_tokens=overlap_tokens,
+        overlap_ratio=overlap_ratio,
+        document_type=document_type,
+    )
+    if char_count <= 0:
+        return 0
+    rate = chars_per_token if chars_per_token > 0 else DEFAULT_CHARS_PER_TOKEN
+    estimated_tokens = max(1, math.ceil(char_count / rate))
+    if estimated_tokens <= resolved_max:
+        return 1
+    stride = max(1, resolved_max - resolved_overlap)
+    return 1 + math.ceil((estimated_tokens - resolved_max) / stride)
+
+
+def iter_chunks(
+    markdown: str,
+    max_tokens: int | None = None,
+    *,
+    overlap_tokens: int | None = None,
+    overlap_ratio: float = DEFAULT_OVERLAP_RATIO,
+    document_type: str | None = None,
+) -> Iterator[MarkdownChunk]:
+    """Lazily yield overlapping token-bounded chunks with O(max_tokens) memory.
+
+    Produces chunks byte-for-byte identical to ``chunk_markdown`` while keeping
+    at most ``max_tokens + 1`` token spans in a bounded sliding window instead
+    of materializing all spans across the entire document.
+    """
+    resolved_max, resolved_overlap = _resolve_window(
+        max_tokens=max_tokens,
+        overlap_tokens=overlap_tokens,
+        overlap_ratio=overlap_ratio,
+        document_type=document_type,
+    )
+    return _iter_chunks_windowed(markdown, resolved_max, resolved_overlap)
+
+
+def _iter_chunks_windowed(
+    markdown: str,
+    resolved_max: int,
+    resolved_overlap: int,
+) -> Iterator[MarkdownChunk]:
+    if not markdown:
+        return
+
+    min_break = min(
+        resolved_max,
+        max(resolved_overlap + 1, int(resolved_max * _MIN_BREAK_RATIO)),
+    )
+
+    token_iter = _TOKEN_RE.finditer(markdown)
+    window: deque[tuple[int, int]] = deque()
+    chunk_index = 0
+    is_first = True
+
+    while True:
+        while len(window) <= resolved_max:
+            match = next(token_iter, None)
+            if match is None:
+                break
+            window.append((match.start(), match.end()))
+
+        if not window:
+            break
+
+        start_char = 0 if is_first else window[0][0]
+        is_first = False
+
+        if len(window) <= resolved_max:
+            end_char = len(markdown)
+            yield MarkdownChunk(
+                body=markdown[start_char:end_char],
+                start_char=start_char,
+                end_char=end_char,
+                index=chunk_index,
+                token_count=len(window),
+            )
+            break
+
+        end_rel = _best_window_break(markdown, window, resolved_max, min_break)
+        end_char = window[end_rel - 1][1]
+        yield MarkdownChunk(
+            body=markdown[start_char:end_char],
+            start_char=start_char,
+            end_char=end_char,
+            index=chunk_index,
+            token_count=end_rel,
+        )
+        chunk_index += 1
+
+        advance = max(1, end_rel - resolved_overlap)
+        for _ in range(advance):
+            window.popleft()
+
+
 def chunk_markdown(
     markdown: str,
     max_tokens: int | None = None,
@@ -192,72 +302,26 @@ def chunk_markdown(
     line breaks (``\\n``), then exact token boundaries, while guaranteeing strict
     forward progress on every step. Empty or whitespace-only input yields ``[]``.
     """
-    resolved_max, resolved_overlap = _resolve_window(
-        max_tokens=max_tokens,
-        overlap_tokens=overlap_tokens,
-        overlap_ratio=overlap_ratio,
-        document_type=document_type,
-    )
-    if not markdown:
-        return []
-
-    spans = tokenize_spans(markdown)
-    total_tokens = len(spans)
-    if total_tokens == 0:
-        return []
-
-    min_break = min(
-        resolved_max,
-        max(resolved_overlap + 1, int(resolved_max * _MIN_BREAK_RATIO)),
-    )
-
-    chunks: list[MarkdownChunk] = []
-    start_tok = 0
-
-    while start_tok < total_tokens:
-        remaining = total_tokens - start_tok
-        start_char = 0 if start_tok == 0 else spans[start_tok][0]
-        if remaining <= resolved_max:
-            end_char = len(markdown)
-            chunks.append(
-                MarkdownChunk(
-                    body=markdown[start_char:end_char],
-                    start_char=start_char,
-                    end_char=end_char,
-                    index=len(chunks),
-                    token_count=remaining,
-                )
-            )
-            break
-
-        end_tok = _best_token_break(markdown, spans, start_tok, resolved_max, min_break)
-        end_char = spans[end_tok - 1][1]
-        chunks.append(
-            MarkdownChunk(
-                body=markdown[start_char:end_char],
-                start_char=start_char,
-                end_char=end_char,
-                index=len(chunks),
-                token_count=end_tok - start_tok,
-            )
+    return list(
+        iter_chunks(
+            markdown,
+            max_tokens=max_tokens,
+            overlap_tokens=overlap_tokens,
+            overlap_ratio=overlap_ratio,
+            document_type=document_type,
         )
-        start_tok = max(start_tok + 1, end_tok - resolved_overlap)
-
-    return chunks
+    )
 
 
-def _best_token_break(
+def _best_window_break(
     markdown: str,
-    spans: list[tuple[int, int]],
-    start_tok: int,
+    window: deque[tuple[int, int]],
     max_tokens: int,
     min_break: int,
 ) -> int:
-    limit_tok = start_tok + max_tokens
-    earliest_tok = start_tok + min_break
     for separator in ("\n\n", "\n"):
-        for end_tok in range(limit_tok, earliest_tok - 1, -1):
-            gap = markdown[spans[end_tok - 1][1] : spans[end_tok][0]]
+        for end_rel in range(max_tokens, min_break - 1, -1):
+            gap = markdown[window[end_rel - 1][1] : window[end_rel][0]]
             if separator in gap:
-                return end_tok
-    return limit_tok
+                return end_rel
+    return max_tokens

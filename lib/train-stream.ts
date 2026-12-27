@@ -5,6 +5,7 @@ export type EmbeddingProgressState = {
   completed: number;
   total: number;
   filename: string | null;
+  estimated: boolean;
 };
 
 export const EMPTY_EMBEDDING_PROGRESS: EmbeddingProgressState = {
@@ -12,6 +13,7 @@ export const EMPTY_EMBEDDING_PROGRESS: EmbeddingProgressState = {
   completed: 0,
   total: 0,
   filename: null,
+  estimated: false,
 };
 
 export type TrainStreamEvent = {
@@ -22,6 +24,7 @@ export type TrainStreamEvent = {
   percent?: number;
   completed?: number;
   total?: number;
+  estimated?: boolean;
   filename?: string;
   corpus_id?: number;
   document_count?: number;
@@ -71,18 +74,28 @@ export function embeddingProgressPercent(completed: number, total: number): numb
   return Math.round((clamped / total) * 100);
 }
 
-export function formatEmbeddingProgressLabel(completed: number, total: number): string {
+export function formatEmbeddingProgressLabel(
+  completed: number,
+  total: number,
+  estimated = false,
+): string {
   const safeTotal = Math.max(0, Math.trunc(total));
   const safeCompleted = Math.max(0, Math.min(safeTotal, Math.trunc(completed)));
   const pct = embeddingProgressPercent(safeCompleted, safeTotal);
-  const unit = safeTotal === 1 ? "chunk" : "chunks";
-  return `Embedded ${safeCompleted.toLocaleString("en-US")} / ${safeTotal.toLocaleString("en-US")} ${unit} · ${pct}%`;
+  const unit = safeTotal === 1 && !estimated ? "chunk" : "chunks";
+  const totalText = `${estimated ? "~" : ""}${safeTotal.toLocaleString("en-US")}`;
+  return `Embedded ${safeCompleted.toLocaleString("en-US")} / ${totalText} ${unit} · ${pct}%`;
 }
 
 export type EmbeddingProgressStore = {
   getSnapshot: () => EmbeddingProgressState;
   subscribe: (listener: () => void) => () => void;
-  update: (completed: number, total: number, filename?: string | null) => void;
+  update: (
+    completed: number,
+    total: number,
+    filename?: string | null,
+    estimated?: boolean,
+  ) => void;
   flush: () => void;
   reset: () => void;
 };
@@ -133,7 +146,8 @@ export function createEmbeddingProgressStore(options?: {
       snapshot.active === next.active &&
       snapshot.completed === next.completed &&
       snapshot.total === next.total &&
-      snapshot.filename === next.filename
+      snapshot.filename === next.filename &&
+      snapshot.estimated === next.estimated
     ) {
       return;
     }
@@ -153,7 +167,12 @@ export function createEmbeddingProgressStore(options?: {
     }
   };
 
-  const update = (completed: number, total: number, filename?: string | null) => {
+  const update = (
+    completed: number,
+    total: number,
+    filename?: string | null,
+    estimated?: boolean,
+  ) => {
     if (!Number.isFinite(total) || total <= 0) {
       return;
     }
@@ -163,6 +182,7 @@ export function createEmbeddingProgressStore(options?: {
       completed: clamped,
       total: Math.trunc(total),
       filename: filename ?? snapshot.filename ?? null,
+      estimated: Boolean(estimated),
     };
     if (frameId === null) {
       frameId = scheduleFrame(() => {

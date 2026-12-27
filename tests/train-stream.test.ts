@@ -76,6 +76,14 @@ describe("train NDJSON stream event parsing and filtering", () => {
       formatEmbeddingProgressLabel(42500, 250000),
       "Embedded 42,500 / 250,000 chunks · 17%",
     );
+    assert.equal(
+      formatEmbeddingProgressLabel(40, 1280, true),
+      "Embedded 40 / ~1,280 chunks · 3%",
+    );
+    assert.equal(
+      formatEmbeddingProgressLabel(0, 1, true),
+      "Embedded 0 / ~1 chunks · 0%",
+    );
   });
 });
 
@@ -100,7 +108,7 @@ describe("coalesced embedding progress store", () => {
     });
 
     for (let i = 1; i <= 50; i += 1) {
-      store.update(i, 120, "handbook.md");
+      store.update(i, 120, "handbook.md", true);
     }
 
     // No synchronous re-render storm during the burst; only one frame queued.
@@ -118,15 +126,22 @@ describe("coalesced embedding progress store", () => {
       completed: 50,
       total: 120,
       filename: "handbook.md",
+      estimated: true,
     });
 
-    // flush() commits immediately and cancels any queued frame.
-    store.update(120, 120, "handbook.md");
+    // Final exact event switches estimated from true to false and flush() commits immediately.
+    store.update(120, 120, "handbook.md", false);
     assert.equal(frames.size, 1);
     store.flush();
     assert.equal(frames.size, 0);
     assert.equal(notifications, 2);
-    assert.equal(store.getSnapshot().completed, 120);
+    assert.deepEqual(store.getSnapshot(), {
+      active: true,
+      completed: 120,
+      total: 120,
+      filename: "handbook.md",
+      estimated: false,
+    });
 
     // reset() clears state cleanly between runs or on error.
     store.update(3, 10, "next.md");
