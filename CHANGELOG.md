@@ -4,6 +4,11 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Wider desktop columns and larger typography
+
+- Expanded the aligned desktop container (`site-header-inner`, `main`, and `log-dock-inner`) from `1320px` to `min(1760px, 96vw)` with responsive edge padding (`clamp(1.25rem, 2vw, 2.25rem)`) and widened the two-column workspace grid to `minmax(360px, 0.92fr) 1.08fr` (`gap: 1.25rem`) so wide screens (`1440px`, `1920px`, ultrawide) fill generously while staying balanced at `1280px`.
+- Increased typography sizes across the interface for comfortable reading on desktop and mobile: section titles (`1.32rem`), header title (`1.5rem`), body/hint copy (`0.96–0.98rem`), inputs & buttons (`1–1.04rem`), file names (`1.02rem`) and metadata (`0.85rem`), `Fiction`/`Nonfiction` radio pills (`0.9rem`) and token-window summaries (`0.83rem`), status pills & badges (`0.84rem`), `Source Serif 4` answers (`1.14rem`), cited passages (`1.02rem`), and `IBM Plex Mono` developer log entries (`0.9rem` desktop / `0.84rem` phone).
+
 ### `michaeljanda.me` visual restyle, viewport workspace, and phone log drawer
 
 - Restyled the CorpusFit web UI to match `https://michaeljanda.me`: obsidian background (`#0a0c0d`), elevated slate panels (`#121618`, `#1a1f21`), off-white ink (`#e8ece9`), muted sage-slate (`#8b9690`), teal accents (`#2a9d8f`, `#14919b`), hairline borders (`#242b2d`, `#343c3e`), warm-paper primary button hover (`#f3efe6`), matching dark favicon, styled per-document `Fiction`/`Nonfiction` genre radio pills, and the four-font typography stack (`Fraunces` display headings, `Source Sans 3` UI body, `Source Serif 4` answers, and `IBM Plex Mono` eyebrows, scores, status pills, and logs).
