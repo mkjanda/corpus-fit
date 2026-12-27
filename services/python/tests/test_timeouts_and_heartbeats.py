@@ -326,7 +326,7 @@ class PerChunkEmbeddingProgressTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             doc = Path(tmp) / "guide.md"
-            # ~400 words with fiction preset (128 tokens, 32 overlap) -> multiple chunks.
+            # ~400 words with narrative preset (128 tokens, 32 overlap) -> multiple chunks.
             doc.write_text(
                 "# Guide\n\n" + " ".join(f"word{i}" for i in range(400)) + "\n",
                 encoding="utf-8",
@@ -344,7 +344,7 @@ class PerChunkEmbeddingProgressTests(unittest.TestCase):
                 result = build_collection(
                     [doc],
                     session_id="sess-embed",
-                    document_types=["fiction"],
+                    document_types=["narrative"],
                     on_progress=events.append,
                 )
 
@@ -409,7 +409,7 @@ class PerChunkEmbeddingProgressTests(unittest.TestCase):
                 build_collection(
                     [tab],
                     session_id="sess-tab",
-                    document_types=["fiction"],
+                    document_types=["narrative"],
                     on_progress=events.append,
                 )
 
@@ -482,7 +482,7 @@ class PerChunkEmbeddingProgressTests(unittest.TestCase):
                     [doc],
                     corpus_id=12,
                     session_id="sess-inc",
-                    document_types=["fiction"],
+                    document_types=["narrative"],
                     on_progress=events.append,
                 )
 
@@ -603,7 +603,7 @@ class DatabaseReconnectTests(unittest.TestCase):
         result = ingest_markdown(
             text,
             "streamed.md",
-            document_type="fiction",
+            document_type="narrative",
             connection=conn,
             embed_fn=fake_embed,
             persist_batch_size=2,
@@ -644,7 +644,7 @@ class DatabaseReconnectTests(unittest.TestCase):
             ingest_markdown(
                 text,
                 "midfail.md",
-                document_type="fiction",
+                document_type="narrative",
                 connection=conn_mid,
                 embed_fn=fail_second_batch,
                 persist_batch_size=2,
@@ -667,7 +667,7 @@ class DatabaseReconnectTests(unittest.TestCase):
             ingest_markdown(
                 text,
                 "zerofail.md",
-                document_type="fiction",
+                document_type="narrative",
                 connection=conn_zero,
                 embed_fn=lambda _items: (_ for _ in ()).throw(
                     EmbeddingError("Ollama down")
@@ -706,7 +706,7 @@ class DatabaseReconnectTests(unittest.TestCase):
             result = ingest_markdown(
                 text,
                 "reconnect.md",
-                document_type="fiction",
+                document_type="narrative",
                 connection=first_conn,
                 embed_fn=lambda items: [[0.0] * EMBEDDING_DIM for _ in items],
                 persist_batch_size=2,

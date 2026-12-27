@@ -4,6 +4,15 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Narrative, Web Page, and Analytical document-type presets
+
+- Replaced the per-document `Fiction`/`Nonfiction` (plus unspecified) radios with three explicit presets across the frontend (`lib/document-types.ts`, `app/page.tsx`, `app/globals.css`), Next.js API routes (`/api/train`, `/api/train/increment`), and Python backend (`chunk.py`, `ingest.py`, `pipeline.py`, `retrieve.py`, `app.py`):
+  - **Narrative** (`narrative`, new default everywhere): 128 tokens, 25% overlap (32-token overlap)
+  - **Web Page** (`web_page`): 256 tokens, 25% overlap (64-token overlap)
+  - **Analytical** (`analytical`): 512 tokens, 25% overlap (128-token overlap)
+- Defaulted newly uploaded files, crawled webpages, omitted API/CLI `document_type` parameters, chunk-count estimates, and question chunking to **Narrative** (128 tokens), removing the obsolete `Clear` button from document rows while keeping radio controls locked after training.
+- Preserved backwards-compatible normalization aliases (`fiction` -> `narrative`, `nonfiction`/`non-fiction` -> `analytical`, `webpage`/`web-page` -> `web_page`) in both TypeScript and Python form/CLI parsing.
+
 ### Streaming sliding-window chunking and bounded `documents.markdown` storage
 
 - Replaced full-document token-span materialization in `services/python/corpusfit/chunk.py` with a bounded `collections.deque` sliding-window generator (`iter_chunks(...)`) holding at most `max_tokens + 1` spans in memory while producing byte-for-byte identical chunks to `chunk_markdown(...)` (now a thin `list(iter_chunks(...))` wrapper), plus O(1) `estimate_chunk_count(...)`.

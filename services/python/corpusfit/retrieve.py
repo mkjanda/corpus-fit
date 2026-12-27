@@ -70,7 +70,8 @@ class QuestionChunk:
     """One question slice after the same token chunking documents receive.
 
     ``body``, ``start_char`` (also ``offset``), ``end_char``, and ``index``
-    come from ``chunk_markdown`` (default 256 tokens with 25% overlap).
+    come from ``chunk_markdown`` (default 128 tokens with 25% overlap,
+    matching the Narrative preset).
     ``vector_1500`` is the local Qwen embedding. ``vector_256`` is that
     embedding after the corpus encoder has projected it onto the 256-d
     manifold.
@@ -145,8 +146,8 @@ def chunk_question(
     """Split a question with the document chunker.
 
     ``chunk_markdown`` is the same function ingest uses, with the default
-    256-token window, 25% overlap (64 tokens), and preference for paragraph
-    then line boundaries. Most questions fit in one chunk; a long
+    128-token Narrative window, 25% overlap (32 tokens), and preference for
+    paragraph then line boundaries. Most questions fit in one chunk; a long
     multi-paragraph question becomes overlapping chunks, each of which is
     embedded and compared independently.
     """

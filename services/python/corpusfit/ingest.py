@@ -20,6 +20,7 @@ from typing import Callable, Sequence
 from urllib.parse import unquote, urlparse
 
 from corpusfit.chunk import (
+    DEFAULT_DOCUMENT_TYPE,
     DEFAULT_MAX_TOKENS,
     DEFAULT_OVERLAP_RATIO,
     MarkdownChunk,
@@ -625,6 +626,13 @@ def _read_text(path: Path) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+def _cli_document_type(value: str) -> str:
+    try:
+        return normalize_document_type(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m corpusfit.ingest",
@@ -633,11 +641,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("inputs", nargs="+", help="Markdown files, or convertible documents")
     parser.add_argument(
         "--document-type",
-        choices=("fiction", "nonfiction", "unspecified"),
-        default=None,
+        type=_cli_document_type,
+        metavar="{narrative,web_page,analytical}",
+        default=DEFAULT_DOCUMENT_TYPE,
         help=(
-            "Document type preset: fiction (128 tokens), "
-            f"unspecified ({DEFAULT_MAX_TOKENS} tokens), or nonfiction (512 tokens)"
+            f"Document type preset: narrative (default, {DEFAULT_MAX_TOKENS} tokens), "
+            "web_page (256 tokens), or analytical (512 tokens)"
         ),
     )
     parser.add_argument(

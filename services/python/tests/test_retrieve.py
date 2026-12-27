@@ -68,12 +68,13 @@ class QuestionChunkTests(unittest.TestCase):
         self.assertGreater(len(actual), 1)
         self.assertLess(actual[1].start_char, actual[0].end_char)
 
-    def test_default_question_window_is_256_tokens_with_25_percent_overlap(self) -> None:
+    def test_default_question_window_is_128_tokens_with_25_percent_overlap(self) -> None:
         long_question = " ".join(["piston"] * 300)
         chunks = chunk_question(long_question)
-        self.assertEqual(len(chunks), 2)
-        self.assertEqual(chunks[0].token_count, 256)
-        self.assertEqual(chunks[1].token_count, 108)  # 64 overlap + 44 remaining tokens
+        self.assertEqual(len(chunks), 3)
+        self.assertEqual(chunks[0].token_count, 128)
+        self.assertEqual(chunks[1].token_count, 128)
+        self.assertEqual(chunks[2].token_count, 108)  # 32 overlap + 76 remaining tokens
 
     def test_empty_question_is_rejected(self) -> None:
         with self.assertRaises(RetrieveError):

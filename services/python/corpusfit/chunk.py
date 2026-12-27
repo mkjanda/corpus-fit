@@ -8,16 +8,38 @@ import math
 import re
 from dataclasses import dataclass
 
-FICTION_MAX_TOKENS = 128
-DEFAULT_MAX_TOKENS = 256
-NONFICTION_MAX_TOKENS = 512
+DEFAULT_DOCUMENT_TYPE = "narrative"
+NARRATIVE_MAX_TOKENS = 128
+WEB_PAGE_MAX_TOKENS = 256
+ANALYTICAL_MAX_TOKENS = 512
+DEFAULT_MAX_TOKENS = NARRATIVE_MAX_TOKENS
 DEFAULT_OVERLAP_RATIO = 0.25
 DEFAULT_CHARS_PER_TOKEN = 4.0
 
-DOCUMENT_TYPE_TOKENS: dict[str | None, int] = {
-    "fiction": FICTION_MAX_TOKENS,
-    None: DEFAULT_MAX_TOKENS,
-    "nonfiction": NONFICTION_MAX_TOKENS,
+DOCUMENT_TYPE_TOKENS: dict[str, int] = {
+    "narrative": NARRATIVE_MAX_TOKENS,
+    "web_page": WEB_PAGE_MAX_TOKENS,
+    "analytical": ANALYTICAL_MAX_TOKENS,
+}
+
+DOCUMENT_TYPE_LABELS: dict[str, str] = {
+    "narrative": "Narrative",
+    "web_page": "Web Page",
+    "analytical": "Analytical",
+}
+
+_DOCUMENT_TYPE_ALIASES: dict[str, str] = {
+    "narrative": "narrative",
+    "fiction": "narrative",
+    "web_page": "web_page",
+    "webpage": "web_page",
+    "web-page": "web_page",
+    "web page": "web_page",
+    "analytical": "analytical",
+    "nonfiction": "analytical",
+    "non-fiction": "analytical",
+    "non_fiction": "analytical",
+    "non fiction": "analytical",
 }
 
 _MIN_BREAK_RATIO = 0.6
@@ -60,21 +82,32 @@ class MarkdownChunk:
         }
 
 
-def normalize_document_type(document_type: str | None) -> str | None:
-    """Normalize a document type to ``'fiction'``, ``'nonfiction'``, or ``None``."""
+def normalize_document_type(document_type: str | None) -> str:
+    """Normalize a document type to ``'narrative'``, ``'web_page'``, or ``'analytical'``.
+
+    ``None``, empty strings, and ``'unspecified'`` default to ``'narrative'``.
+    Legacy aliases (``'fiction'``, ``'nonfiction'``) and ``'webpage'``/``'web-page'``
+    variants map to their canonical ids.
+    """
     if document_type is None:
-        return None
+        return DEFAULT_DOCUMENT_TYPE
     if not isinstance(document_type, str):
         raise ValueError("document_type must be a string or None")
     cleaned = document_type.strip().lower()
     if not cleaned or cleaned == "unspecified":
-        return None
-    if cleaned in ("fiction", "nonfiction"):
-        return cleaned
+        return DEFAULT_DOCUMENT_TYPE
+    resolved = _DOCUMENT_TYPE_ALIASES.get(cleaned)
+    if resolved is not None:
+        return resolved
     raise ValueError(
         f"unsupported document_type {document_type!r}; "
-        "expected 'fiction', 'nonfiction', or unspecified"
+        "expected 'narrative', 'web_page', or 'analytical'"
     )
+
+
+def document_type_label(document_type: str | None = None) -> str:
+    """Return the human-readable preset label for ``document_type``."""
+    return DOCUMENT_TYPE_LABELS[normalize_document_type(document_type)]
 
 
 def max_tokens_for_document_type(document_type: str | None = None) -> int:
@@ -86,12 +119,12 @@ def max_tokens_for_document_type(document_type: str | None = None) -> int:
 def parse_document_types_values(
     raw_values: list[str] | None,
     file_count: int,
-) -> list[str | None]:
+) -> list[str]:
     """Parse per-file document types from repeated form values or a JSON array."""
     if file_count < 0:
         raise ValueError("file_count must be non-negative")
     if not raw_values:
-        return [None] * file_count
+        return [DEFAULT_DOCUMENT_TYPE] * file_count
 
     import json
 
@@ -112,14 +145,14 @@ def parse_document_types_values(
             f"document_types count ({len(items)}) must match uploaded file count ({file_count})"
         )
 
-    resolved: list[str | None] = []
+    resolved: list[str] = []
     for item in items:
         if item is None:
-            resolved.append(None)
+            resolved.append(DEFAULT_DOCUMENT_TYPE)
             continue
         if not isinstance(item, str):
             raise ValueError(
-                "each document_types entry must be 'fiction', 'nonfiction', or unspecified"
+                "each document_types entry must be 'narrative', 'web_page', or 'analytical'"
             )
         resolved.append(normalize_document_type(item))
     return resolved
@@ -292,9 +325,9 @@ def chunk_markdown(
 
     Token windows by ``document_type`` when ``max_tokens`` is omitted:
 
-    - ``"fiction"``: 128 tokens (32-token overlap at 25%)
-    - ``None`` / ``"unspecified"``: 256 tokens (64-token overlap at 25%)
-    - ``"nonfiction"``: 512 tokens (128-token overlap at 25%)
+    - ``"narrative"`` (default when omitted / ``None``): 128 tokens (32-token overlap at 25%)
+    - ``"web_page"``: 256 tokens (64-token overlap at 25%)
+    - ``"analytical"``: 512 tokens (128-token overlap at 25%)
 
     Each ``MarkdownChunk`` records its 0-based ``index``, exact ``start_char``
     and ``end_char`` offsets in ``markdown``, ``body == markdown[start_char:end_char]``,

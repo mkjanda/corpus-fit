@@ -153,7 +153,7 @@ describe("pythonFetch undici streaming and FormData handling", () => {
       const form = buildCollectionFormData({
         sessionId: "sess-upload",
         files: [new File(["hello corpusfit"], "notes.md", { type: "text/markdown" })],
-        documentTypes: ["nonfiction"],
+        documentTypes: ["analytical"],
       });
       const response = await pythonFetch("/collections/build", {
         method: "POST",
@@ -164,7 +164,7 @@ describe("pythonFetch undici streaming and FormData handling", () => {
       assert.match(seenBody, /name="session_id"[\s\S]*sess-upload/);
       assert.match(seenBody, /filename="notes\.md"/);
       assert.match(seenBody, /hello corpusfit/);
-      assert.match(seenBody, /\["nonfiction"\]/);
+      assert.match(seenBody, /\["analytical"\]/);
     } finally {
       await closePythonDispatchers();
       server.close();
