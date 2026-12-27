@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useSyncExternalStore } from "react";
+import { memo, useEffect, useRef, useSyncExternalStore } from "react";
 import {
   EMPTY_EMBEDDING_PROGRESS,
   embeddingProgressPercent,
@@ -18,8 +18,19 @@ const EmbeddingProgressBar = memo(function EmbeddingProgressBar({ store }: Props
     store.getSnapshot,
     () => EMPTY_EMBEDDING_PROGRESS,
   );
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const visible = state.active && state.total > 0;
 
-  if (!state.active || state.total <= 0) {
+  useEffect(() => {
+    if (visible) {
+      containerRef.current?.scrollIntoView({
+        behavior: "smooth",
+        block: "center",
+      });
+    }
+  }, [visible]);
+
+  if (!visible) {
     return null;
   }
 
@@ -29,6 +40,7 @@ const EmbeddingProgressBar = memo(function EmbeddingProgressBar({ store }: Props
 
   return (
     <div
+      ref={containerRef}
       className={`embed-progress${complete ? " is-complete" : ""}`}
       aria-live="polite"
     >
