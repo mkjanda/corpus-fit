@@ -87,12 +87,16 @@ Copy `.env.example` to `.env.local` and fill in local values. Do not commit secr
 
 - `DATABASE_URL`: MariaDB connection for `corpus_fit`
 - `PYTHON_SERVICE_URL`: Python service URL, default `http://127.0.0.1:8000`
+- `PYTHON_SERVICE_TIMEOUT_MS`: Next.js `undici` headers/body timeout in milliseconds for Python service requests, default `0` (unlimited so long-running embedding and training streams do not hit Node's 5-minute `UND_ERR_BODY_TIMEOUT`)
+- `CORPUSFIT_STREAM_HEARTBEAT_SECONDS`: interval in seconds between NDJSON keep-alive heartbeats emitted by `/collections/build` and `/collections/increment` while embedding or training runs silently, default `15` (`0` disables)
 - `EMBEDDING_API_URL` and `EMBEDDING_API_KEY`: unused until a third-party embedding client is added
 - `LLM_API_URL` and `LLM_API_KEY`: unused; the rewrite uses local Ollama instead of a third-party language-model API
 - `QWEN_EMBED_MODEL`: local embedding model, default `qwen3-embedding:latest`
 - `QWEN_CHAT_MODEL`: local chat model for the answer rewrite, default `qwen3:14b`
+- `QWEN_EMBED_TIMEOUT_SECONDS`: per-batch Ollama embedding request timeout in seconds, default `600` (`0` disables)
+- `QWEN_CHAT_TIMEOUT_SECONDS`: Ollama chat rewrite request timeout in seconds, default `600` (`0` disables)
 
-The Python service also reads `DATABASE_URL`, `QWEN_EMBED_MODEL`, and `QWEN_CHAT_MODEL` from the process environment, then from repo-root `.env.local`, then from `.env`. A process environment value wins over the file. If neither the environment nor the files set a Qwen model key, the defaults remain `qwen3-embedding:latest` and `qwen3:14b`. Put those keys in `.env.local` on a Linux deployment and restart the Python service. Local Qwen is expected at `http://127.0.0.1:11434` and does not use those API key fields. CorpusFit refuses to send embedding or chat data to a non-local host, and it refuses any Qwen URL whose port is not 11434.
+The Python service also reads `DATABASE_URL`, `QWEN_EMBED_MODEL`, `QWEN_CHAT_MODEL`, `QWEN_EMBED_TIMEOUT_SECONDS`, `QWEN_CHAT_TIMEOUT_SECONDS`, and `CORPUSFIT_STREAM_HEARTBEAT_SECONDS` from the process environment, then from repo-root `.env.local`, then from `.env`. A process environment value wins over the file. If neither the environment nor the files set a Qwen model key, the defaults remain `qwen3-embedding:latest` and `qwen3:14b`. Put those keys in `.env.local` on a Linux deployment and restart the Python service. Local Qwen is expected at `http://127.0.0.1:11434` and does not use those API key fields. CorpusFit refuses to send embedding or chat data to a non-local host, and it refuses any Qwen URL whose port is not 11434.
 
 Apply `db_schema/schema.sql` to MariaDB 11.7 or later when a database is available. That schema includes `documents.page_count`, which incremental training uses for the combined 50-page limit.
 

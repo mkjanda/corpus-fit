@@ -4,6 +4,14 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Long-running embedding and training timeout resilience
+
+- Replaced default Node `fetch` (`undici`) calls in `lib/python-service.ts` with a dedicated `undici` `Agent` configured with `headersTimeout: 0` and `bodyTimeout: 0` by default (configurable via `PYTHON_SERVICE_TIMEOUT_MS`, with a 30-second TCP connect timeout), fixing `UND_ERR_BODY_TIMEOUT` / `Error: failed to pipe response` when proxying multi-minute embedding or training streams from FastAPI. Added `serverExternalPackages: ["undici"]` in `next.config.ts`.
+- Removed the 300-second `maxDuration` caps on `app/api/train/route.ts` and `app/api/train/increment/route.ts` and the 120-second `maxDuration` cap on `app/api/crawl/route.ts`, set `runtime = "nodejs"` and `dynamic = "force-dynamic"` across Python-proxying routes, and added `X-Accel-Buffering: no` / `Cache-Control: no-cache, no-store` streaming headers.
+- Added periodic NDJSON keep-alive heartbeat events (`{"type": "heartbeat", "elapsed_ms": ...}`) in FastAPI's `/collections/build` and `/collections/increment` streams (`CORPUSFIT_STREAM_HEARTBEAT_SECONDS`, default `15`s) and ignored them in `app/page.tsx` so streams stay alive without flooding the Developer Log. Added throttled 10%-milestone embedding progress updates for large multi-batch documents and streamed multipart uploads to disk in 1 MiB chunks.
+- Increased local Ollama HTTP client timeouts in `qwen_embed.py` (`QWEN_EMBED_TIMEOUT_SECONDS`, default `600`s) and `qwen_chat.py` (`QWEN_CHAT_TIMEOUT_SECONDS`, default `600`s; `0` disables), kept short probe timeouts for `/api/tags`, and wrapped `TimeoutError` cleanly into `EmbeddingError`/`ChatError`.
+- Raised Uvicorn `timeout_keep_alive` to `75`s (`CORPUSFIT_UVICORN_TIMEOUT_KEEP_ALIVE`), added MariaDB connection liveness checks and automatic reconnect (`ensure_connection`) before writes that follow long embedding or training phases in `ingest.py`, `fit.py`, and `pipeline.py`, and batched `Autoencoder.encode()` in slices of 4,096 rows to reduce peak memory during large-corpus projection.
+
 ### Webpage text extraction and same-domain link crawling
 
 - Added `services/python/corpusfit/crawl.py` and `POST /crawl` in `app.py` (proxied by Next.js `app/api/crawl/route.ts` and `lib/python-service.ts`) to extract clean readable Markdown and same-domain links from webpages.

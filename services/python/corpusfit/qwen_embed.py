@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
 import urllib.error
 import urllib.request
-from typing import Sequence
+from typing import Callable, Sequence
 from urllib.parse import urlparse
 
 from corpusfit import EMBEDDING_DIM
@@ -16,7 +17,9 @@ QWEN_EMBED_PATH = "/v1/embeddings"
 DEFAULT_MODEL = "qwen3-embedding:latest"
 _ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
 _BATCH_SIZE = 8
-_TIMEOUT_SECONDS = 180
+DEFAULT_TIMEOUT_SECONDS = 600.0
+_TIMEOUT_SECONDS = DEFAULT_TIMEOUT_SECONDS
+_PROBE_TIMEOUT_SECONDS = 10.0
 
 
 class EmbeddingError(RuntimeError):
@@ -33,16 +36,42 @@ def qwen_model() -> str:
     return env_setting("QWEN_EMBED_MODEL", DEFAULT_MODEL)
 
 
+def embed_timeout_seconds() -> float | None:
+    """Return per-request timeout for local Qwen embeddings (`None` = unlimited)."""
+    raw = env_setting(
+        "QWEN_EMBED_TIMEOUT_SECONDS",
+        str(int(DEFAULT_TIMEOUT_SECONDS)),
+    ).strip()
+    if not raw:
+        return DEFAULT_TIMEOUT_SECONDS
+    if raw.lower() in {"0", "none", "off", "unlimited"}:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_TIMEOUT_SECONDS
+    if not math.isfinite(value) or value < 0:
+        return DEFAULT_TIMEOUT_SECONDS
+    if value == 0:
+        return None
+    return value
+
+
 def embed_url() -> str:
     url = QWEN_BASE_URL.rstrip("/") + QWEN_EMBED_PATH
     _assert_local_url(url)
     return url
 
 
-def embed_texts(texts: Sequence[str]) -> list[list[float]]:
+def embed_texts(
+    texts: Sequence[str],
+    *,
+    on_batch: Callable[[int, int], None] | None = None,
+) -> list[list[float]]:
     """Return one 1500-d vector per input string from local Qwen."""
     if not texts:
         return []
+    total = len(texts)
     vectors: list[list[float]] = []
     batch: list[str] = []
     for text in texts:
@@ -50,16 +79,25 @@ def embed_texts(texts: Sequence[str]) -> list[list[float]]:
         if len(batch) >= _BATCH_SIZE:
             vectors.extend(_embed_batch(batch))
             batch = []
+            if on_batch is not None:
+                on_batch(len(vectors), total)
     if batch:
         vectors.extend(_embed_batch(batch))
-    if len(vectors) != len(texts):
+        if on_batch is not None:
+            on_batch(len(vectors), total)
+    if len(vectors) != total:
         raise EmbeddingError("Qwen returned a different number of vectors than inputs")
     return vectors
 
 
 def qwen_reachable() -> bool:
     try:
-        _request_json("GET", QWEN_BASE_URL.rstrip("/") + "/api/tags", None)
+        _request_json(
+            "GET",
+            QWEN_BASE_URL.rstrip("/") + "/api/tags",
+            None,
+            timeout_s=_PROBE_TIMEOUT_SECONDS,
+        )
         return True
     except EmbeddingError:
         return False
@@ -118,8 +156,15 @@ def _fit_dimension(vector: Sequence[float]) -> list[float]:
     )
 
 
-def _request_json(method: str, url: str, payload: dict | None) -> dict:
+def _request_json(
+    method: str,
+    url: str,
+    payload: dict | None,
+    *,
+    timeout_s: float | None = ...,  # type: ignore[assignment]
+) -> dict:
     _assert_local_url(url)
+    resolved_timeout = embed_timeout_seconds() if timeout_s is ... else timeout_s
     body = None if payload is None else json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
         url,
@@ -129,7 +174,8 @@ def _request_json(method: str, url: str, payload: dict | None) -> dict:
     )
     opener = urllib.request.build_opener(_NoRedirect)
     try:
-        with opener.open(request, timeout=_TIMEOUT_SECONDS) as response:
+        open_kwargs = {} if resolved_timeout is None else {"timeout": resolved_timeout}
+        with opener.open(request, **open_kwargs) as response:
             final_url = response.geturl()
             _assert_local_url(final_url)
             raw = response.read().decode("utf-8")
@@ -140,6 +186,8 @@ def _request_json(method: str, url: str, payload: dict | None) -> dict:
         raise EmbeddingError(f"Qwen HTTP {exc.code} for {url}: {detail}") from exc
     except urllib.error.URLError as exc:
         raise EmbeddingError(f"Qwen is not reachable at {QWEN_BASE_URL}: {exc}") from exc
+    except TimeoutError as exc:
+        raise EmbeddingError(f"Qwen request timed out for {url}: {exc}") from exc
     try:
         parsed = json.loads(raw) if raw else {}
     except json.JSONDecodeError as exc:

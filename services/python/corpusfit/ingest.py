@@ -13,7 +13,7 @@ import json
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 from urllib.parse import unquote, urlparse
 
 from corpusfit.chunk import (
@@ -98,7 +98,8 @@ def ingest_markdown(
     embedder = embed_fn or embed_texts
     vectors = embedder([chunk.body for chunk in chunks]) if chunks else []
     owns_connection = connection is None
-    conn = connection or connect()
+    conn = connect() if owns_connection else ensure_connection(connection)
+    replaced_connection = (not owns_connection) and (conn is not connection)
     try:
         result = _insert_document(
             conn,
@@ -113,10 +114,10 @@ def ingest_markdown(
         conn.commit()
         return result
     except Exception:
-        conn.rollback()
+        _safe_rollback(conn)
         raise
     finally:
-        if owns_connection:
+        if owns_connection or replaced_connection:
             conn.close()
 
 
@@ -161,6 +162,7 @@ def connect():
             user=user,
             password=password,
             database=database,
+            connect_timeout=30,
         )
         conn.autocommit = False
         conn.corpusfit_paramstyle = "qmark"
@@ -183,12 +185,39 @@ def connect():
             database=database,
             charset="utf8mb4",
             autocommit=False,
+            connect_timeout=30,
         )
         conn.corpusfit_paramstyle = "format"
         return conn
     except Exception as exc:
         errors.append(f"pymysql: {exc}")
         raise IngestError("could not connect to MariaDB: " + "; ".join(errors)) from exc
+
+
+def ensure_connection(conn):
+    """Verify ``conn`` is still alive, opening a fresh connection if MariaDB dropped it."""
+    ping = getattr(conn, "ping", None)
+    if callable(ping):
+        try:
+            try:
+                ping(reconnect=True)
+            except TypeError:
+                ping()
+            return conn
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            return connect()
+    return conn
+
+
+def _safe_rollback(conn) -> None:
+    try:
+        conn.rollback()
+    except Exception:
+        pass
 
 
 def _param(conn) -> str:
@@ -199,7 +228,11 @@ def database_url() -> str:
     return env_setting("DATABASE_URL", _DEFAULT_DATABASE_URL)
 
 
-def pipeline_embed_texts(texts: Sequence[str]) -> tuple[list[list[float]], bool]:
+def pipeline_embed_texts(
+    texts: Sequence[str],
+    *,
+    on_batch: Callable[[int, int], None] | None = None,
+) -> tuple[list[list[float]], bool]:
     """Embed collection chunks with local Qwen, or stub vectors if Qwen is down.
 
     The CLI still calls ``qwen_embed.embed_texts`` directly. The web train path
@@ -215,10 +248,12 @@ def pipeline_embed_texts(texts: Sequence[str]) -> tuple[list[list[float]], bool]
         str(text).replace("\r\n", "\n").replace("\r", "\n").strip() for text in texts
     ]
     if qwen_reachable():
-        return embed_texts(cleaned), False
+        return embed_texts(cleaned, on_batch=on_batch), False
     from corpusfit.embed import embed_texts as stub_embed
 
     matrix, stub = stub_embed(cleaned)
+    if on_batch is not None:
+        on_batch(len(cleaned), len(cleaned))
     return matrix.tolist(), stub
 
 

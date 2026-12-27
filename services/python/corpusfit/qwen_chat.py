@@ -9,6 +9,7 @@ to the chat model.
 from __future__ import annotations
 
 import json
+import math
 import re
 import urllib.error
 import urllib.request
@@ -21,7 +22,9 @@ from corpusfit.qwen_embed import QWEN_BASE_URL, qwen_reachable
 QWEN_CHAT_PATH = "/api/chat"
 DEFAULT_CHAT_MODEL = "qwen3:14b"
 _ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
-_TIMEOUT_SECONDS = 180
+DEFAULT_TIMEOUT_SECONDS = 600.0
+_TIMEOUT_SECONDS = DEFAULT_TIMEOUT_SECONDS
+_PROBE_TIMEOUT_SECONDS = 15.0
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 
@@ -36,6 +39,27 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def chat_model() -> str:
     return env_setting("QWEN_CHAT_MODEL", DEFAULT_CHAT_MODEL)
+
+
+def chat_timeout_seconds() -> float | None:
+    """Return timeout for local Qwen chat rewrites (`None` = unlimited)."""
+    raw = env_setting(
+        "QWEN_CHAT_TIMEOUT_SECONDS",
+        str(int(DEFAULT_TIMEOUT_SECONDS)),
+    ).strip()
+    if not raw:
+        return DEFAULT_TIMEOUT_SECONDS
+    if raw.lower() in {"0", "none", "off", "unlimited"}:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_TIMEOUT_SECONDS
+    if not math.isfinite(value) or value < 0:
+        return DEFAULT_TIMEOUT_SECONDS
+    if value == 0:
+        return None
+    return value
 
 
 def chat_url() -> str:
@@ -149,7 +173,12 @@ def _clean_answer(text: str) -> str:
 
 
 def _listed_model_names() -> set[str]:
-    data = _request_json("GET", QWEN_BASE_URL.rstrip("/") + "/api/tags", None)
+    data = _request_json(
+        "GET",
+        QWEN_BASE_URL.rstrip("/") + "/api/tags",
+        None,
+        timeout_s=_PROBE_TIMEOUT_SECONDS,
+    )
     rows = data.get("models")
     if not isinstance(rows, list):
         raise ChatError("Qwen /api/tags returned no model list")
@@ -171,8 +200,15 @@ def _model_is_listed(wanted: str, names: set[str]) -> bool:
     return any(name.startswith(prefix) for name in names)
 
 
-def _request_json(method: str, url: str, payload: dict | None) -> dict:
+def _request_json(
+    method: str,
+    url: str,
+    payload: dict | None,
+    *,
+    timeout_s: float | None = ...,  # type: ignore[assignment]
+) -> dict:
     _assert_local_url(url)
+    resolved_timeout = chat_timeout_seconds() if timeout_s is ... else timeout_s
     body = None if payload is None else json.dumps(payload).encode("utf-8")
     request = urllib.request.Request(
         url,
@@ -182,7 +218,8 @@ def _request_json(method: str, url: str, payload: dict | None) -> dict:
     )
     opener = urllib.request.build_opener(_NoRedirect)
     try:
-        with opener.open(request, timeout=_TIMEOUT_SECONDS) as response:
+        open_kwargs = {} if resolved_timeout is None else {"timeout": resolved_timeout}
+        with opener.open(request, **open_kwargs) as response:
             final_url = response.geturl()
             _assert_local_url(final_url)
             raw = response.read().decode("utf-8")
@@ -193,6 +230,8 @@ def _request_json(method: str, url: str, payload: dict | None) -> dict:
         raise ChatError(f"Qwen HTTP {exc.code} for {url}: {detail}") from exc
     except urllib.error.URLError as exc:
         raise ChatError(f"Qwen is not reachable at {QWEN_BASE_URL}: {exc}") from exc
+    except TimeoutError as exc:
+        raise ChatError(f"Qwen chat request timed out for {url}: {exc}") from exc
     try:
         parsed = json.loads(raw) if raw else {}
     except json.JSONDecodeError as exc:

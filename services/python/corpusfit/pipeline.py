@@ -21,6 +21,7 @@ from corpusfit.ingest import (
     corpus_document_count,
     corpus_session_id,
     corpus_stored_page_count,
+    ensure_connection,
     ensure_document_page_count,
     ingest_markdown,
     load_cleaned_markdown,
@@ -57,9 +58,62 @@ def _emit(on_progress: ProgressFn | None, **event) -> None:
         on_progress(event)
 
 
+_EMBED_PROGRESS_MIN_CHUNKS = 80
+_EMBED_PROGRESS_MIN_SECONDS = 30.0
+_EMBED_PROGRESS_STEP_PCT = 10
+
+
 def _embed_chunks(texts: Sequence[str]) -> list[list[float]]:
     vectors, _stub = pipeline_embed_texts(texts)
     return vectors
+
+
+def _make_embed_fn(
+    filename: str,
+    file_index: int,
+    file_count: int,
+    on_progress: ProgressFn | None,
+):
+    if on_progress is None:
+        return _embed_chunks
+
+    base_pct = 10 + int(40 * (file_index - 1) / max(file_count, 1))
+    span_pct = max(1, int(40 / max(file_count, 1)))
+    last_reported_bucket = 0
+    last_reported_at = time.monotonic()
+
+    def _on_batch(done: int, total: int) -> None:
+        nonlocal last_reported_bucket, last_reported_at
+        if total <= 0 or done <= 0 or done >= total:
+            return
+        now = time.monotonic()
+        pct_of_file = int((done * 100) / total)
+        bucket = pct_of_file // _EMBED_PROGRESS_STEP_PCT
+        by_milestone = (
+            total >= _EMBED_PROGRESS_MIN_CHUNKS
+            and bucket > last_reported_bucket
+            and bucket < 10
+        )
+        by_time = (now - last_reported_at) >= _EMBED_PROGRESS_MIN_SECONDS
+        if not (by_milestone or by_time):
+            return
+        last_reported_bucket = max(last_reported_bucket, bucket)
+        last_reported_at = now
+        overall_pct = min(54, base_pct + int(span_pct * done / total))
+        _emit(
+            on_progress,
+            type="progress",
+            stage="embed",
+            level="info",
+            percent=overall_pct,
+            message=f"Embedding {filename}: {done:,}/{total:,} chunks ({pct_of_file}%).",
+        )
+
+    def _embed(texts: Sequence[str]) -> list[list[float]]:
+        vectors, _stub = pipeline_embed_texts(texts, on_batch=_on_batch)
+        return vectors
+
+    return _embed
 
 
 def _resolve_document_types(
@@ -186,6 +240,7 @@ def build_collection(
             target_tokens = max_tokens_for_document_type(doc_type)
             type_label = doc_type or "unspecified"
             embed_started = time.perf_counter()
+            conn = ensure_connection(conn)
             result = ingest_markdown(
                 markdown,
                 filename,
@@ -193,7 +248,7 @@ def build_collection(
                 connection=conn,
                 corpus_id=corpus_id,
                 session_id=session_id,
-                embed_fn=_embed_chunks,
+                embed_fn=_make_embed_fn(filename, index, len(paths), on_progress),
                 page_count=counts[index - 1].pages,
             )
             embed_ms = int((time.perf_counter() - embed_started) * 1000)
@@ -247,6 +302,7 @@ def build_collection(
             )
 
         fit_started = time.perf_counter()
+        conn = ensure_connection(conn)
         fit_result = fit_corpus(
             corpus_id,
             connection=conn,
@@ -407,6 +463,7 @@ def increment_collection(
             target_tokens = max_tokens_for_document_type(doc_type)
             type_label = doc_type or "unspecified"
             embed_started = time.perf_counter()
+            conn = ensure_connection(conn)
             result = ingest_markdown(
                 markdown,
                 filename,
@@ -414,7 +471,7 @@ def increment_collection(
                 connection=conn,
                 corpus_id=corpus_id,
                 session_id=session_id,
-                embed_fn=_embed_chunks,
+                embed_fn=_make_embed_fn(filename, index, len(paths), on_progress),
                 page_count=counts[index - 1].pages,
             )
             embed_ms = int((time.perf_counter() - embed_started) * 1000)
@@ -467,6 +524,7 @@ def increment_collection(
             )
 
         fit_started = time.perf_counter()
+        conn = ensure_connection(conn)
         fit_result = fine_tune_corpus(
             corpus_id,
             connection=conn,

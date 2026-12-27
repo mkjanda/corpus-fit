@@ -39,7 +39,13 @@ import numpy as np
 from corpusfit import EMBEDDING_DIM, MANIFOLD_DIM
 from corpusfit.autoencoder import Autoencoder
 from corpusfit.device import as_numpy, select_device
-from corpusfit.ingest import IngestError, _param, connect
+from corpusfit.ingest import (
+    IngestError,
+    _param,
+    _safe_rollback,
+    connect,
+    ensure_connection,
+)
 from corpusfit.project import checkpoint_path, encoder_path
 
 _SERVICE_ROOT = Path(__file__).resolve().parents[1]
@@ -284,6 +290,7 @@ def fine_tune_corpus(
     """
     owns_connection = connection is None
     conn = connection or connect()
+    write_conn = conn
     try:
         root = Path(encoder_root) if encoder_root is not None else encoder_dir()
         chunk_ids, vectors, is_new = load_chunk_vectors_with_projection(conn, corpus_id)
@@ -378,8 +385,9 @@ def fine_tune_corpus(
         if on_progress is not None:
             on_progress({"stage": "project", "message": project_message})
         projected = model.encode(project_vectors_1500)
-        write_vector_256(conn, project_ids, projected)
-        conn.commit()
+        write_conn = ensure_connection(conn)
+        write_vector_256(write_conn, project_ids, projected)
+        write_conn.commit()
         return FitResult(
             corpus_id=corpus_id,
             chunk_count=len(chunk_ids),
@@ -390,9 +398,11 @@ def fine_tune_corpus(
             new_chunk_count=new_count,
         )
     except Exception:
-        conn.rollback()
+        _safe_rollback(write_conn)
         raise
     finally:
+        if write_conn is not conn:
+            write_conn.close()
         if owns_connection:
             conn.close()
 
@@ -415,6 +425,7 @@ def fit_corpus(
     """
     owns_connection = connection is None
     conn = connection or connect()
+    write_conn = conn
     try:
         chunk_ids, vectors = load_chunk_vectors(conn, corpus_id)
         if on_progress is not None:
@@ -482,8 +493,9 @@ def fit_corpus(
                 }
             )
         projected = model.encode(vectors)
-        write_vector_256(conn, chunk_ids, projected)
-        conn.commit()
+        write_conn = ensure_connection(conn)
+        write_vector_256(write_conn, chunk_ids, projected)
+        write_conn.commit()
         return FitResult(
             corpus_id=corpus_id,
             chunk_count=len(chunk_ids),
@@ -494,9 +506,11 @@ def fit_corpus(
             new_chunk_count=len(chunk_ids),
         )
     except Exception:
-        conn.rollback()
+        _safe_rollback(write_conn)
         raise
     finally:
+        if write_conn is not conn:
+            write_conn.close()
         if owns_connection:
             conn.close()
 

@@ -626,6 +626,9 @@ export default function HomePage() {
             reconstruction_loss?: number;
             chunk_count?: number;
           };
+          if (event.type === "heartbeat") {
+            continue;
+          }
           if (typeof event.percent === "number") {
             setProgress(event.percent);
           }
@@ -758,6 +761,9 @@ export default function HomePage() {
             chunk_count?: number;
             document_count?: number;
           };
+          if (event.type === "heartbeat") {
+            continue;
+          }
           if (typeof event.percent === "number") {
             setProgress(event.percent);
           }

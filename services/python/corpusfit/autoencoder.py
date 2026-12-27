@@ -155,7 +155,7 @@ class Autoencoder:
             activations.append(hidden)
         return activations, preacts
 
-    def encode(self, x: np.ndarray) -> np.ndarray:
+    def encode(self, x: np.ndarray, *, batch_size: int = 4096) -> np.ndarray:
         """Project 1500-d rows onto the 256-d nonlinear manifold.
 
         Only the encoder layers run. This is the operation used after training
@@ -167,13 +167,25 @@ class Autoencoder:
             x = x.reshape(1, -1)
         if x.ndim != 2 or x.shape[1] != EMBEDDING_DIM:
             raise ValueError(f"expected vectors of shape (N, {EMBEDDING_DIM})")
-        hidden = self._place(np.asarray(x, dtype=np.float64))
-        self.last_compute_device = device_of(hidden)
+        rows = np.asarray(x, dtype=np.float64)
         compute = self.compute
-        for i in range(self.bottleneck_index):
-            weight, bias = self._layer(i)
-            hidden = compute.relu(compute.add(compute.matmul(hidden, weight), bias))
-        encoded = compute.to_numpy(hidden)
+
+        def _encode_slice(slice_rows: np.ndarray) -> np.ndarray:
+            hidden = self._place(slice_rows)
+            self.last_compute_device = device_of(hidden)
+            for i in range(self.bottleneck_index):
+                weight, bias = self._layer(i)
+                hidden = compute.relu(compute.add(compute.matmul(hidden, weight), bias))
+            return compute.to_numpy(hidden)
+
+        if rows.shape[0] <= batch_size:
+            encoded = _encode_slice(rows)
+        else:
+            parts = [
+                _encode_slice(rows[start : start + batch_size])
+                for start in range(0, rows.shape[0], batch_size)
+            ]
+            encoded = np.vstack(parts)
         if encoded.shape[1] != MANIFOLD_DIM:
             raise RuntimeError("encoder output is not 256-dimensional")
         return encoded

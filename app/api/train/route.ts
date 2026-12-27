@@ -10,7 +10,7 @@ import {
 } from "@/lib/session";
 
 export const runtime = "nodejs";
-export const maxDuration = 300;
+export const dynamic = "force-dynamic";
 
 export async function POST(request: Request) {
   const existing = await readSessionId();
@@ -89,7 +89,8 @@ export async function POST(request: Request) {
     status: 200,
     headers: {
       "Content-Type": "application/x-ndjson; charset=utf-8",
-      "Cache-Control": "no-store",
+      "Cache-Control": "no-cache, no-store",
+      "X-Accel-Buffering": "no",
     },
   });
   if (!existing) {
