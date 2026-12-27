@@ -2,10 +2,13 @@
 
 export const PAGE_LIMIT = 50;
 export const QUESTION_DAILY_LIMIT = 20;
-/** Word, Markdown, and text files are estimated at this many characters per page. */
+/** Word, Markdown, plain-text, and .tab files are estimated at this many characters per page. */
 export const CHARS_PER_PAGE = 3000;
 
-export const ACCEPTED_EXTENSIONS = [".pdf", ".docx", ".txt", ".text", ".md"] as const;
+export const ACCEPTED_EXTENSIONS = [".pdf", ".docx", ".txt", ".text", ".md", ".tab"] as const;
+export const FILE_INPUT_ACCEPT = ACCEPTED_EXTENSIONS.join(",");
+export const UNSUPPORTED_FILE_MESSAGE =
+  "Upload PDF, Word (.docx), Markdown, plain text, or .tab files.";
 
 export type PageMethod = "pdf-pages" | "character-estimate";
 
@@ -16,6 +19,10 @@ export function extensionOf(filename: string): string {
 
 export function isAcceptedFilename(filename: string): boolean {
   return (ACCEPTED_EXTENSIONS as readonly string[]).includes(extensionOf(filename));
+}
+
+export function findUnsupportedFilenames(files: readonly Pick<File, "name">[]): string[] {
+  return files.filter((file) => !isAcceptedFilename(file.name)).map((file) => file.name);
 }
 
 export function estimatePagesFromText(text: string): number {

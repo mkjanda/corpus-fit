@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { parseDocumentTypesFromForm } from "@/lib/document-types";
+import { UNSUPPORTED_FILE_MESSAGE, findUnsupportedFilenames } from "@/lib/limits";
 import { buildCollectionFormData, pythonFetch } from "@/lib/python-service";
 import {
   SESSION_COOKIE,
@@ -26,6 +27,13 @@ export async function POST(request: Request) {
   if (files.length === 0) {
     return NextResponse.json(
       { error: "Upload at least one new document before incremental training." },
+      { status: 400 },
+    );
+  }
+  const unsupported = findUnsupportedFilenames(files);
+  if (unsupported.length > 0) {
+    return NextResponse.json(
+      { error: `Unsupported file type (${unsupported.join(", ")}). ${UNSUPPORTED_FILE_MESSAGE}` },
       { status: 400 },
     );
   }

@@ -181,7 +181,7 @@ def project(payload: ProjectRequest) -> dict:
 
 @app.post("/pages")
 async def pages(files: list[UploadFile] = File(...)) -> dict:
-    """Count PDF pages and estimate pages for Word and text uploads."""
+    """Count PDF pages and estimate pages for Word, text, and .tab uploads."""
     if not files:
         raise HTTPException(status_code=400, detail="upload at least one file")
     with tempfile.TemporaryDirectory(prefix="corpusfit-pages-") as tmp:

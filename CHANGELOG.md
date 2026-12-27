@@ -4,6 +4,13 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Tab-delimited (`.tab`) file uploads
+
+- Added end-to-end support for `.tab` uploads (case-insensitive) alongside PDF, Word (`.docx`), Markdown, and plain text across both the Next.js app and the Python service.
+- Python conversion (`corpusfit.convert`) decodes `.tab` files cleanly (UTF-8, UTF-8-sig BOM, UTF-16 BOM, CP1252/Latin-1, and replacement fallback) and converts both TSV tables (preserving empty cells, ragged rows, and escaping literal `|` pipes) and tab-formatted text/headings into normalized Markdown for chunking and retrieval.
+- Python page estimation (`corpusfit.pages`) and client-side estimation estimate `.tab` files at 3,000 characters per page, matching Markdown and plain text.
+- Updated the file picker `accept` attribute, drag-and-drop filtering, upload hint copy, and Next.js upload API routes (`/api/pages`, `/api/train`, `/api/train/increment`) to validate and accept `.tab` files.
+
 ### Wider desktop columns and larger typography
 
 - Expanded the aligned desktop container (`site-header-inner`, `main`, and `log-dock-inner`) from `1320px` to `min(1760px, 96vw)` with responsive edge padding (`clamp(1.25rem, 2vw, 2.25rem)`) and widened the two-column workspace grid to `minmax(360px, 0.92fr) 1.08fr` (`gap: 1.25rem`) so wide screens (`1440px`, `1920px`, ultrawide) fill generously while staying balanced at `1280px`.

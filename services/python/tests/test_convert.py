@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from corpusfit.convert import convert_file, convert_text, main  # noqa: E402
+from corpusfit.convert import convert_file, convert_tab, convert_text, main  # noqa: E402
 
 
 SAMPLE_TEXT = """\
@@ -109,6 +109,100 @@ class ConvertFileTests(unittest.TestCase):
         written = dest.read_text(encoding="utf-8")
         self.assertIn("# Title", written)
         self.assertIn("Hello world.", written)
+
+    def test_tab_tsv_table_and_case_insensitive_suffix(self) -> None:
+        path = self.dir / "CATALOG.TAB"
+        path.write_text(
+            "Term\tCategory\tNotes\n"
+            "Piston\tMechanics\tSlides in cylinder\n"
+            "Valve\t\tControls flow\n"
+            "Radiator\tCooling\t\n"
+            "Pipe\tSyntax\ta | b\n",
+            encoding="utf-8",
+        )
+        markdown = convert_file(path)
+        self.assertEqual(
+            markdown,
+            "| Term | Category | Notes |\n"
+            "| --- | --- | --- |\n"
+            "| Piston | Mechanics | Slides in cylinder |\n"
+            "| Valve |  | Controls flow |\n"
+            "| Radiator | Cooling |  |\n"
+            "| Pipe | Syntax | a \\| b |\n",
+        )
+
+    def test_tab_crosstab_ragged_rows_and_empty_column_cleanup(self) -> None:
+        raw = (
+            "\t2024\t2025\n"
+            "Revenue\t100\t120\n"
+            "Cost\t60\n"
+        )
+        markdown = convert_tab(raw)
+        self.assertEqual(
+            markdown,
+            "|  | 2024 | 2025 |\n"
+            "| --- | --- | --- |\n"
+            "| Revenue | 100 | 120 |\n"
+            "| Cost | 60 |  |\n",
+        )
+
+        # All-empty trailing tab columns or decorative double-tab gaps are dropped cleanly.
+        padded = "Name\t\tScore\t\nAlice\t\t95\t\nBob\t\t88\t\n"
+        self.assertEqual(
+            convert_tab(padded),
+            "| Name | Score |\n| --- | --- |\n| Alice | 95 |\n| Bob | 88 |\n",
+        )
+
+    def test_tab_formatted_text_and_mixed_sections(self) -> None:
+        path = self.dir / "notes.tab"
+        path.write_text(
+            "# Experiment Summary\n\n"
+            "\tIndented lead paragraph describing the dataset.\n"
+            "\tSecond sentence in the same paragraph.\n\n"
+            "Author\tAda Lovelace\n\n"
+            "Metric\tBaseline\tCorpusFit\n"
+            "Recall\t0.72\t0.89\n"
+            "HitRate\t0.80\t0.94\n",
+            encoding="utf-8",
+        )
+        markdown = convert_file(path)
+        self.assertIn("# Experiment Summary", markdown)
+        self.assertIn(
+            "Indented lead paragraph describing the dataset. Second sentence in the same paragraph.",
+            markdown,
+        )
+        self.assertIn("Author | Ada Lovelace", markdown)
+        self.assertIn("| Metric | Baseline | CorpusFit |", markdown)
+        self.assertIn("| Recall | 0.72 | 0.89 |", markdown)
+
+    def test_tab_decoding_bom_cp1252_and_latin1_fallback(self) -> None:
+        bom_path = self.dir / "bom.tab"
+        bom_path.write_bytes("Term\tValue\r\nAlpha\t1\r\n".encode("utf-8-sig"))
+        bom_md = convert_file(bom_path)
+        self.assertFalse(bom_md.startswith("\ufeff"))
+        self.assertIn("| Term | Value |", bom_md)
+        self.assertIn("| Alpha | 1 |", bom_md)
+
+        cp1252_path = self.dir / "cp1252.tab"
+        cp1252_path.write_bytes("Item\tLabel\n1\tCaf\xe9 \x97 note\n".encode("latin-1"))
+        cp1252_md = convert_file(cp1252_path)
+        self.assertIn("| 1 | Café — note |", cp1252_md)
+
+        latin1_path = self.dir / "latin1.tab"
+        latin1_path.write_bytes(b"Key\tRaw\n1\tval\x81ue\n")
+        latin1_md = convert_file(latin1_path)
+        self.assertIn("| Key | Raw |", latin1_md)
+        self.assertIn("val", latin1_md)
+
+    def test_cli_converts_tab_file(self) -> None:
+        source = self.dir / "metrics.tab"
+        dest = self.dir / "out" / "metrics.md"
+        source.write_text("Metric\tValue\nLoss\t0.02\n", encoding="utf-8")
+        code = main([str(source), "-o", str(dest)])
+        self.assertEqual(code, 0)
+        written = dest.read_text(encoding="utf-8")
+        self.assertIn("| Metric | Value |", written)
+        self.assertIn("| Loss | 0.02 |", written)
 
 
 def _write_sample_pdf(path: Path) -> None:
