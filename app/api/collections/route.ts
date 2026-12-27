@@ -1,4 +1,8 @@
 import { NextResponse } from "next/server";
+import {
+  BRITANNICA_CORPUS_ID,
+  BRITANNICA_CORPUS_LABEL,
+} from "@/lib/corpus-sources";
 import { listCorporaForSession } from "@/lib/db";
 import { readSessionId } from "@/lib/session";
 
@@ -12,16 +16,20 @@ export async function GET() {
     collections: [
       {
         id: "britannica",
-        name: "1911 Encyclopædia Britannica",
-        kind: "default",
-        ready: false,
-        note: "Encoder and index are pre-built offline and are not stored in this repository.",
+        corpusId: BRITANNICA_CORPUS_ID,
+        name: BRITANNICA_CORPUS_LABEL,
+        kind: "preset",
+        readonly: true,
+        ready: true,
+        note: "Pre-built read-only corpus (corpus #1). Encoder weights and index are loaded on the server.",
       },
       ...userCollections.map((row) => ({
         id: String(row.id),
+        corpusId: row.id,
         name: `Collection ${row.id}`,
         kind: "user",
-        ready: false,
+        readonly: false,
+        ready: true,
       })),
     ],
   });

@@ -44,17 +44,17 @@ describe("page limits", () => {
     assert.equal(countPdfPagesFromBytes(bytes), 2);
   });
 
-  it("enforces the 50-page collection cap", () => {
-    assert.equal(PAGE_LIMIT, 50);
-    assert.equal(totalPages([10, 20, 20]), 50);
-    assert.equal(isOverPageLimit(50), false);
-    assert.equal(isOverPageLimit(51), true);
+  it("enforces the 200-page collection cap", () => {
+    assert.equal(PAGE_LIMIT, 200);
+    assert.equal(totalPages([60, 70, 70]), 200);
+    assert.equal(isOverPageLimit(200), false);
+    assert.equal(isOverPageLimit(201), true);
   });
 
-  it("counts already trained pages toward the same 50-page collection cap", () => {
-    assert.equal(combinedPageTotal(48, 2), 50);
-    assert.equal(isOverPageLimit(combinedPageTotal(48, 2)), false);
-    assert.equal(isOverPageLimit(combinedPageTotal(48, 3)), true);
+  it("counts already trained pages toward the same 200-page collection cap", () => {
+    assert.equal(combinedPageTotal(198, 2), 200);
+    assert.equal(isOverPageLimit(combinedPageTotal(198, 2)), false);
+    assert.equal(isOverPageLimit(combinedPageTotal(198, 3)), true);
   });
 
   it("accepts only the documented upload types including .tab case-insensitively", () => {

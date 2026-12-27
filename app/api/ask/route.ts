@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { formatAskAnswer, type AskHit } from "@/lib/ask-answer";
+import {
+  AskTargetError,
+  resolveAskTarget,
+} from "@/lib/corpus-sources";
 import { canAskQuestion } from "@/lib/limits";
 import { pythonFetch } from "@/lib/python-service";
 import { consumeQuestion, readQuota } from "@/lib/quota-store";
@@ -22,12 +26,15 @@ export async function POST(request: Request) {
   const sessionId = existing || newSessionToken();
   const body = (await request.json().catch(() => ({}))) as {
     question?: string;
-    corpusId?: number;
+    corpusId?: unknown;
+    corpus_id?: unknown;
+    corpusSource?: unknown;
+    corpus_source?: unknown;
   };
   const question = (body.question || "").trim();
   const cookieStore = await cookies();
-  const cookieCorpus = Number(cookieStore.get(CORPUS_COOKIE)?.value || "");
-  const corpusId = Number(body.corpusId || cookieCorpus);
+  const rawCookieCorpus = cookieStore.get(CORPUS_COOKIE)?.value;
+  const cookieCorpus = rawCookieCorpus ? Number(rawCookieCorpus) : null;
 
   const attachSession = (response: NextResponse) => {
     if (!existing) {
@@ -41,12 +48,22 @@ export async function POST(request: Request) {
       NextResponse.json({ error: "A question is required." }, { status: 400 }),
     );
   }
-  if (!Number.isInteger(corpusId) || corpusId < 1) {
+
+  let target;
+  try {
+    target = resolveAskTarget({
+      corpusSource: body.corpusSource ?? body.corpus_source,
+      corpusId: body.corpusId ?? body.corpus_id,
+      cookieCorpusId: cookieCorpus,
+    });
+  } catch (error) {
+    if (error instanceof AskTargetError) {
+      return attachSession(
+        NextResponse.json({ error: error.message }, { status: error.status }),
+      );
+    }
     return attachSession(
-      NextResponse.json(
-        { error: "Train a collection before asking a question." },
-        { status: 400 },
-      ),
+      NextResponse.json({ error: "Invalid question target." }, { status: 400 }),
     );
   }
 
@@ -65,17 +82,21 @@ export async function POST(request: Request) {
 
   try {
     const embedStarted = Date.now();
-    const response = await pythonFetch("/retrieve", {
+    const response = await pythonFetch("/ask", {
       method: "POST",
       body: JSON.stringify({
         question,
-        corpus_id: corpusId,
+        corpus_id: target.corpusId,
+        corpus_source: target.corpusSource,
         session_id: sessionId,
       }),
     });
     const payload = (await response.json().catch(() => ({}))) as {
       detail?: string;
       hits?: Hit[];
+      corpus_id?: number;
+      corpus_source?: string;
+      corpus_label?: string;
       stub_embeddings?: boolean;
       embedding_dim?: number;
       embedding_provider?: string;
@@ -101,7 +122,9 @@ export async function POST(request: Request) {
           {
             error:
               payload.detail ||
-              `Ask failed with HTTP ${response.status}. Train a collection and confirm MariaDB is reachable.`,
+              (target.corpusSource === "britannica"
+                ? `Could not query ${target.corpusLabel} (HTTP ${response.status}). Confirm corpus #${target.corpusId} is loaded and MariaDB is reachable.`
+                : `Ask failed with HTTP ${response.status}. Train a collection and confirm MariaDB is reachable.`),
             quota,
           },
           { status: response.status },
@@ -131,7 +154,13 @@ export async function POST(request: Request) {
         }),
         hits,
         quota: nextQuota,
+        corpusId: payload.corpus_id ?? target.corpusId,
+        corpusSource: payload.corpus_source || target.corpusSource,
+        corpusLabel: payload.corpus_label || target.corpusLabel,
         retrieval: {
+          corpusId: payload.corpus_id ?? target.corpusId,
+          corpusSource: payload.corpus_source || target.corpusSource,
+          corpusLabel: payload.corpus_label || target.corpusLabel,
           questionChunks: payload.question_chunk_count,
           corpusChunks: payload.corpus_chunk_count,
           retrievalPath: payload.retrieval_path || "256d->full",

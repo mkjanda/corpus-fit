@@ -56,7 +56,13 @@ from typing import Sequence
 
 import numpy as np
 
-from corpusfit import COARSE_DIM, EMBEDDING_DIM, MANIFOLD_DIM
+from corpusfit import (
+    BRITANNICA_CORPUS_ID,
+    BRITANNICA_CORPUS_LABEL,
+    COARSE_DIM,
+    EMBEDDING_DIM,
+    MANIFOLD_DIM,
+)
 from corpusfit.chunk import (
     DEFAULT_MAX_TOKENS,
     DEFAULT_OVERLAP_RATIO,
@@ -165,6 +171,10 @@ def default_manifold_cosine_min() -> float:
 
 class RetrieveError(RuntimeError):
     """Raised when a question cannot be retrieved against a corpus."""
+
+
+class UnauthorizedCorpusError(RetrieveError):
+    """Raised when a caller attempts to query a corpus they are not authorized to access."""
 
 
 @dataclass(frozen=True)
@@ -1059,6 +1069,12 @@ def retrieve(
         if stepdown_encoder_file is not None
         else stepdown_encoder_path(root, str(corpus_id), COARSE_DIM)
     )
+    if corpus_id == BRITANNICA_CORPUS_ID and not resolved_encoder.is_file():
+        raise RetrieveError(
+            f"{BRITANNICA_CORPUS_LABEL} (corpus #{BRITANNICA_CORPUS_ID}) is not populated "
+            f"in this environment yet (missing encoder {resolved_encoder.name} or indexed "
+            "passages in corpus #1). Load the Britannica corpus and encoder files to query it."
+        )
     question_chunks = embed_and_project_question(
         markdown_chunks, resolved_encoder, embed_fn=embed_fn
     )
@@ -1068,6 +1084,12 @@ def retrieve(
     try:
         total_256, total_32, has_vector_32_col = count_corpus_chunks(conn, corpus_id)
         if total_256 == 0:
+            if corpus_id == BRITANNICA_CORPUS_ID:
+                raise RetrieveError(
+                    f"{BRITANNICA_CORPUS_LABEL} (corpus #{BRITANNICA_CORPUS_ID}) has no "
+                    "indexed passages in this database yet (0 chunks with vector_256). "
+                    "Load the Britannica corpus to query it."
+                )
             raise RetrieveError(
                 f"corpus {corpus_id} has no chunks with vector_256; "
                 "train the collection encoder before retrieval"

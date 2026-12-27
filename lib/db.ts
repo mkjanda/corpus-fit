@@ -1,4 +1,5 @@
 import mysql from "mysql2/promise";
+import { BRITANNICA_CORPUS_ID } from "@/lib/corpus-sources";
 
 export type CorpusRow = {
   id: number;
@@ -55,8 +56,8 @@ export async function listCorporaForSession(
   }
   return withConnection(async (conn) => {
     const [rows] = await conn.query(
-      "SELECT id, session_id, last_access FROM corpus WHERE session_id = ?",
-      [sessionId],
+      "SELECT id, session_id, last_access FROM corpus WHERE session_id = ? AND id != ?",
+      [sessionId, BRITANNICA_CORPUS_ID],
     );
     return rows as CorpusRow[];
   });

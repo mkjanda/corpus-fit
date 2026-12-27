@@ -21,7 +21,12 @@ from urllib.parse import unquote, urlparse
 
 import numpy as np
 
-from corpusfit import EMBEDDING_DIM
+from corpusfit import (
+    BRITANNICA_CORPUS_ID,
+    BRITANNICA_CORPUS_LABEL,
+    EMBEDDING_DIM,
+    PROTECTED_CORPUS_IDS,
+)
 from corpusfit.chunk import (
     DEFAULT_DOCUMENT_TYPE,
     DEFAULT_MAX_TOKENS,
@@ -63,6 +68,37 @@ HARD_DOCUMENT_MARKDOWN_MAX_BYTES = 15 * 1024 * 1024
 
 class IngestError(RuntimeError):
     """Raised when a document cannot be ingested."""
+
+
+class ProtectedCorpusError(IngestError):
+    """Raised when a write, delete, or prune targets a protected read-only corpus."""
+
+
+def is_protected_corpus_id(corpus_id: int | None) -> bool:
+    """Return True when ``corpus_id`` is a read-only preset corpus (e.g. Britannica #1)."""
+    return (
+        isinstance(corpus_id, int)
+        and not isinstance(corpus_id, bool)
+        and corpus_id in PROTECTED_CORPUS_IDS
+    )
+
+
+def assert_mutable_corpus_id(corpus_id: int, *, action: str = "modified") -> None:
+    """Reject mutations or deletions targeting protected preset corpora such as corpus #1."""
+    if is_protected_corpus_id(corpus_id):
+        raise ProtectedCorpusError(
+            f"Corpus {corpus_id} ({BRITANNICA_CORPUS_LABEL}) is read-only and cannot be {action}."
+        )
+
+
+def _reserve_protected_corpus_ids(conn) -> None:
+    """Ensure new user session corpora never receive a protected corpus id (e.g. 1)."""
+    min_user_id = max(PROTECTED_CORPUS_IDS) + 1
+    with conn.cursor() as cursor:
+        try:
+            cursor.execute(f"ALTER TABLE corpus AUTO_INCREMENT = {min_user_id}")
+        except Exception:
+            pass
 
 
 @dataclass(frozen=True)
@@ -553,6 +589,10 @@ def _insert_document_header(
         if on_log is not None:
             on_log(notice)
     mark = _param(conn)
+    if corpus_id is not None:
+        assert_mutable_corpus_id(corpus_id, action="appended to or modified")
+    if corpus_id is None and session_id is not None:
+        _reserve_protected_corpus_ids(conn)
     with conn.cursor() as cursor:
         if corpus_id is None:
             if session_id is None:
@@ -567,7 +607,8 @@ def _insert_document_header(
             corpus_id = int(cursor.lastrowid)
         else:
             cursor.execute(
-                f"UPDATE corpus SET last_access = NOW() WHERE id = {mark}",
+                f"UPDATE corpus SET last_access = NOW() WHERE id = {mark} "
+                f"AND id != {BRITANNICA_CORPUS_ID}",
                 (corpus_id,),
             )
         cursor.execute(
@@ -627,15 +668,55 @@ def _cleanup_empty_document(
     try:
         mark = _param(conn)
         with conn.cursor() as cursor:
-            cursor.execute(f"DELETE FROM documents WHERE id = {mark}", (document_id,))
-            if created_corpus_id is not None:
+            cursor.execute(
+                f"DELETE FROM documents WHERE id = {mark} AND corpus_id != {BRITANNICA_CORPUS_ID}",
+                (document_id,),
+            )
+            if created_corpus_id is not None and not is_protected_corpus_id(created_corpus_id):
                 cursor.execute(
-                    f"DELETE FROM corpus WHERE id = {mark}",
+                    f"DELETE FROM corpus WHERE id = {mark} AND id != {BRITANNICA_CORPUS_ID}",
                     (created_corpus_id,),
                 )
         conn.commit()
     except Exception:
         _safe_rollback(conn)
+
+
+def delete_session_corpus(conn, corpus_id: int, *, session_id: str) -> bool:
+    """Delete one user-owned session corpus while unconditionally protecting corpus #1."""
+    assert_mutable_corpus_id(corpus_id, action="deleted")
+    if not session_id:
+        raise IngestError("a session id is required to delete a user collection")
+    mark = _param(conn)
+    with conn.cursor() as cursor:
+        cursor.execute(
+            f"DELETE FROM corpus WHERE id = {mark} AND session_id = {mark} "
+            f"AND id != {BRITANNICA_CORPUS_ID}",
+            (corpus_id, session_id),
+        )
+        deleted = int(getattr(cursor, "rowcount", 0) or 0)
+    conn.commit()
+    return deleted > 0
+
+
+def prune_expired_session_corpora(conn, *, max_age_hours: float = 24.0 * 7) -> int:
+    """Delete expired user session corpora without ever touching protected or preset corpora."""
+    if not isinstance(max_age_hours, (int, float)) or isinstance(max_age_hours, bool) or max_age_hours <= 0:
+        raise ValueError("max_age_hours must be positive")
+    max_age_seconds = max(1, int(round(float(max_age_hours) * 3600)))
+    mark = _param(conn)
+    with conn.cursor() as cursor:
+        cursor.execute(
+            "DELETE FROM corpus "
+            "WHERE session_id IS NOT NULL "
+            "AND session_id != '' "
+            f"AND id != {BRITANNICA_CORPUS_ID} "
+            f"AND last_access < DATE_SUB(NOW(), INTERVAL {mark} SECOND)",
+            (max_age_seconds,),
+        )
+        pruned = int(getattr(cursor, "rowcount", 0) or 0)
+    conn.commit()
+    return pruned
 
 
 def _insert_document(

@@ -1,4 +1,4 @@
-"""Tests for PDF page counts and the 50-page upload estimate."""
+"""Tests for PDF page counts and the 200-page upload estimate."""
 
 from __future__ import annotations
 
@@ -75,20 +75,22 @@ class PageCountTests(unittest.TestCase):
             tab_path = Path(tmp) / "items.tab"
             tab_path.write_text("Item\tValue\nAlpha\t1\nBeta\t2\n", encoding="utf-8")
             payload = page_counts_payload([tab_path])
+        self.assertEqual(payload["limit"], 200)
         self.assertEqual(payload["total_pages"], 1)
         self.assertFalse(payload["over_limit"])
         self.assertEqual(payload["files"][0]["filename"], "items.tab")
         self.assertEqual(payload["files"][0]["method"], "character-estimate")
 
     def test_limit(self) -> None:
-        enforce_page_limit(PAGE_LIMIT)
+        self.assertEqual(PAGE_LIMIT, 200)
+        enforce_page_limit(200)
         with self.assertRaises(PageLimitError):
-            enforce_page_limit(PAGE_LIMIT + 1)
+            enforce_page_limit(201)
 
     def test_combined_limit_includes_trained_pages(self) -> None:
-        self.assertEqual(enforce_combined_page_limit(48, 2), 50)
+        self.assertEqual(enforce_combined_page_limit(198, 2), 200)
         with self.assertRaises(PageLimitError) as raised:
-            enforce_combined_page_limit(48, 3)
+            enforce_combined_page_limit(198, 3)
         self.assertIn("already trained", str(raised.exception))
 
     def test_measure_file_streams_text_and_tab_without_running_convert_file(self) -> None:
