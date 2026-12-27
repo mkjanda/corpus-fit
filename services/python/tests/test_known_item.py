@@ -128,10 +128,12 @@ class RelevantSetTests(unittest.TestCase):
 
     def test_neighbor_chunks_are_not_marked_relevant(self) -> None:
         markdown = LONG_A + "\n\n" + LONG_B + "\n\n" + LONG_C
-        pieces = chunk_markdown(markdown, max_chars=120)
+        pieces = chunk_markdown(markdown, max_tokens=28)
         self.assertGreaterEqual(len(pieces), 2)
-        rebuilt = "".join(piece.body for piece in pieces)
-        self.assertEqual(rebuilt, markdown)
+        for piece in pieces:
+            self.assertEqual(markdown[piece.start_char : piece.end_char], piece.body)
+        # Adjacent chunks overlap by 25%, yet neighbors stay out of the relevant set.
+        self.assertLess(pieces[1].start_char, pieces[0].end_char)
         chunks = [
             _chunk(100 + index, piece.body, document_id=7)
             for index, piece in enumerate(pieces)

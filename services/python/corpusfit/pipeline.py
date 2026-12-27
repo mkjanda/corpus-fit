@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Sequence
 
+from corpusfit.chunk import max_tokens_for_document_type, normalize_document_type
 from corpusfit.device import select_device
 from corpusfit.fit import FitError, encoder_dir, fine_tune_corpus, fit_corpus
 from corpusfit.ingest import (
@@ -61,10 +62,30 @@ def _embed_chunks(texts: Sequence[str]) -> list[list[float]]:
     return vectors
 
 
+def _resolve_document_types(
+    paths: Sequence[Path],
+    document_types: Sequence[str | None] | None,
+) -> list[str | None]:
+    if document_types is None:
+        return [None] * len(paths)
+    if len(document_types) != len(paths):
+        raise IngestError(
+            f"document_types count ({len(document_types)}) does not match file count ({len(paths)})"
+        )
+    resolved: list[str | None] = []
+    for raw in document_types:
+        try:
+            resolved.append(normalize_document_type(raw))
+        except ValueError as exc:
+            raise IngestError(str(exc)) from exc
+    return resolved
+
+
 def build_collection(
     paths: Sequence[Path],
     *,
     session_id: str,
+    document_types: Sequence[str | None] | None = None,
     on_progress: ProgressFn | None = None,
 ) -> BuildResult:
     """Ingest uploaded files into one corpus, then train and project it."""
@@ -73,6 +94,7 @@ def build_collection(
         raise IngestError("upload at least one document before training")
     if not session_id:
         raise IngestError("a session id is required to train a user collection")
+    resolved_types = _resolve_document_types(paths, document_types)
 
     _emit(
         on_progress,
@@ -160,10 +182,14 @@ def build_collection(
                     f"in {convert_ms} ms."
                 ),
             )
+            doc_type = resolved_types[index - 1]
+            target_tokens = max_tokens_for_document_type(doc_type)
+            type_label = doc_type or "unspecified"
             embed_started = time.perf_counter()
             result = ingest_markdown(
                 markdown,
                 filename,
+                document_type=doc_type,
                 connection=conn,
                 corpus_id=corpus_id,
                 session_id=session_id,
@@ -180,6 +206,7 @@ def build_collection(
                 level="info",
                 message=(
                     f"{filename}: corpus {corpus_id}, {result.chunk_count} chunks "
+                    f"({type_label}, {target_tokens} tokens, 25% overlap) "
                     f"embedded in {embed_ms} ms."
                 ),
             )
@@ -256,6 +283,7 @@ def increment_collection(
     *,
     corpus_id: int,
     session_id: str,
+    document_types: Sequence[str | None] | None = None,
     on_progress: ProgressFn | None = None,
 ) -> BuildResult:
     """Add documents to a trained corpus and fine-tune its saved encoder.
@@ -272,6 +300,7 @@ def increment_collection(
         raise IngestError("a session id is required to train a user collection")
     if corpus_id < 1:
         raise IngestError("a trained collection id is required for incremental training")
+    resolved_types = _resolve_document_types(paths, document_types)
 
     _emit(
         on_progress,
@@ -374,10 +403,14 @@ def increment_collection(
                     f"in {convert_ms} ms."
                 ),
             )
+            doc_type = resolved_types[index - 1]
+            target_tokens = max_tokens_for_document_type(doc_type)
+            type_label = doc_type or "unspecified"
             embed_started = time.perf_counter()
             result = ingest_markdown(
                 markdown,
                 filename,
+                document_type=doc_type,
                 connection=conn,
                 corpus_id=corpus_id,
                 session_id=session_id,
@@ -395,7 +428,8 @@ def increment_collection(
                 level="info",
                 message=(
                     f"{filename}: kept collection {corpus_id}, added {result.chunk_count} "
-                    f"chunks in {embed_ms} ms."
+                    f"chunks ({type_label}, {target_tokens} tokens, 25% overlap) "
+                    f"in {embed_ms} ms."
                 ),
             )
         if new_chunks == 0:

@@ -5,9 +5,10 @@ query is exactly that chunk's id. Retrieval is unchanged: this module calls
 ``retrieve`` and scores the hits it already returns.
 
 Question generation is deterministic and uses only the chunk body. No language
-model is called. Chunks written by ``chunk_markdown`` are contiguous slices
-that concatenate back to the document, so neighboring chunks do not share
-text. Neighbors are not added to the relevant set.
+model is called. Although chunks written by ``chunk_markdown`` overlap by 25%
+at token boundaries, this evaluator keeps a conservative singleton relevant
+set: only the source chunk id is marked relevant, and neighboring chunks are
+not added to the relevant set.
 
 ``k`` is the existing dropoff cutoff, ``RetrieveResult.keep_count`` (5 to 8
 when enough candidates survive, otherwise the number of remaining candidates).
@@ -214,8 +215,9 @@ def question_from_excerpt(excerpt: str) -> str:
 def relevant_ids_for_chunk(chunk_id: int) -> tuple[int, ...]:
     """Return the relevant set for a known item.
 
-    CorpusFit chunks do not overlap, and this evaluator does not treat
-    neighboring chunks as relevant. The known item is the only judged hit.
+    Even with 25% chunk overlap at boundaries, this evaluator uses a
+    conservative singleton relevant set and does not add neighboring chunks.
+    The source chunk is the only judged hit.
     """
     if not isinstance(chunk_id, int) or isinstance(chunk_id, bool) or chunk_id < 1:
         raise KnownItemError("chunk_id must be a positive integer")

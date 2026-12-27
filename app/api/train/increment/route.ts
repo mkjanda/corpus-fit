@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
-import { pythonFetch } from "@/lib/python-service";
+import { parseDocumentTypesFromForm } from "@/lib/document-types";
+import { buildCollectionFormData, pythonFetch } from "@/lib/python-service";
 import {
   SESSION_COOKIE,
   newSessionToken,
@@ -29,12 +30,22 @@ export async function POST(request: Request) {
     );
   }
 
-  const outbound = new FormData();
-  outbound.append("session_id", sessionId);
-  outbound.append("corpus_id", String(corpusId));
-  for (const file of files) {
-    outbound.append("files", file, file.name);
+  let documentTypes;
+  try {
+    documentTypes = parseDocumentTypesFromForm(form, files.length);
+  } catch (error) {
+    return NextResponse.json(
+      { error: error instanceof Error ? error.message : "Invalid document types." },
+      { status: 400 },
+    );
   }
+
+  const outbound = buildCollectionFormData({
+    sessionId,
+    corpusId,
+    files,
+    documentTypes,
+  });
 
   let pythonResponse: Response;
   try {

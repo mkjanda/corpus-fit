@@ -37,7 +37,12 @@ from typing import Sequence
 import numpy as np
 
 from corpusfit import EMBEDDING_DIM, MANIFOLD_DIM
-from corpusfit.chunk import DEFAULT_MAX_CHARS, MarkdownChunk, chunk_markdown
+from corpusfit.chunk import (
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_OVERLAP_RATIO,
+    MarkdownChunk,
+    chunk_markdown,
+)
 from corpusfit.device import max_cosine_against_matrix
 from corpusfit.fit import FitError, encoder_dir, parse_vector
 from corpusfit.ingest import IngestError, _param, connect
@@ -62,17 +67,25 @@ class RetrieveError(RuntimeError):
 
 @dataclass(frozen=True)
 class QuestionChunk:
-    """One question slice after the same chunking documents receive.
+    """One question slice after the same token chunking documents receive.
 
-    ``body`` and ``offset`` come from ``chunk_markdown``. ``vector_1500`` is
-    the local Qwen embedding. ``vector_256`` is that embedding after the
-    corpus encoder has projected it onto the 256-d manifold.
+    ``body``, ``start_char`` (also ``offset``), ``end_char``, and ``index``
+    come from ``chunk_markdown`` (default 256 tokens with 25% overlap).
+    ``vector_1500`` is the local Qwen embedding. ``vector_256`` is that
+    embedding after the corpus encoder has projected it onto the 256-d
+    manifold.
     """
 
     body: str
     offset: int
     vector_1500: np.ndarray
     vector_256: np.ndarray
+    end_char: int = 0
+    index: int = 0
+
+    @property
+    def start_char(self) -> int:
+        return self.offset
 
 
 @dataclass(frozen=True)
@@ -123,18 +136,27 @@ def normalize_question(question: str) -> str:
 
 
 def chunk_question(
-    question: str, max_chars: int = DEFAULT_MAX_CHARS
+    question: str,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    *,
+    overlap_tokens: int | None = None,
+    overlap_ratio: float = DEFAULT_OVERLAP_RATIO,
 ) -> list[MarkdownChunk]:
     """Split a question with the document chunker.
 
-    ``chunk_markdown`` is the same function ingest uses, including the
-    default 1200-character window and the preference for paragraph, line,
-    then whitespace breaks. Most questions fit in one chunk; a long
-    multi-paragraph question becomes several chunks, each of which is
+    ``chunk_markdown`` is the same function ingest uses, with the default
+    256-token window, 25% overlap (64 tokens), and preference for paragraph
+    then line boundaries. Most questions fit in one chunk; a long
+    multi-paragraph question becomes overlapping chunks, each of which is
     embedded and compared independently.
     """
     cleaned = normalize_question(question)
-    chunks = chunk_markdown(cleaned, max_chars=max_chars)
+    chunks = chunk_markdown(
+        cleaned,
+        max_tokens=max_tokens,
+        overlap_tokens=overlap_tokens,
+        overlap_ratio=overlap_ratio,
+    )
     if not chunks:
         raise RetrieveError("question produced no chunks")
     return chunks
@@ -380,7 +402,9 @@ def embed_and_project_question(
         projected.append(
             QuestionChunk(
                 body=chunk.body,
-                offset=chunk.offset,
+                offset=chunk.start_char,
+                end_char=chunk.end_char,
+                index=chunk.index,
                 vector_1500=np.array(vector_1500, copy=True),
                 vector_256=np.array(vector_256, copy=True),
             )
@@ -420,7 +444,9 @@ def retrieve(
     *,
     connection=None,
     encoder_root: Path | None = None,
-    max_chars: int = DEFAULT_MAX_CHARS,
+    max_tokens: int = DEFAULT_MAX_TOKENS,
+    overlap_tokens: int | None = None,
+    overlap_ratio: float = DEFAULT_OVERLAP_RATIO,
     manifold_threshold: float = MANIFOLD_COSINE_MIN,
     embed_fn=None,
     encoder_file: Path | None = None,
@@ -436,7 +462,12 @@ def retrieve(
         raise RetrieveError("corpus_id must be a positive integer")
 
     cleaned = normalize_question(question)
-    markdown_chunks = chunk_question(cleaned, max_chars=max_chars)
+    markdown_chunks = chunk_question(
+        cleaned,
+        max_tokens=max_tokens,
+        overlap_tokens=overlap_tokens,
+        overlap_ratio=overlap_ratio,
+    )
     root = Path(encoder_root) if encoder_root is not None else encoder_dir()
     resolved_encoder = (
         Path(encoder_file) if encoder_file is not None else encoder_path(root, str(corpus_id))
@@ -561,10 +592,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Question text. Chunked with the same rules as documents.",
     )
     parser.add_argument(
-        "--max-chars",
+        "--max-tokens",
         type=int,
-        default=DEFAULT_MAX_CHARS,
-        help=f"Maximum characters per question chunk (default {DEFAULT_MAX_CHARS})",
+        default=DEFAULT_MAX_TOKENS,
+        help=f"Maximum tokens per question chunk (default {DEFAULT_MAX_TOKENS})",
+    )
+    parser.add_argument(
+        "--overlap-tokens",
+        type=int,
+        default=None,
+        help="Overlap tokens between consecutive question chunks (default 25%% of max tokens)",
     )
     parser.add_argument(
         "--encoder-dir",
@@ -590,7 +627,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.question,
             args.corpus_id,
             encoder_root=args.encoder_dir,
-            max_chars=args.max_chars,
+            max_tokens=args.max_tokens,
+            overlap_tokens=args.overlap_tokens,
         )
     except (RetrieveError, IngestError, EmbeddingError, FitError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)

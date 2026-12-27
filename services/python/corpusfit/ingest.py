@@ -16,7 +16,13 @@ from pathlib import Path
 from typing import Sequence
 from urllib.parse import unquote, urlparse
 
-from corpusfit.chunk import DEFAULT_MAX_CHARS, MarkdownChunk, chunk_markdown
+from corpusfit.chunk import (
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_OVERLAP_RATIO,
+    MarkdownChunk,
+    chunk_markdown,
+    normalize_document_type,
+)
 from corpusfit.envfile import env_setting
 from corpusfit.qwen_embed import EmbeddingError, embed_texts, qwen_reachable
 
@@ -64,7 +70,10 @@ def ingest_markdown(
     markdown: str,
     filename: str,
     *,
-    max_chars: int = DEFAULT_MAX_CHARS,
+    max_tokens: int | None = None,
+    overlap_tokens: int | None = None,
+    overlap_ratio: float = DEFAULT_OVERLAP_RATIO,
+    document_type: str | None = None,
     connection=None,
     corpus_id: int | None = None,
     session_id: str | None = None,
@@ -77,8 +86,15 @@ def ingest_markdown(
     The web pipeline passes ``session_id`` and may append later files to the
     same ``corpus_id``.
     """
+    normalized_type = normalize_document_type(document_type)
     cleaned = _normalize_newlines(markdown)
-    chunks = chunk_markdown(cleaned, max_chars=max_chars)
+    chunks = chunk_markdown(
+        cleaned,
+        max_tokens=max_tokens,
+        overlap_tokens=overlap_tokens,
+        overlap_ratio=overlap_ratio,
+        document_type=normalized_type,
+    )
     embedder = embed_fn or embed_texts
     vectors = embedder([chunk.body for chunk in chunks]) if chunks else []
     owns_connection = connection is None
@@ -104,9 +120,23 @@ def ingest_markdown(
             conn.close()
 
 
-def ingest_file(path: str | Path, *, max_chars: int = DEFAULT_MAX_CHARS) -> IngestResult:
+def ingest_file(
+    path: str | Path,
+    *,
+    max_tokens: int | None = None,
+    overlap_tokens: int | None = None,
+    overlap_ratio: float = DEFAULT_OVERLAP_RATIO,
+    document_type: str | None = None,
+) -> IngestResult:
     filename, markdown = load_cleaned_markdown(path)
-    return ingest_markdown(markdown, filename, max_chars=max_chars)
+    return ingest_markdown(
+        markdown,
+        filename,
+        max_tokens=max_tokens,
+        overlap_tokens=overlap_tokens,
+        overlap_ratio=overlap_ratio,
+        document_type=document_type,
+    )
 
 
 def connect():
@@ -362,10 +392,28 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("inputs", nargs="+", help="Markdown files, or convertible documents")
     parser.add_argument(
-        "--max-chars",
+        "--document-type",
+        choices=("fiction", "nonfiction", "unspecified"),
+        default=None,
+        help=(
+            "Document type preset: fiction (128 tokens), "
+            f"unspecified ({DEFAULT_MAX_TOKENS} tokens), or nonfiction (512 tokens)"
+        ),
+    )
+    parser.add_argument(
+        "--max-tokens",
         type=int,
-        default=DEFAULT_MAX_CHARS,
-        help=f"Maximum characters per chunk (default {DEFAULT_MAX_CHARS})",
+        default=None,
+        help=(
+            "Maximum tokens per chunk; overrides --document-type "
+            f"(default {DEFAULT_MAX_TOKENS})"
+        ),
+    )
+    parser.add_argument(
+        "--overlap-tokens",
+        type=int,
+        default=None,
+        help="Overlap tokens between consecutive chunks (default 25%% of max tokens)",
     )
     return parser
 
@@ -377,7 +425,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.path.insert(0, str(_SERVICE_ROOT))
     try:
         for item in args.inputs:
-            result = ingest_file(item, max_chars=args.max_chars)
+            result = ingest_file(
+                item,
+                max_tokens=args.max_tokens,
+                overlap_tokens=args.overlap_tokens,
+                document_type=args.document_type,
+            )
             print(
                 f"{result.filename}: corpus_id={result.corpus_id} "
                 f"document_id={result.document_id} chunks={result.chunk_count}"

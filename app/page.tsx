@@ -16,6 +16,11 @@ import {
   utcDateKey,
   type PageMethod,
 } from "@/lib/limits";
+import {
+  chunkWindowSummary,
+  type DocumentType,
+  type DocumentTypeSelection,
+} from "@/lib/document-types";
 import type { LogEntry, LogLevel } from "@/lib/log";
 
 type Health = {
@@ -35,6 +40,7 @@ type PendingFile = {
   method: PageMethod;
   detail: string;
   trained: boolean;
+  documentType: DocumentTypeSelection;
 };
 
 type Quota = {
@@ -86,6 +92,7 @@ async function inspectLocally(file: File): Promise<PendingFile> {
         method: "pdf-pages",
         detail: `${pages} PDF page${pages === 1 ? "" : "s"} counted in the browser.`,
         trained: false,
+        documentType: null,
       };
     }
   }
@@ -104,6 +111,7 @@ async function inspectLocally(file: File): Promise<PendingFile> {
         ? `Estimated ${pages} page${pages === 1 ? "" : "s"} from file size until the server recounts.`
         : `Estimated ${pages} page${pages === 1 ? "" : "s"} at 3,000 characters per page.`,
     trained: false,
+    documentType: null,
   };
 }
 
@@ -331,6 +339,27 @@ export default function HomePage() {
     }
   }
 
+  function setDocumentType(id: string, nextType: DocumentTypeSelection) {
+    const target = files.find((item) => item.id === id);
+    if (!target || target.trained || target.documentType === nextType) {
+      return;
+    }
+    setFiles((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, documentType: nextType } : item)),
+    );
+    append(
+      "debug",
+      "upload",
+      `Set ${target.file.name} type to ${nextType ?? "unspecified"} (${chunkWindowSummary(nextType)}).`,
+    );
+  }
+
+  function onDocumentTypeClick(id: string, current: DocumentTypeSelection, clicked: DocumentType) {
+    if (current === clicked) {
+      setDocumentType(id, null);
+    }
+  }
+
   function onDrop(event: DragEvent<HTMLDivElement>) {
     event.preventDefault();
     setDragOver(false);
@@ -363,6 +392,7 @@ export default function HomePage() {
       const form = new FormData();
       for (const item of files) {
         form.append("files", item.file, item.file.name);
+        form.append("document_types", item.documentType ?? "");
       }
       const response = await fetch("/api/train", { method: "POST", body: form });
       const contentType = response.headers.get("content-type") || "";
@@ -493,6 +523,7 @@ export default function HomePage() {
       form.append("corpusId", String(trainedCorpusId));
       for (const item of pendingFiles) {
         form.append("files", item.file, item.file.name);
+        form.append("document_types", item.documentType ?? "");
       }
       const response = await fetch("/api/train/increment", { method: "POST", body: form });
       const contentType = response.headers.get("content-type") || "";
@@ -766,7 +797,7 @@ export default function HomePage() {
               <ul className="file-list">
                 {files.map((item) => (
                   <li key={item.id}>
-                    <div>
+                    <div className="file-info">
                       <strong>{item.file.name}</strong>
                       <span>
                         {item.pages} page{item.pages === 1 ? "" : "s"} ·{" "}
@@ -774,6 +805,54 @@ export default function HomePage() {
                         {(item.file.size / 1024).toFixed(1)} KB
                         {item.trained ? " · trained" : trainedCorpusId ? " · new" : ""}
                       </span>
+                      <div
+                        className="doc-type-row"
+                        role="radiogroup"
+                        aria-label={`Document type for ${item.file.name}`}
+                      >
+                        <label className="doc-type-option">
+                          <input
+                            type="radio"
+                            name={`doc-type-${item.id}`}
+                            value="fiction"
+                            checked={item.documentType === "fiction"}
+                            disabled={item.trained || training}
+                            onChange={() => setDocumentType(item.id, "fiction")}
+                            onClick={() =>
+                              onDocumentTypeClick(item.id, item.documentType, "fiction")
+                            }
+                          />
+                          <span>Fiction</span>
+                        </label>
+                        <label className="doc-type-option">
+                          <input
+                            type="radio"
+                            name={`doc-type-${item.id}`}
+                            value="nonfiction"
+                            checked={item.documentType === "nonfiction"}
+                            disabled={item.trained || training}
+                            onChange={() => setDocumentType(item.id, "nonfiction")}
+                            onClick={() =>
+                              onDocumentTypeClick(item.id, item.documentType, "nonfiction")
+                            }
+                          />
+                          <span>Nonfiction</span>
+                        </label>
+                        <span className="doc-type-meta">
+                          {chunkWindowSummary(item.documentType)}
+                        </span>
+                        {item.documentType !== null && !item.trained ? (
+                          <button
+                            type="button"
+                            className="doc-type-clear"
+                            disabled={training}
+                            onClick={() => setDocumentType(item.id, null)}
+                            aria-label={`Clear document type for ${item.file.name}`}
+                          >
+                            Clear
+                          </button>
+                        ) : null}
+                      </div>
                     </div>
                     {item.trained ? (
                       <span className="hint">In collection</span>
