@@ -24,13 +24,35 @@ loads on the other.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import numpy as np
 
 from corpusfit import EMBEDDING_DIM, HIDDEN_DIMS, MANIFOLD_DIM
 from corpusfit.device import as_numpy, device_of, resolve_compute, select_device
+
+
+def hidden_dims_for_input(input_dim: int) -> tuple[int, ...]:
+    """Choose two ReLU hidden layer widths bridging ``input_dim`` to 256-d.
+
+    Preserves the README's ``(1024, 512)`` widths for 1500-d and larger inputs
+    (including 2048-d Voyage embeddings) and narrows monotonically for 1024-d
+    (``768 -> 512``) and smaller Matryoshka widths.
+    """
+    if input_dim < 1:
+        raise ValueError(f"input_dim must be positive; got {input_dim}")
+    if input_dim > 1024:
+        return HIDDEN_DIMS
+    if input_dim == 1024:
+        return (768, 512)
+    if input_dim > 512:
+        return (max(512, (input_dim * 3) // 4), 512)
+    if input_dim > MANIFOLD_DIM:
+        first = max(MANIFOLD_DIM, (input_dim * 3) // 4)
+        second = max(MANIFOLD_DIM, (input_dim * 5) // 8)
+        return (first, second)
+    return (MANIFOLD_DIM, MANIFOLD_DIM)
 
 
 def _relu(x: np.ndarray) -> np.ndarray:
@@ -69,6 +91,9 @@ class Autoencoder:
         self,
         rng: np.random.Generator | None = None,
         device: str | None = None,
+        *,
+        input_dim: int = EMBEDDING_DIM,
+        hidden_dims: Sequence[int] | None = None,
     ) -> None:
         # A fixed default seed keeps skeleton /train runs reproducible. Callers
         # that want a different initialisation can pass their own generator.
@@ -76,10 +101,27 @@ class Autoencoder:
         self.compute = resolve_compute(force=device)
         self.device = self.compute.device
         self.last_compute_device = self.device
+        if int(input_dim) < 1:
+            raise ValueError(f"input_dim must be positive; got {input_dim}")
+        self.input_dim = int(input_dim)
+        self.hidden_dims = tuple(
+            int(width)
+            for width in (
+                hidden_dims
+                if hidden_dims is not None
+                else hidden_dims_for_input(self.input_dim)
+            )
+        )
 
         # Full stack used during training. After discard_decoder() only the
-        # first three layers remain meaningful.
-        dims = [EMBEDDING_DIM, *HIDDEN_DIMS, MANIFOLD_DIM, *reversed(HIDDEN_DIMS), EMBEDDING_DIM]
+        # encoder layers remain meaningful.
+        dims = [
+            self.input_dim,
+            *self.hidden_dims,
+            MANIFOLD_DIM,
+            *reversed(self.hidden_dims),
+            self.input_dim,
+        ]
         self.weights: list = []
         self.biases: list = []
         for fan_in, fan_out in zip(dims, dims[1:]):
@@ -90,9 +132,14 @@ class Autoencoder:
             self.weights.append(self.compute.from_numpy(rng.normal(0.0, scale, size=(fan_in, fan_out))))
             self.biases.append(self.compute.from_numpy(np.zeros(fan_out, dtype=np.float64)))
 
-        # Encoder layers are indices 0, 1, 2. Index 3 is the first decoder layer.
-        self.bottleneck_index = 3
+        # Encoder layers are indices 0..bottleneck_index-1.
+        self.bottleneck_index = len(self.hidden_dims) + 1
         self.decoder_discarded = False
+
+    @property
+    def encoder_dims(self) -> tuple[int, ...]:
+        """Layer widths from full embedding dimension through the 256-d bottleneck."""
+        return (self.input_dim, *self.hidden_dims, MANIFOLD_DIM)
 
     @property
     def parameter_device(self) -> str:
@@ -165,8 +212,8 @@ class Autoencoder:
         """
         if x.ndim == 1:
             x = x.reshape(1, -1)
-        if x.ndim != 2 or x.shape[1] != EMBEDDING_DIM:
-            raise ValueError(f"expected vectors of shape (N, {EMBEDDING_DIM})")
+        if x.ndim != 2 or x.shape[1] != self.input_dim:
+            raise ValueError(f"expected vectors of shape (N, {self.input_dim})")
         rows = np.asarray(x, dtype=np.float64)
         compute = self.compute
 
@@ -224,8 +271,8 @@ class Autoencoder:
         discards it immediately afterwards.
         """
         self._require_decoder()
-        if vectors.ndim != 2 or vectors.shape[1] != EMBEDDING_DIM:
-            raise ValueError(f"expected vectors of shape (N, {EMBEDDING_DIM})")
+        if vectors.ndim != 2 or vectors.shape[1] != self.input_dim:
+            raise ValueError(f"expected vectors of shape (N, {self.input_dim})")
         n = vectors.shape[0]
         if n == 0:
             raise ValueError("no vectors to train on")
@@ -312,17 +359,29 @@ class Autoencoder:
     def load_encoder(cls, path: Path, device: str | None = None) -> "Autoencoder":
         """Rebuild an encoder-only model from a file written by ``save_encoder``.
 
-        A fresh autoencoder is allocated so the layer shapes match, then the
-        three encoder matrices are overwritten from disk and the decoder is
-        discarded. The returned object can ``encode`` but cannot ``reconstruct``.
+        Infers ``input_dim`` and ``hidden_dims`` directly from the saved weight
+        shapes so collections trained with any embedding dimension (e.g. 1024-d
+        Voyage or 1500-d Qwen) reload seamlessly. The returned object can
+        ``encode`` but cannot ``reconstruct``.
         """
-        model = cls(device=device)
         # Copy arrays out of the archive so Windows can delete the file after
         # the context manager closes the zip handle.
         with np.load(path) as data:
-            for i in range(model.bottleneck_index):
-                model.weights[i] = model._place(np.array(data[f"w{i}"], copy=True))
-                model.biases[i] = model._place(np.array(data[f"b{i}"], copy=True))
+            layer_indices = sorted(
+                int(key[1:])
+                for key in data.files
+                if key.startswith("w") and key[1:].isdigit()
+            )
+            if not layer_indices:
+                raise ValueError(f"encoder archive {path} contains no weight matrices")
+            weights = [np.array(data[f"w{i}"], copy=True) for i in layer_indices]
+            biases = [np.array(data[f"b{i}"], copy=True) for i in layer_indices]
+        input_dim = int(weights[0].shape[0])
+        hidden_dims = tuple(int(w.shape[1]) for w in weights[:-1])
+        model = cls(device=device, input_dim=input_dim, hidden_dims=hidden_dims)
+        for i, (weight, bias) in enumerate(zip(weights, biases)):
+            model.weights[i] = model._place(weight)
+            model.biases[i] = model._place(bias)
         model.discard_decoder()
         return model
 
@@ -346,11 +405,23 @@ class Autoencoder:
     @classmethod
     def load_checkpoint(cls, path: Path, device: str | None = None) -> "Autoencoder":
         """Rebuild a trainable autoencoder from ``save_checkpoint``."""
-        model = cls(device=device)
         with np.load(path) as data:
-            for i in range(len(model.weights)):
-                model.weights[i] = model._place(np.array(data[f"w{i}"], copy=True))
-                model.biases[i] = model._place(np.array(data[f"b{i}"], copy=True))
+            layer_indices = sorted(
+                int(key[1:])
+                for key in data.files
+                if key.startswith("w") and key[1:].isdigit()
+            )
+            if not layer_indices or len(layer_indices) % 2 != 0:
+                raise ValueError(f"checkpoint archive {path} has invalid layer count")
+            weights = [np.array(data[f"w{i}"], copy=True) for i in layer_indices]
+            biases = [np.array(data[f"b{i}"], copy=True) for i in layer_indices]
+        bottleneck = len(weights) // 2
+        input_dim = int(weights[0].shape[0])
+        hidden_dims = tuple(int(w.shape[1]) for w in weights[: bottleneck - 1])
+        model = cls(device=device, input_dim=input_dim, hidden_dims=hidden_dims)
+        for i, (weight, bias) in enumerate(zip(weights, biases)):
+            model.weights[i] = model._place(weight)
+            model.biases[i] = model._place(bias)
         model.decoder_discarded = False
         return model
 

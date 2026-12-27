@@ -156,6 +156,7 @@ class IncrementCollectionTests(unittest.TestCase):
                 patch("corpusfit.pipeline.load_cleaned_markdown") as cleaned,
                 patch("corpusfit.pipeline.ingest_markdown") as ingest,
                 patch("corpusfit.pipeline.fine_tune_corpus") as finetune,
+                patch("corpusfit.embed.voyage_configured", return_value=False),
                 patch("corpusfit.pipeline.qwen_reachable", return_value=False),
             ):
                 measure.return_value = (
@@ -204,6 +205,7 @@ class IncrementCollectionTests(unittest.TestCase):
                 patch("corpusfit.pipeline.load_cleaned_markdown") as cleaned,
                 patch("corpusfit.pipeline.ingest_markdown") as ingest,
                 patch("corpusfit.pipeline.fine_tune_corpus") as finetune,
+                patch("corpusfit.embed.voyage_configured", return_value=False),
                 patch("corpusfit.pipeline.qwen_reachable", return_value=False),
             ):
                 measure.return_value = (

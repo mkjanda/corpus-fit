@@ -41,6 +41,7 @@ from corpusfit.autoencoder import Autoencoder
 from corpusfit.device import as_numpy, select_device
 from corpusfit.ingest import (
     IngestError,
+    VECTOR_BLOB_MAGIC,
     _param,
     _safe_rollback,
     connect,
@@ -89,30 +90,55 @@ def encoder_dir() -> Path:
     return _DEFAULT_ENCODER_DIR
 
 
-def parse_vector(value, expected_dim: int) -> np.ndarray:
-    """Turn a MariaDB VECTOR cell into a 1-d float64 array of ``expected_dim``.
+def _is_missing_vector_full_error(exc: Exception) -> bool:
+    message = str(exc).lower()
+    return "vector_full" in message and (
+        "unknown column" in message
+        or "no such column" in message
+        or "doesn't exist" in message
+    )
 
-    ``VEC_ToText`` returns a JSON-looking string such as ``[0.1,0.2,...]``.
-    Drivers may also hand back bytes, a list, or a NumPy array. A missing
-    value is an error: training must not invent coordinates.
+
+def parse_vector(value, expected_dim: int | None = None) -> np.ndarray:
+    """Turn a MariaDB VECTOR or ``vector_full`` cell into a 1-d float64 array.
+
+    Supports compact ``CFV1`` little-endian float32 BLOBs stored in
+    ``chunks.vector_full``, JSON array text/bytes returned by ``VEC_ToText``,
+    and Python lists or NumPy arrays. A missing value is an error: training
+    must not invent coordinates.
     """
     if value is None:
         raise FitError("chunk vector is NULL")
-    if isinstance(value, (bytes, bytearray)):
-        value = value.decode("utf-8")
-    if isinstance(value, str):
-        text = value.strip()
-        if not text:
-            raise FitError("chunk vector text is empty")
-        try:
-            parsed = json.loads(text)
-        except json.JSONDecodeError as exc:
-            raise FitError(f"chunk vector is not valid JSON: {text[:40]}") from exc
-        array = np.asarray(parsed, dtype=np.float64)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw_bytes = bytes(value)
+        if raw_bytes.startswith(VECTOR_BLOB_MAGIC):
+            payload = raw_bytes[len(VECTOR_BLOB_MAGIC) :]
+            if not payload or len(payload) % 4 != 0:
+                raise FitError("binary chunk vector has an invalid byte length")
+            array = np.frombuffer(payload, dtype="<f4").astype(np.float64)
+        else:
+            value = raw_bytes.decode("utf-8")
+            array = None
     else:
-        array = np.asarray(value, dtype=np.float64)
+        array = None
+
+    if array is None:
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                raise FitError("chunk vector text is empty")
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise FitError(f"chunk vector is not valid JSON: {text[:40]}") from exc
+            array = np.asarray(parsed, dtype=np.float64)
+        else:
+            array = np.asarray(value, dtype=np.float64)
+
     array = np.ravel(array)
-    if array.shape[0] != expected_dim:
+    if array.shape[0] < 1:
+        raise FitError("chunk vector is empty")
+    if expected_dim is not None and array.shape[0] != expected_dim:
         raise FitError(
             f"chunk vector has {array.shape[0]} dimensions; expected {expected_dim}"
         )
@@ -135,14 +161,23 @@ def list_corpus_ids(conn) -> list[int]:
 
 
 def load_chunk_vectors(conn, corpus_id: int) -> tuple[list[int], np.ndarray]:
-    """Read ``chunks.vector_1500`` for every chunk in ``corpus_id``.
+    """Read full-dimension embeddings for every chunk in ``corpus_id``.
 
-    Chunks join to a corpus through ``documents``. Rows whose 1500-d vector
-    is still NULL are skipped, because the autoencoder cannot train on them.
-    Returns parallel lists: chunk ids, and a matrix of shape ``(N, 1500)``.
+    Reads ``chunks.vector_full`` when present and falls back to
+    ``chunks.vector_1500`` so existing 1500-d corpora remain readable alongside
+    Voyage 1024-d/2048-d corpora. Every chunk in one corpus must share the same
+    embedding dimension.
     """
     mark = _param(conn)
     sql = (
+        "SELECT chunks.id, COALESCE(chunks.vector_full, VEC_ToText(chunks.vector_1500)) "
+        "FROM chunks "
+        "INNER JOIN documents ON documents.id = chunks.document_id "
+        f"WHERE documents.corpus_id = {mark} "
+        "AND (chunks.vector_full IS NOT NULL OR chunks.vector_1500 IS NOT NULL) "
+        "ORDER BY chunks.id"
+    )
+    legacy_sql = (
         "SELECT chunks.id, VEC_ToText(chunks.vector_1500) "
         "FROM chunks "
         "INNER JOIN documents ON documents.id = chunks.document_id "
@@ -151,18 +186,27 @@ def load_chunk_vectors(conn, corpus_id: int) -> tuple[list[int], np.ndarray]:
         "ORDER BY chunks.id"
     )
     with conn.cursor() as cursor:
-        cursor.execute(sql, (corpus_id,))
+        try:
+            cursor.execute(sql, (corpus_id,))
+        except Exception as exc:
+            if not _is_missing_vector_full_error(exc):
+                raise
+            cursor.execute(legacy_sql, (corpus_id,))
         rows = cursor.fetchall()
     if not rows:
         raise FitError(
-            f"corpus {corpus_id} has no chunks with vector_1500; "
+            f"corpus {corpus_id} has no chunks with stored embeddings; "
             "ingest documents before training"
         )
     chunk_ids: list[int] = []
     vectors: list[np.ndarray] = []
+    corpus_dim: int | None = None
     for chunk_id, raw in rows:
+        parsed = parse_vector(raw, corpus_dim)
+        if corpus_dim is None:
+            corpus_dim = int(parsed.shape[0])
         chunk_ids.append(int(chunk_id))
-        vectors.append(parse_vector(raw, EMBEDDING_DIM))
+        vectors.append(parsed)
     return chunk_ids, np.vstack(vectors)
 
 
@@ -200,7 +244,7 @@ def write_vector_256(
 def load_chunk_vectors_with_projection(
     conn, corpus_id: int
 ) -> tuple[list[int], np.ndarray, list[bool]]:
-    """Read 1500-d vectors and whether each chunk already has ``vector_256``.
+    """Read full-dimension vectors and whether each chunk already has ``vector_256``.
 
     After the first train every stored chunk has a 256-d projection. Newly
     ingested chunks leave ``vector_256`` NULL until the incremental train
@@ -208,6 +252,15 @@ def load_chunk_vectors_with_projection(
     """
     mark = _param(conn)
     sql = (
+        "SELECT chunks.id, COALESCE(chunks.vector_full, VEC_ToText(chunks.vector_1500)), "
+        "chunks.vector_256 IS NULL "
+        "FROM chunks "
+        "INNER JOIN documents ON documents.id = chunks.document_id "
+        f"WHERE documents.corpus_id = {mark} "
+        "AND (chunks.vector_full IS NOT NULL OR chunks.vector_1500 IS NOT NULL) "
+        "ORDER BY chunks.id"
+    )
+    legacy_sql = (
         "SELECT chunks.id, VEC_ToText(chunks.vector_1500), "
         "chunks.vector_256 IS NULL "
         "FROM chunks "
@@ -217,19 +270,28 @@ def load_chunk_vectors_with_projection(
         "ORDER BY chunks.id"
     )
     with conn.cursor() as cursor:
-        cursor.execute(sql, (corpus_id,))
+        try:
+            cursor.execute(sql, (corpus_id,))
+        except Exception as exc:
+            if not _is_missing_vector_full_error(exc):
+                raise
+            cursor.execute(legacy_sql, (corpus_id,))
         rows = cursor.fetchall()
     if not rows:
         raise FitError(
-            f"corpus {corpus_id} has no chunks with vector_1500; "
+            f"corpus {corpus_id} has no chunks with stored embeddings; "
             "ingest documents before training"
         )
     chunk_ids: list[int] = []
     vectors: list[np.ndarray] = []
     is_new: list[bool] = []
+    corpus_dim: int | None = None
     for chunk_id, raw, missing_projection in rows:
+        parsed = parse_vector(raw, corpus_dim)
+        if corpus_dim is None:
+            corpus_dim = int(parsed.shape[0])
         chunk_ids.append(int(chunk_id))
-        vectors.append(parse_vector(raw, EMBEDDING_DIM))
+        vectors.append(parsed)
         is_new.append(bool(missing_projection))
     return chunk_ids, np.vstack(vectors), is_new
 
@@ -277,8 +339,12 @@ def load_model_for_finetune(root: Path, corpus_id: int) -> Autoencoder:
         raise FitError(
             f"corpus {corpus_id} has no saved encoder; train the collection first"
         )
-    model = Autoencoder()
-    model.restore_encoder_weights(Autoencoder.load_encoder(encoder_file))
+    loaded_encoder = Autoencoder.load_encoder(encoder_file)
+    model = Autoencoder(
+        input_dim=loaded_encoder.input_dim,
+        hidden_dims=loaded_encoder.hidden_dims,
+    )
+    model.restore_encoder_weights(loaded_encoder)
     return model
 
 
@@ -336,7 +402,16 @@ def fine_tune_corpus(
 
         device = select_device()
         model = load_model_for_finetune(root, corpus_id)
-        before = Autoencoder()
+        if vectors.shape[1] != model.input_dim:
+            raise FitError(
+                f"corpus {corpus_id} chunks have {vectors.shape[1]}-d vectors, "
+                f"but the saved encoder expects {model.input_dim}-d; start a "
+                "new collection after changing embedding provider or dimension"
+            )
+        before = Autoencoder(
+            input_dim=model.input_dim,
+            hidden_dims=model.hidden_dims,
+        )
         before.restore_encoder_weights(model)
         if on_progress is not None:
             on_progress(
@@ -438,13 +513,14 @@ def fit_corpus(
     write_conn = conn
     try:
         chunk_ids, vectors = load_chunk_vectors(conn, corpus_id)
+        input_dim = int(vectors.shape[1])
         if on_progress is not None:
             on_progress(
                 {
                     "stage": "train",
                     "message": (
                         f"Loaded {len(chunk_ids)} chunk vectors "
-                        f"({EMBEDDING_DIM}-d) for corpus {corpus_id}."
+                        f"({input_dim}-d) for corpus {corpus_id}."
                     ),
                 }
             )
@@ -459,7 +535,7 @@ def fit_corpus(
                     ),
                 }
             )
-        model = Autoencoder()
+        model = Autoencoder(input_dim=input_dim)
 
         def _on_epoch(epoch: int, total: int, loss: float) -> None:
             if on_progress is None:

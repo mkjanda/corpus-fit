@@ -44,10 +44,21 @@ from corpusfit.chunk import (
     chunk_markdown,
 )
 from corpusfit.device import max_cosine_against_matrix
-from corpusfit.fit import FitError, encoder_dir, parse_vector
+from corpusfit.embed import active_embed_texts
+from corpusfit.fit import (
+    FitError,
+    _is_missing_vector_full_error,
+    encoder_dir,
+    parse_vector,
+)
 from corpusfit.ingest import IngestError, _param, connect
-from corpusfit.project import encoder_path, project_vectors
-from corpusfit.qwen_embed import EmbeddingError, embed_texts
+from corpusfit.project import encoder_input_dim, encoder_path, project_vectors
+from corpusfit.qwen_embed import EmbeddingError
+
+
+def embed_texts(texts: Sequence[str]) -> list[list[float]]:
+    """Embed question chunks with the active provider using ``input_type='query'``."""
+    return active_embed_texts(texts, input_type="query")
 
 # Coarse filter on the autoencoder manifold. A corpus chunk is a candidate
 # only when at least one question chunk is strictly closer than this cosine.
@@ -328,38 +339,59 @@ def load_corpus_vector_256(
 
 
 def load_chunk_vectors_1500(
-    conn, chunk_ids: Sequence[int]
+    conn,
+    chunk_ids: Sequence[int],
+    *,
+    expected_dim: int | None = None,
 ) -> dict[int, np.ndarray]:
-    """Read ``chunks.vector_1500`` for the candidate ids that survived stage 1.
+    """Read full-dimension embeddings for the candidate ids that survived stage 1.
 
-    Only the filtered ids are requested, so the 1500-d re-rank never scans
-    the whole corpus. A missing 1500-d value is an error: re-ranking must
-    not invent coordinates.
+    Reads ``chunks.vector_full`` when present and falls back to
+    ``chunks.vector_1500`` so both Voyage (e.g. 1024-d/2048-d) and legacy
+    1500-d corpora re-rank cleanly. Only the filtered ids are requested, so
+    stage-2 re-ranking never scans the whole corpus.
     """
     if not chunk_ids:
         return {}
     mark = _param(conn)
     placeholders = ", ".join(mark for _ in chunk_ids)
     sql = (
+        "SELECT chunks.id, COALESCE(chunks.vector_full, VEC_ToText(chunks.vector_1500)) "
+        "FROM chunks "
+        f"WHERE chunks.id IN ({placeholders}) "
+        "AND (chunks.vector_full IS NOT NULL OR chunks.vector_1500 IS NOT NULL) "
+        "ORDER BY chunks.id"
+    )
+    legacy_sql = (
         "SELECT chunks.id, VEC_ToText(chunks.vector_1500) "
         "FROM chunks "
         f"WHERE chunks.id IN ({placeholders}) "
         "AND chunks.vector_1500 IS NOT NULL "
         "ORDER BY chunks.id"
     )
+    params = tuple(int(chunk_id) for chunk_id in chunk_ids)
     with conn.cursor() as cursor:
-        cursor.execute(sql, tuple(int(chunk_id) for chunk_id in chunk_ids))
+        try:
+            cursor.execute(sql, params)
+        except Exception as exc:
+            if not _is_missing_vector_full_error(exc):
+                raise
+            cursor.execute(legacy_sql, params)
         rows = cursor.fetchall()
     found: dict[int, np.ndarray] = {}
+    resolved_dim = expected_dim
     for chunk_id, raw in rows:
         try:
-            found[int(chunk_id)] = parse_vector(raw, EMBEDDING_DIM)
+            parsed = parse_vector(raw, resolved_dim)
         except FitError as exc:
             raise RetrieveError(str(exc)) from exc
+        if resolved_dim is None:
+            resolved_dim = int(parsed.shape[0])
+        found[int(chunk_id)] = parsed
     missing = [int(chunk_id) for chunk_id in chunk_ids if int(chunk_id) not in found]
     if missing:
         raise RetrieveError(
-            "candidate chunks are missing vector_1500: "
+            "candidate chunks are missing full embeddings: "
             + ", ".join(str(chunk_id) for chunk_id in missing)
         )
     return found
@@ -370,27 +402,30 @@ def embed_and_project_question(
     encoder_file: Path,
     embed_fn=None,
 ) -> list[QuestionChunk]:
-    """Embed question chunks with local Qwen and project them to 256-d.
+    """Embed question chunks with the active provider and project them to 256-d.
 
-    Qwen is contacted only at ``http://127.0.0.1:11434``. Projection uses the
-    saved encoder for this corpus, the same 1500 → 1024 → 512 → 256 map that
-    wrote ``chunks.vector_256`` during fitting.
+    Projection uses the saved encoder for this corpus, matching the full
+    embedding dimension stored when that collection was trained.
     """
     if not chunks:
         raise RetrieveError("question produced no chunks")
     encoder_file = Path(encoder_file)
     if not encoder_file.is_file():
         raise RetrieveError(f"no encoder at {encoder_file}")
+    try:
+        expected_dim = encoder_input_dim(encoder_file)
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        raise RetrieveError(str(exc)) from exc
     embedder = embed_fn or embed_texts
     try:
         raw_vectors = embedder([chunk.body for chunk in chunks])
     except EmbeddingError as exc:
         raise RetrieveError(str(exc)) from exc
     matrix_1500 = np.asarray(raw_vectors, dtype=np.float64)
-    if matrix_1500.shape != (len(chunks), EMBEDDING_DIM):
+    if matrix_1500.shape != (len(chunks), expected_dim):
         raise RetrieveError(
-            f"Qwen returned shape {matrix_1500.shape}; "
-            f"expected ({len(chunks)}, {EMBEDDING_DIM})"
+            f"Embedding provider returned shape {matrix_1500.shape}; "
+            f"expected ({len(chunks)}, {expected_dim}) to match this collection's saved encoder"
         )
     try:
         matrix_256 = project_vectors(encoder_file, matrix_1500)
@@ -511,7 +546,10 @@ def retrieve(
             )
 
         candidate_ids = [chunk_id for chunk_id, _score in candidates]
-        vectors_1500 = load_chunk_vectors_1500(conn, candidate_ids)
+        question_dim = int(question_chunks[0].vector_1500.shape[0])
+        vectors_1500 = load_chunk_vectors_1500(
+            conn, candidate_ids, expected_dim=question_dim
+        )
         question_1500 = np.vstack([chunk.vector_1500 for chunk in question_chunks])
         scored: list[RetrievedChunk] = []
         similarity_256 = {chunk_id: score for chunk_id, score in candidates}
@@ -551,9 +589,15 @@ def retrieve(
 
 def result_to_dict(result: RetrieveResult) -> dict:
     """JSON-serialisable view of a retrieval result for the CLI."""
+    embedding_dim = (
+        int(result.question_chunks[0].vector_1500.shape[0])
+        if result.question_chunks
+        else EMBEDDING_DIM
+    )
     return {
         "corpus_id": result.corpus_id,
         "question": result.question,
+        "embedding_dim": embedding_dim,
         "question_chunk_count": len(result.question_chunks),
         "corpus_chunk_count": result.corpus_chunk_count,
         "candidate_count": result.candidate_count,

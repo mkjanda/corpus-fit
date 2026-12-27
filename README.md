@@ -11,18 +11,18 @@ The intended default collection is the 1911 Encyclopædia Britannica. That encod
 - Training page at `/`: upload documents or fetch/crawl webpages, train a collection, ask questions, and read a rewritten answer plus the retrieved passages
 - User collections from PDF, Word (`.docx`), Markdown, plain text, tab-delimited (`.tab`) files, and fetched/crawled webpages (Playwright headless Chromium DOM extraction with HTML fallback, same-domain BFS link crawling, and SSRF protection)
 - Incremental addition to a trained user collection fine-tunes that collection only
-- Two-stage retrieval: 256-dimensional manifold search followed by 1500-dimensional re-ranking
+- Two-stage retrieval: 256-dimensional manifold search followed by full-dimension re-ranking (`1024-d` with Voyage `voyage-4-large` by default, or `1500-d` with local Qwen)
 - On-screen developer log with selectable verbosity (`error`, `warn`, `info`, `debug`) and color-coded levels
 - Session identity via a long-lived httpOnly cookie
 - 20 questions per day per session
 - 50 pages of uploaded documents per collection, including documents already trained
 
-After retrieval, the ask path rewrites the answer with local Qwen chat when Ollama is reachable. The default chat model is `qwen3:14b` (`QWEN_CHAT_MODEL`). Embeddings still use `QWEN_EMBED_MODEL`, default `qwen3-embedding:latest`. The chat model is not used for embeddings. Retrieved passages stay available under the answer. If Ollama or the chat model is unavailable, the answer falls back to the re-ranked passages and says so. Britannica search, highlighted answer spans, and optional display name or PIN are not implemented on this branch.
+When `VOYAGE_API_KEY` is configured (in the environment or repo-root `.env.local`), CorpusFit embeds corpus chunks (`input_type="document"`) and search questions (`input_type="query"`) with Voyage AI's `voyage-4-large` model (`1024-d` by default, configurable via `VOYAGE_EMBED_MODEL` and `VOYAGE_OUTPUT_DIMENSION`). When `VOYAGE_API_KEY` is unset (or `CORPUSFIT_EMBED_PROVIDER=qwen`), embeddings use local Qwen (`QWEN_EMBED_MODEL`, default `qwen3-embedding:latest`, `1500-d`), with deterministic stub vectors if Ollama is down. After retrieval, the ask path still rewrites the answer with local Qwen chat (`QWEN_CHAT_MODEL`, default `qwen3:14b`) when Ollama is reachable. The chat model is not used for embeddings. Retrieved passages stay available under the answer. If Ollama or the chat model is unavailable, the answer falls back to the re-ranked passages and says so. Britannica search, highlighted answer spans, and optional display name or PIN are not implemented on this branch.
 
 ## Architecture
 
 ```
-documents → clean → chunk → embed (1500-d)
+documents → clean → chunk → embed (Voyage 1024-d / Qwen 1500-d)
                               ↓
                     train collection autoencoder
                               ↓
@@ -30,7 +30,7 @@ documents → clean → chunk → embed (1500-d)
                               ↓
 question → embed → project → 256-d nearest neighbors
                               ↓
-                    re-rank with 1500-d cosine
+                    re-rank with full-dimension cosine
                               ↓
                     top passages
                               ↓
@@ -38,9 +38,9 @@ question → embed → project → 256-d nearest neighbors
                     (fallback: show passages)
 ```
 
-The autoencoder is a small feed-forward network (1500 → 1024 → 512 → 256) trained with reconstruction loss on the collection’s own embeddings. The non-linear bottleneck preserves nearest-neighbor structure more faithfully than a linear projection of the same rank for many document sets. The encoder is retained; the decoder is discarded after training. Every user collection receives its own encoder trained only on its embeddings.
+The autoencoder is a small feed-forward bottleneck network (`1024 → 768 → 512 → 256` for default Voyage `1024-d` embeddings, `2048 → 1024 → 512 → 256` for `2048-d`, or `1500 → 1024 → 512 → 256` for local Qwen `1500-d`) trained with reconstruction loss on the collection’s own embeddings. The non-linear bottleneck preserves nearest-neighbor structure more faithfully than a linear projection of the same rank for many document sets. The encoder is retained; the decoder is discarded after training. Every user collection receives its own encoder trained only on its embeddings, and saved `.npz` encoders record their input width automatically.
 
-Reduced vectors and original embeddings are both stored. At query time the 256-d index supplies candidates; the original 1500-d vectors re-rank them.
+Reduced vectors (`chunks.vector_256`) and original full embeddings (`chunks.vector_full` for Voyage / non-1500-d widths, `chunks.vector_1500` for 1500-d Qwen) are both stored. At query time the 256-d index supplies candidates; the original full-dimension vectors re-rank them.
 
 ## Training page
 
@@ -68,8 +68,9 @@ The interface includes a developer log that records uploads, webpage crawls (eng
 
 - Next.js (React) frontend and API routes
 - Python service for page counts, ingest, training, projection, and retrieval. Linux `pip install torch` installs a CUDA-capable wheel. Windows `pip install torch` installs a CPU-only wheel, so a Windows NVIDIA GPU needs the CUDA Torch index. A usable CUDA GPU is used for autoencoder training, projection, and retrieval matrix work; otherwise those steps stay on CPU
-- MariaDB for corpus, document, and chunk rows, including 1500-d and 256-d vectors
-- Local Qwen at `http://127.0.0.1:11434`: embeddings with `QWEN_EMBED_MODEL` (default `qwen3-embedding:latest`) and answer rewrite with `QWEN_CHAT_MODEL` (default `qwen3:14b`). Chat and embeddings stay on that local Ollama host and port. If embeddings are unreachable, the web train and ask paths use deterministic stub vectors and say so. If chat is unreachable, ask falls back to the retrieved passages
+- MariaDB for corpus, document, and chunk rows, including full-dimension embeddings (`chunks.vector_full` / `chunks.vector_1500`) and `256-d` manifold vectors (`chunks.vector_256`)
+- Voyage AI (`https://api.voyageai.com/v1/embeddings`) when `VOYAGE_API_KEY` is configured: defaults to `voyage-4-large` (`1024-d`, Matryoshka `256`/`512`/`1024`/`2048`), sending `input_type="document"` for corpus chunks and `input_type="query"` for questions, with token- and item-bounded batching plus retry/backoff on HTTP 429/5xx
+- Local Qwen at `http://127.0.0.1:11434`: answer rewrite with `QWEN_CHAT_MODEL` (default `qwen3:14b`) and fallback embeddings with `QWEN_EMBED_MODEL` (default `qwen3-embedding:latest`, `1500-d`) when Voyage is not configured. Chat and local Qwen embeddings stay on that local Ollama host and port. If neither Voyage nor local Qwen is available, the web train and ask paths use deterministic stub vectors and say so. If chat is unreachable, ask falls back to the retrieved passages
 
 ## Identity and limits
 
@@ -90,17 +91,25 @@ Copy `.env.example` to `.env.local` and fill in local values. Do not commit secr
 - `PYTHON_SERVICE_TIMEOUT_MS`: Next.js `undici` headers/body timeout in milliseconds for Python service requests, default `0` (unlimited so long-running embedding and training streams do not hit Node's 5-minute `UND_ERR_BODY_TIMEOUT`)
 - `CORPUSFIT_STREAM_HEARTBEAT_SECONDS`: interval in seconds between NDJSON keep-alive heartbeats emitted by `/collections/build` and `/collections/increment` while embedding or training runs silently, default `15` (`0` disables)
 - `CORPUSFIT_DOCUMENT_MARKDOWN_MAX_BYTES`: max UTF-8 byte length stored in `documents.markdown` before truncating cleanly to a bounded preview (default `4194304` / 4 MiB, hard-capped at 15 MiB to stay under MariaDB's 16 MiB `MEDIUMTEXT` and default `max_allowed_packet` limits; every chunk is still stored in full in `chunks.body`)
-- `EMBEDDING_API_URL` and `EMBEDDING_API_KEY`: unused until a third-party embedding client is added
+- `CORPUSFIT_EMBED_PROVIDER`: embedding provider override (`auto` default, `voyage`, `qwen`, or `stub`). In `auto` mode, setting `VOYAGE_API_KEY` selects Voyage AI automatically
+- `VOYAGE_API_KEY`: Voyage AI API key (sent only as `Authorization: Bearer <key>` to `https://api.voyageai.com/v1/embeddings`; never logged or returned by `/health`)
+- `VOYAGE_PROJECT_ID` and `VOYAGE_PROJECT_NAME`: optional Voyage project metadata displayed in `/health` and UI tooltips/logs (Voyage scopes API keys to projects server-side and does not use project HTTP headers)
+- `VOYAGE_EMBED_MODEL`: Voyage embedding model, default `voyage-4-large`
+- `VOYAGE_OUTPUT_DIMENSION`: output dimension for Matryoshka Voyage models (`256`, `512`, `1024` default, or `2048`)
+- `VOYAGE_EMBED_BATCH_SIZE`: max chunks per Voyage `/v1/embeddings` request, default `128` (capped at Voyage's `1000`-item and per-model token limits: `120K` tokens for `voyage-4-large`)
+- `VOYAGE_EMBED_TIMEOUT_SECONDS`: per-request Voyage HTTP timeout in seconds, default `120` (`0` disables)
+- `VOYAGE_EMBED_MAX_RETRIES`: max retries with exponential backoff / `Retry-After` on HTTP 429 or transient 5xx/network errors, default `6`
+- `EMBEDDING_API_URL` and `EMBEDDING_API_KEY`: unused legacy placeholders
 - `LLM_API_URL` and `LLM_API_KEY`: unused; the rewrite uses local Ollama instead of a third-party language-model API
-- `QWEN_EMBED_MODEL`: local embedding model, default `qwen3-embedding:latest`
+- `QWEN_EMBED_MODEL`: local fallback embedding model, default `qwen3-embedding:latest`
 - `QWEN_CHAT_MODEL`: local chat model for the answer rewrite, default `qwen3:14b`
 - `QWEN_EMBED_TIMEOUT_SECONDS`: per-batch Ollama embedding request timeout in seconds, default `600` (`0` disables)
 - `QWEN_EMBED_BATCH_SIZE`: chunks sent per Ollama `/v1/embeddings` request, default `8` (`1` for strict single-chunk requests)
 - `QWEN_CHAT_TIMEOUT_SECONDS`: Ollama chat rewrite request timeout in seconds, default `600` (`0` disables)
 
-The Python service also reads `DATABASE_URL`, `QWEN_EMBED_MODEL`, `QWEN_CHAT_MODEL`, `QWEN_EMBED_TIMEOUT_SECONDS`, `QWEN_EMBED_BATCH_SIZE`, `QWEN_CHAT_TIMEOUT_SECONDS`, `CORPUSFIT_STREAM_HEARTBEAT_SECONDS`, and `CORPUSFIT_DOCUMENT_MARKDOWN_MAX_BYTES` from the process environment, then from repo-root `.env.local`, then from `.env`. A process environment value wins over the file. If neither the environment nor the files set a Qwen model key, the defaults remain `qwen3-embedding:latest` and `qwen3:14b`. Put those keys in `.env.local` on a Linux deployment and restart the Python service. Local Qwen is expected at `http://127.0.0.1:11434` and does not use those API key fields. CorpusFit refuses to send embedding or chat data to a non-local host, and it refuses any Qwen URL whose port is not 11434.
+The Python service reads these settings from the process environment, then from repo-root `.env.local`, then from `.env`. A process environment value wins over the file. Local Qwen stays on `http://127.0.0.1:11434` (CorpusFit refuses any non-local host or non-11434 port for Qwen). Voyage requests go only to `https://api.voyageai.com/v1/embeddings`.
 
-Apply `db_schema/schema.sql` to MariaDB 11.7 or later when a database is available. That schema includes `documents.page_count`, which incremental training uses for the combined 50-page limit.
+Apply `db_schema/schema.sql` to MariaDB 11.7 or later when initializing a fresh database. Existing databases created from an earlier schema are migrated automatically on first ingest via `ALTER TABLE documents ADD COLUMN IF NOT EXISTS page_count ...` and `ALTER TABLE chunks ADD COLUMN IF NOT EXISTS vector_full MEDIUMBLOB` (instant metadata-only DDL in MariaDB InnoDB), or you can run `ALTER TABLE chunks ADD COLUMN IF NOT EXISTS vector_full MEDIUMBLOB;` manually.
 
 Next.js (from the repository root):
 

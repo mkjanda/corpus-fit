@@ -47,7 +47,18 @@ type Health = {
   python: {
     reachable: boolean;
     detail: string;
+    embeddingDim: number;
+    embeddingProvider: "voyage" | "qwen" | "stub";
+    embeddingModel: string;
+    voyage: {
+      configured: boolean;
+      model: string;
+      outputDimension: number | null;
+      projectName: string | null;
+      projectId: string | null;
+    };
     qwenReachable: boolean;
+    qwenChatModel: string | null;
     database: { reachable: boolean; detail: string };
   };
   database: { reachable: boolean; detail: string };
@@ -164,6 +175,7 @@ export default function HomePage() {
   const [asking, setAsking] = useState(false);
   const [answer, setAnswer] = useState("");
   const [hits, setHits] = useState<Hit[]>([]);
+  const [hitEmbeddingDim, setHitEmbeddingDim] = useState<number | null>(null);
   const [askError, setAskError] = useState("");
   const [trainError, setTrainError] = useState("");
   const [fileError, setFileError] = useState("");
@@ -220,13 +232,33 @@ export default function HomePage() {
             ? "Python service is reachable."
             : `Python service is not reachable (${data.python.detail}).`,
         );
-        append(
-          data.python.qwenReachable ? "info" : "warn",
-          "health",
-          data.python.qwenReachable
-            ? "Local Qwen is reachable."
-            : "Local Qwen is not reachable; stub embeddings will be used if you train.",
-        );
+        if (data.python.reachable && data.python.embeddingProvider === "voyage") {
+          const projectParts = [
+            data.python.voyage.projectName,
+            data.python.voyage.projectId ? `(${data.python.voyage.projectId})` : null,
+          ].filter(Boolean);
+          const projectLabel = projectParts.length > 0 ? ` · project ${projectParts.join(" ")}` : "";
+          append(
+            "info",
+            "health",
+            `Voyage AI embeddings active: ${data.python.embeddingModel} (${data.python.embeddingDim}-d${projectLabel}).`,
+          );
+          append(
+            data.python.qwenReachable ? "info" : "warn",
+            "health",
+            data.python.qwenReachable
+              ? `Local Qwen chat is reachable (${data.python.qwenChatModel || "qwen3:14b"}).`
+              : "Local Qwen chat is not reachable; retrieval still uses Voyage embeddings and answers will show retrieved passages.",
+          );
+        } else {
+          append(
+            data.python.qwenReachable ? "info" : "warn",
+            "health",
+            data.python.qwenReachable
+              ? "Local Qwen is reachable."
+              : "Local Qwen is not reachable; stub embeddings will be used if you train.",
+          );
+        }
         append(
           data.database.reachable ? "info" : "error",
           "health",
@@ -240,7 +272,18 @@ export default function HomePage() {
           python: {
             reachable: false,
             detail: "health check failed",
+            embeddingDim: 1500,
+            embeddingProvider: "stub",
+            embeddingModel: "stub",
+            voyage: {
+              configured: false,
+              model: "voyage-4-large",
+              outputDimension: 1024,
+              projectName: null,
+              projectId: null,
+            },
             qwenReachable: false,
+            qwenChatModel: null,
             database: { reachable: false, detail: "health check failed" },
           },
           database: { reachable: false, detail: "health check failed" },
@@ -894,16 +937,21 @@ export default function HomePage() {
       setAnswer(payload.answer || "");
       setHits(payload.hits || []);
       const retrieval = payload.retrieval || {};
+      const retrievedDim =
+        typeof retrieval.embeddingDim === "number" && retrieval.embeddingDim > 0
+          ? retrieval.embeddingDim
+          : activeEmbedDim;
+      setHitEmbeddingDim(retrievedDim);
       append(
         "info",
         "retrieve",
-        `Nearest-neighbor 256-d filter: ${retrieval.candidates ?? "?"} of ${retrieval.corpusChunks ?? "?"} corpus chunks, kept ${retrieval.kept ?? "?"}, stub=${Boolean(retrieval.stubEmbeddings)} in ${Math.round(performance.now() - started)} ms.`,
+        `Nearest-neighbor 256-d filter: ${retrieval.candidates ?? "?"} of ${retrieval.corpusChunks ?? "?"} corpus chunks, kept ${retrieval.kept ?? "?"}, provider=${retrieval.embeddingProvider || (retrieval.stubEmbeddings ? "stub" : "qwen")} (${retrievedDim}-d), stub=${Boolean(retrieval.stubEmbeddings)} in ${Math.round(performance.now() - started)} ms.`,
       );
       for (const hit of payload.hits || []) {
         append(
           "info",
           "retrieve",
-          `chunk ${hit.chunk_id}: nearest-neighbor 256-d ${Number(hit.similarity_256).toFixed(3)} · 1500-d ${Number(hit.similarity_1500).toFixed(3)}.`,
+          `chunk ${hit.chunk_id}: nearest-neighbor 256-d ${Number(hit.similarity_256).toFixed(3)} · ${retrievedDim}-d ${Number(hit.similarity_1500).toFixed(3)}.`,
         );
       }
       append(
@@ -924,10 +972,25 @@ export default function HomePage() {
     }
   }
 
+  const voyageActive = Boolean(
+    health?.python.reachable && health.python.embeddingProvider === "voyage",
+  );
+  const activeEmbedDim = health?.python.reachable ? health.python.embeddingDim : 1500;
+  const displayedHitDim = hitEmbeddingDim ?? activeEmbedDim;
+  const voyageProjectLabel = [
+    health?.python.voyage.projectName,
+    health?.python.voyage.projectId ? `(${health.python.voyage.projectId})` : null,
+  ]
+    .filter(Boolean)
+    .join(" ");
   const qwenStatusText = health
-    ? health.python.qwenReachable
-      ? "reachable"
-      : "stub fallback"
+    ? voyageActive
+      ? health.python.qwenReachable
+        ? "chat ok"
+        : "passages only"
+      : health.python.qwenReachable
+        ? "reachable"
+        : "stub fallback"
     : "checking…";
 
   return (
@@ -937,7 +1000,7 @@ export default function HomePage() {
           <div className="brand-block">
             <h1>CorpusFit</h1>
             <p className="brand-tagline">
-              Collection-specific autoencoder QA · 256-d manifold + 1500-d re-rank
+              Collection-specific autoencoder QA · 256-d manifold + {activeEmbedDim}-d re-rank
             </p>
           </div>
           <section className="status-bar" aria-label="Service status">
@@ -963,13 +1026,33 @@ export default function HomePage() {
               </span>
             </span>
 
+            {voyageActive && health ? (
+              <span
+                className="status-pill"
+                title={
+                  `Voyage AI embeddings: ${health.python.embeddingModel} (${health.python.embeddingDim}-d)` +
+                  (voyageProjectLabel ? ` · project ${voyageProjectLabel}` : "")
+                }
+              >
+                <span className="status-dot ok" aria-hidden="true" />
+                <strong>Voyage</strong>
+                <span>
+                  {health.python.embeddingModel} · {health.python.embeddingDim}d
+                </span>
+              </span>
+            ) : null}
+
             <span
               className="status-pill"
               title={
                 health
-                  ? health.python.qwenReachable
-                    ? "Local Qwen is reachable"
-                    : "Local Qwen not reachable · stub embeddings"
+                  ? voyageActive
+                    ? health.python.qwenReachable
+                      ? `Local Qwen chat is reachable (${health.python.qwenChatModel || "qwen3:14b"})`
+                      : "Local Qwen chat not reachable · Voyage retrieval stays active, answers show retrieved passages"
+                    : health.python.qwenReachable
+                      ? "Local Qwen is reachable"
+                      : "Local Qwen not reachable · stub embeddings"
                   : "Checking local Qwen"
               }
             >
@@ -1023,7 +1106,7 @@ export default function HomePage() {
           <p className="mobile-lede">
             Upload a private document set, train a collection-specific autoencoder, then ask
             questions against those pages. Retrieval searches a 256-d manifold and re-ranks with
-            the original 1500-d embeddings.
+            the original {activeEmbedDim}-d embeddings.
           </p>
 
           <div className="workspace">
@@ -1305,13 +1388,18 @@ export default function HomePage() {
                   </div>
                   <span className="panel-meta">
                     {questionsLeft} of {QUESTION_DAILY_LIMIT} left ·{" "}
-                    {health && !health.python.qwenReachable ? "stub passages" : "Qwen rewrite"}
+                    {health && !health.python.qwenReachable
+                      ? voyageActive
+                        ? "passages only"
+                        : "stub passages"
+                      : "Qwen rewrite"}
                   </span>
                 </div>
                 {health && !health.python.qwenReachable ? (
                   <p className="hint">
-                    Local Qwen is down; retrieval uses stub embeddings and falls back to retrieved
-                    passages.
+                    {voyageActive
+                      ? `Local Qwen chat is down; retrieval uses Voyage (${health.python.embeddingModel}) embeddings and falls back to retrieved passages.`
+                      : "Local Qwen is down; retrieval uses stub embeddings and falls back to retrieved passages."}
                   </p>
                 ) : null}
                 <form className="ask-form" onSubmit={onAsk}>
@@ -1377,7 +1465,9 @@ export default function HomePage() {
                             <li key={hit.chunk_id}>
                               <div className="hit-scores">
                                 <span>#{idx + 1}</span>
-                                <span>1500-d {hit.similarity_1500.toFixed(3)}</span>
+                                <span>
+                                  {displayedHitDim}-d {hit.similarity_1500.toFixed(3)}
+                                </span>
                                 <span>256-d {hit.similarity_256.toFixed(3)}</span>
                               </div>
                               <p>{hit.body}</p>

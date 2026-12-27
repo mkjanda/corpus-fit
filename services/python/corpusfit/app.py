@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -28,7 +29,7 @@ from corpusfit.crawl import (
     crawl_site,
 )
 from corpusfit.device import selected_device_info
-from corpusfit.embed import embed_texts
+from corpusfit.embed import active_embedding_info, embed_texts
 from corpusfit.envfile import env_setting
 from corpusfit.fit import FitError
 from corpusfit.ingest import IngestError, connect
@@ -41,7 +42,7 @@ from corpusfit.pipeline import (
 )
 from corpusfit.project import encoder_path, project_vectors
 from corpusfit.qwen_chat import chat_model
-from corpusfit.qwen_embed import qwen_reachable
+from corpusfit.qwen_embed import EmbeddingError, qwen_reachable
 from corpusfit.retrieve import RetrieveError
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -106,6 +107,7 @@ def _stream_ndjson_events(
 
 class EmbedRequest(BaseModel):
     texts: list[str] = Field(min_length=1)
+    input_type: Literal["document", "query"] | None = "document"
 
 
 class TrainRequest(BaseModel):
@@ -136,10 +138,10 @@ class CrawlRequest(BaseModel):
 
 def _as_matrix(vectors: list[list[float]]) -> np.ndarray:
     matrix = np.asarray(vectors, dtype=np.float64)
-    if matrix.ndim != 2 or matrix.shape[1] != EMBEDDING_DIM:
+    if matrix.ndim != 2 or matrix.shape[0] < 1 or matrix.shape[1] < 1:
         raise HTTPException(
             status_code=400,
-            detail=f"vectors must have shape (N, {EMBEDDING_DIM})",
+            detail="vectors must be a non-empty 2D matrix of floats",
         )
     return matrix
 
@@ -194,12 +196,17 @@ async def _save_uploads(files: list[UploadFile], directory: Path) -> list[Path]:
 @app.get("/health")
 def health() -> dict:
     database = _database_status()
+    qwen_up = qwen_reachable()
+    embed_info = active_embedding_info(qwen_is_reachable=qwen_up)
     return {
         "ok": True,
-        "embedding_dim": EMBEDDING_DIM,
+        "embedding_dim": embed_info["dim"],
+        "embedding_provider": embed_info["provider"],
+        "embedding_model": embed_info["model"],
+        "voyage": embed_info["voyage"],
         "manifold_dim": MANIFOLD_DIM,
         "encoder_dir": str(ENCODER_DIR),
-        "qwen_reachable": qwen_reachable(),
+        "qwen_reachable": qwen_up,
         "qwen_chat_model": chat_model(),
         "database": database,
         "compute": selected_device_info(),
@@ -209,11 +216,13 @@ def health() -> dict:
 @app.post("/embed")
 def embed(payload: EmbedRequest) -> dict:
     try:
-        matrix, stub = embed_texts(payload.texts)
+        matrix, stub = embed_texts(payload.texts, input_type=payload.input_type)
+    except EmbeddingError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=501, detail=str(exc)) from exc
     return {
-        "dim": EMBEDDING_DIM,
+        "dim": int(matrix.shape[1]),
         "stub": stub,
         "vectors": matrix.tolist(),
     }
@@ -221,21 +230,22 @@ def embed(payload: EmbedRequest) -> dict:
 
 @app.post("/train")
 def train(payload: TrainRequest) -> dict:
-    """Fit a collection autoencoder on the supplied 1500-d vectors.
+    """Fit a collection autoencoder on the supplied full-dimension vectors.
 
     Training uses reconstruction loss. After the loss is recorded the decoder
     is discarded and only the encoder is written to disk, matching the README.
     This HTTP path does not touch MariaDB; ``python -m corpusfit.fit`` reads
-    ``chunks.vector_1500`` and writes ``chunks.vector_256``.
+    stored chunk embeddings and writes ``chunks.vector_256``.
     """
     matrix = _as_matrix(payload.vectors)
-    model = Autoencoder()
+    model = Autoencoder(input_dim=int(matrix.shape[1]))
     loss = model.train(matrix)
     model.discard_decoder()
     path = encoder_path(ENCODER_DIR, payload.collection_id)
     model.save_encoder(path)
     return {
         "collection_id": payload.collection_id,
+        "embedding_dim": model.input_dim,
         "reconstruction_loss": loss,
         "encoder_saved": True,
         "manifold_dim": MANIFOLD_DIM,
@@ -244,13 +254,15 @@ def train(payload: TrainRequest) -> dict:
 
 @app.post("/project")
 def project(payload: ProjectRequest) -> dict:
-    """Project 1500-d vectors through a previously saved collection encoder."""
+    """Project full-dimension vectors through a previously saved collection encoder."""
     matrix = _as_matrix(payload.vectors)
     path = encoder_path(ENCODER_DIR, payload.collection_id)
     try:
         projected = project_vectors(path, matrix)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return {
         "collection_id": payload.collection_id,
         "dim": MANIFOLD_DIM,
@@ -347,10 +359,13 @@ async def collections_build(
                     "page_count": result.page_count,
                     "reconstruction_loss": result.reconstruction_loss,
                     "stub_embeddings": result.stub_embeddings,
+                    "embedding_provider": result.embedding_provider,
+                    "embedding_model": result.embedding_model,
+                    "embedding_dim": result.embedding_dim,
                     "elapsed_ms": result.elapsed_ms,
                 }
             )
-        except (PageLimitError, IngestError, FitError, RetrieveError) as exc:
+        except (PageLimitError, IngestError, EmbeddingError, FitError, RetrieveError) as exc:
             events.put(
                 {
                     "type": "error",
@@ -431,10 +446,13 @@ async def collections_increment(
                     "page_count": result.page_count,
                     "reconstruction_loss": result.reconstruction_loss,
                     "stub_embeddings": result.stub_embeddings,
+                    "embedding_provider": result.embedding_provider,
+                    "embedding_model": result.embedding_model,
+                    "embedding_dim": result.embedding_dim,
                     "elapsed_ms": result.elapsed_ms,
                 }
             )
-        except (PageLimitError, IngestError, FitError, RetrieveError) as exc:
+        except (PageLimitError, IngestError, EmbeddingError, FitError, RetrieveError) as exc:
             events.put(
                 {
                     "type": "error",
