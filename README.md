@@ -46,7 +46,7 @@ Reduced vectors and original embeddings are both stored. At query time the 256-d
 
 The home page is the training and question interface. It shows live status for the Python service, local Qwen, MariaDB, and the daily question count. On laptop and desktop widths (960px and wider), upload and training sit in the left column and asking and answers sit in the right column. On narrower phone screens, those sections stay in a single-column stack.
 
-Upload PDF, Word, Markdown, or text files with the file button or drag-and-drop area, remove files that are not yet trained, then train. Progress messages stream while the run converts, embeds, trains, and projects. After a successful train, ask questions against that collection. The answer panel shows the local Qwen rewrite when chat is available, and it still lists the retrieved passages.
+Upload PDF, Word, Markdown, or text files with the file button or drag-and-drop area, remove files that are not yet trained, then train. Progress messages stream while the run converts, embeds, trains, and projects. After a successful train, ask questions against that collection. The answer panel shows the local Qwen rewrite when chat is available and lists the retrieved passages inside a bounded scrollable container so long answers stay readable without pushing the developer log out of view.
 
 PDF page counts are read from the file. Word, Markdown, and plain text do not carry a reliable printed page count, so those files are estimated at 3,000 characters per page. The page and the train endpoints both enforce a 50-page collection limit. That limit covers the whole collection, including documents that were already trained.
 
@@ -62,7 +62,7 @@ Incremental training continues from the saved autoencoder weights for that corpu
 
 ## Developer log
 
-The interface includes a developer log that records uploads, removals, page-limit checks, training progress, incremental training, retrieval steps, question counts, timings, and errors. Training records the reconstruction loss from comparing the forward-pass input matrix with the decoder reconstruction. A question records the nearest-neighbor 256-d candidate count and each kept hit's 256-d and 1500-d scores. The log stays in a reserved band at the bottom of the viewport. The page scrolls above that band, and the end of the page has extra space so controls and the last cited passage can sit fully above the log. Verbosity is selectable (`error`, `warn`, `info`, `debug`). Choosing a level shows that level and every stricter one. Entries are color-coded by level. The log can be cleared.
+The interface includes a developer log that records uploads, removals, page-limit checks, training progress, incremental training, retrieval steps, question counts, timings, and errors. Training records the reconstruction loss from comparing the forward-pass input matrix with the decoder reconstruction. A question records the nearest-neighbor 256-d candidate count and each kept hit's 256-d and 1500-d scores. The log stays in a reserved band at the bottom of the viewport, sized taller on laptop and desktop widths (960px and wider) so more entries stay visible at once. The page scrolls above that band, while long answers and cited passages scroll inside the answer panel itself. Verbosity is selectable (`error`, `warn`, `info`, `debug`). Choosing a level shows that level and every stricter one. Entries are color-coded by level. The log can be cleared.
 
 ## Stack
 

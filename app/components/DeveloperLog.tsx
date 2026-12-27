@@ -18,7 +18,8 @@ function fitLogToCompleteEntries(node: HTMLDivElement) {
   const visiblePart = clippedTop.getBoundingClientRect().bottom - box.top;
   const nextHeight = node.clientHeight - visiblePart;
   const lastHeight = entries.at(-1)?.getBoundingClientRect().height ?? 0;
-  if (nextHeight >= Math.max(48, lastHeight)) {
+  const minHeight = parseFloat(getComputedStyle(node).minHeight) || 0;
+  if (nextHeight >= Math.max(48, lastHeight, minHeight)) {
     node.style.height = `${nextHeight}px`;
     node.scrollTop = node.scrollHeight;
   }
@@ -56,7 +57,11 @@ export default function DeveloperLog({
       fit();
     });
     observer.observe(node);
-    return () => observer.disconnect();
+    window.addEventListener("resize", fit);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", fit);
+    };
   }, [visible.length, verbosity]);
 
   return (

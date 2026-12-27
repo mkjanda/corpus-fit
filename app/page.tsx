@@ -666,8 +666,9 @@ export default function HomePage() {
 
   return (
     <div className="app-shell">
-    <main>
-      <header className="hero">
+      <div className="main-scroll">
+        <main>
+          <header className="hero">
         <p className="eyebrow">Document question answering</p>
         <h1>CorpusFit</h1>
         <p className="lede">
@@ -913,29 +914,43 @@ export default function HomePage() {
             ) : null}
           </section>
 
-          {answer ? (
-            <section className="panel" aria-labelledby="answer-heading">
+          <section className="panel answer-panel" aria-labelledby="answer-heading">
+            <div className="answer-header">
               <h2 id="answer-heading">Answer</h2>
-              <p className="answer">{answer}</p>
-              {hits.length > 0 ? (
-                <ol className="hits">
-                  {hits.map((hit) => (
-                    <li key={hit.chunk_id}>
-                      <span>
-                        1500-d {hit.similarity_1500.toFixed(3)} · 256-d {hit.similarity_256.toFixed(3)}
-                      </span>
-                      <p>{hit.body}</p>
-                    </li>
-                  ))}
-                </ol>
+              {answer && hits.length > 0 ? (
+                <span className="answer-meta">
+                  {hits.length} cited {hits.length === 1 ? "passage" : "passages"}
+                </span>
               ) : null}
-            </section>
-          ) : (
-            <section className="panel">
-              <h2>Answer</h2>
-              <p className="empty">Ask a question after training to see the rewritten answer and retrieved passages here.</p>
-            </section>
-          )}
+            </div>
+            {answer ? (
+              <div
+                className="answer-scroll"
+                tabIndex={0}
+                aria-label="Answer and cited passages"
+              >
+                <p className="answer">{answer}</p>
+                {hits.length > 0 ? (
+                  <ol className="hits">
+                    {hits.map((hit) => (
+                      <li key={hit.chunk_id}>
+                        <span>
+                          1500-d {hit.similarity_1500.toFixed(3)} · 256-d{" "}
+                          {hit.similarity_256.toFixed(3)}
+                        </span>
+                        <p>{hit.body}</p>
+                      </li>
+                    ))}
+                  </ol>
+                ) : null}
+              </div>
+            ) : (
+              <p className="empty">
+                Ask a question after training to see the rewritten answer and retrieved passages
+                here.
+              </p>
+            )}
+          </section>
         </div>
       </div>
 
@@ -945,17 +960,20 @@ export default function HomePage() {
         account.
       </footer>
       <div className="page-scroll-end" aria-hidden="true" />
-    </main>
+        </main>
+      </div>
       <div className="log-dock">
-        <DeveloperLog
-          entries={log}
-          verbosity={verbosity}
-          onVerbosityChange={(level) => {
-            setVerbosity(level);
-            append("debug", "log", `Verbosity set to ${level}.`);
-          }}
-          onClear={() => setLog([])}
-        />
+        <div className="log-dock-inner">
+          <DeveloperLog
+            entries={log}
+            verbosity={verbosity}
+            onVerbosityChange={(level) => {
+              setVerbosity(level);
+              append("debug", "log", `Verbosity set to ${level}.`);
+            }}
+            onClear={() => setLog([])}
+          />
+        </div>
       </div>
     </div>
   );
