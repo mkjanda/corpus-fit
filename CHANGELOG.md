@@ -4,6 +4,11 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Larger developer log and scrollable answer panel
+
+- On laptop and desktop widths (`960px` and wider), the bottom developer log dock is taller (`clamp(11rem, 25dvh, 17rem)`, `min-height: 6.5rem`) and aligns with the `1280px` workspace width so more log entries stay visible at once.
+- The answer section now keeps its heading and cited-passage count pinned while scrolling long rewritten answers and cited fragments inside a bounded `.answer-scroll` container (`clamp(15rem, 34dvh, 25rem)` at `960px+`, `clamp(15rem, 38dvh, 24rem)` at `701px–959px`, and `clamp(14rem, 40dvh, 22rem)` at `<= 700px`), preventing long responses from expanding the page or crowding the developer log.
+
 ### Qwen model keys from `.env.local`
 
 - When `QWEN_CHAT_MODEL` or `QWEN_EMBED_MODEL` is unset in the process environment, the Python service reads them from repo-root `.env.local`, then `.env`.
