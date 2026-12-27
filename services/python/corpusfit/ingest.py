@@ -9,7 +9,10 @@ Word, PDF, text, and .tab files are converted to Markdown before chunking.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable
+from itertools import islice
 import json
+import logging
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,7 +23,7 @@ from corpusfit.chunk import (
     DEFAULT_MAX_TOKENS,
     DEFAULT_OVERLAP_RATIO,
     MarkdownChunk,
-    chunk_markdown,
+    iter_chunks,
     normalize_document_type,
 )
 from corpusfit.envfile import env_setting
@@ -31,11 +34,19 @@ from corpusfit.qwen_embed import (
     qwen_reachable,
 )
 
+logger = logging.getLogger(__name__)
+
 _SERVICE_ROOT = Path(__file__).resolve().parents[1]
 _MARKDOWN_SUFFIXES = {".md", ".markdown", ".txt", ".text", ".tab"}
+_TEXT_CONVERT_SUFFIXES = {".txt", ".text", ".tab"}
 _CONVERT_SUFFIXES = {".docx", ".pdf", ".txt", ".text", ".md", ".tab"}
 _DEFAULT_DATABASE_URL = "mysql://corpusfit:password@127.0.0.1:3306/corpus_fit"
 _ALLOWED_DB_HOSTS = {"127.0.0.1", "localhost"}
+
+# MariaDB MEDIUMTEXT caps at 16 MiB - 1 and default max_allowed_packet is 16 MiB.
+# Keep documents.markdown safely below both while full text lives in chunks.body.
+DEFAULT_DOCUMENT_MARKDOWN_MAX_BYTES = 4 * 1024 * 1024
+HARD_DOCUMENT_MARKDOWN_MAX_BYTES = 15 * 1024 * 1024
 
 
 class IngestError(RuntimeError):
@@ -48,20 +59,78 @@ class IngestResult:
     document_id: int
     filename: str
     chunk_count: int
+    markdown_truncated: bool = False
+
+
+def document_markdown_max_bytes() -> int:
+    """Return max UTF-8 byte length stored in ``documents.markdown``."""
+    raw = env_setting(
+        "CORPUSFIT_DOCUMENT_MARKDOWN_MAX_BYTES",
+        str(DEFAULT_DOCUMENT_MARKDOWN_MAX_BYTES),
+    ).strip()
+    if not raw:
+        return DEFAULT_DOCUMENT_MARKDOWN_MAX_BYTES
+    try:
+        parsed = int(raw)
+    except ValueError:
+        return DEFAULT_DOCUMENT_MARKDOWN_MAX_BYTES
+    if parsed <= 0:
+        return DEFAULT_DOCUMENT_MARKDOWN_MAX_BYTES
+    return min(parsed, HARD_DOCUMENT_MARKDOWN_MAX_BYTES)
+
+
+def truncate_markdown_for_storage(
+    markdown: str,
+    max_bytes: int | None = None,
+) -> tuple[str, bool]:
+    """Return ``(stored_markdown, was_truncated)`` bounded to ``max_bytes`` UTF-8 bytes.
+
+    Avoids encoding the full string when it is clearly larger than ``max_bytes``
+    and truncates cleanly on a UTF-8 character/line boundary with a notice that
+    the full document is stored across ``chunks``.
+    """
+    limit = (
+        document_markdown_max_bytes()
+        if max_bytes is None
+        else max(1, min(int(max_bytes), HARD_DOCUMENT_MARKDOWN_MAX_BYTES))
+    )
+    if len(markdown) <= limit // 4:
+        return markdown, False
+    if len(markdown) <= limit and len(markdown.encode("utf-8")) <= limit:
+        return markdown, False
+
+    marker = (
+        "\n\n[Truncated for documents.markdown storage; "
+        f"full document ({len(markdown):,} characters) is stored across chunks.]\n"
+    )
+    marker_bytes = marker.encode("utf-8")
+    if limit <= len(marker_bytes):
+        clipped = markdown[:limit].encode("utf-8")[:limit].decode("utf-8", errors="ignore")
+        return clipped, True
+
+    budget = limit - len(marker_bytes)
+    prefix = markdown[:budget].encode("utf-8")[:budget].decode("utf-8", errors="ignore")
+    last_newline = prefix.rfind("\n")
+    if last_newline >= len(prefix) // 2:
+        prefix = prefix[:last_newline]
+    prefix = prefix.rstrip()
+    return prefix + marker, True
 
 
 def load_cleaned_markdown(path: str | Path) -> tuple[str, str]:
-    """Return ``(filename, cleaned_markdown)`` for a local file."""
+    """Return ``(filename, cleaned_markdown)`` for a local file in a single read."""
     source = Path(path)
     if not source.is_file():
         raise IngestError(f"file not found: {source}")
     suffix = source.suffix.lower()
     filename = source.name
+    if suffix in _TEXT_CONVERT_SUFFIXES:
+        convert_file = _convert_file()
+        if convert_file is not None:
+            return filename, _normalize_newlines(convert_file(source))
+        return filename, _normalize_newlines(_read_text(source))
     if suffix in _MARKDOWN_SUFFIXES and suffix not in {".docx", ".pdf"}:
-        markdown = _normalize_newlines(_read_text(source))
-        if suffix in {".txt", ".text", ".tab"}:
-            markdown = _maybe_convert(source, markdown)
-        return filename, markdown
+        return filename, _normalize_newlines(_read_text(source))
     if suffix in _CONVERT_SUFFIXES:
         markdown = _convert_required(source)
         return filename, markdown
@@ -84,23 +153,25 @@ def ingest_markdown(
     session_id: str | None = None,
     embed_fn=None,
     page_count: int | None = None,
-    precomputed_chunks: Sequence[MarkdownChunk] | None = None,
+    precomputed_chunks: Iterable[MarkdownChunk] | None = None,
     persist_batch_size: int | None = None,
+    max_markdown_bytes: int | None = None,
+    on_log: Callable[[str], None] | None = None,
 ) -> IngestResult:
-    """Chunk, embed, and incrementally persist one cleaned Markdown document.
+    """Stream-chunk, embed, and incrementally persist one cleaned Markdown document.
 
-    Each embedded batch is inserted and committed to MariaDB as soon as its
-    1500-d vectors return, keeping ``chunks.vector_256`` NULL until
-    ``fit_corpus`` or ``fine_tune_corpus`` projects the collection. That avoids
-    buffering every 1500-d vector in RAM on huge corpora, keeps the database
-    connection active, and keeps partial runs invisible to ``/ask`` retrieval.
+    Chunks are pulled lazily in ``batch_size`` windows from ``iter_chunks`` so
+    huge documents never materialize every token span or chunk in RAM. Each
+    embedded batch is inserted and committed to MariaDB as soon as its 1500-d
+    vectors return, keeping ``chunks.vector_256`` NULL until ``fit_corpus`` or
+    ``fine_tune_corpus`` projects the collection.
     """
     normalized_type = normalize_document_type(document_type)
     cleaned = _normalize_newlines(markdown)
-    chunks = (
-        list(precomputed_chunks)
+    chunk_iter = (
+        iter(precomputed_chunks)
         if precomputed_chunks is not None
-        else chunk_markdown(
+        else iter_chunks(
             cleaned,
             max_tokens=max_tokens,
             overlap_tokens=overlap_tokens,
@@ -120,6 +191,7 @@ def ingest_markdown(
     persisted_chunks = 0
     resolved_corpus_id: int | None = corpus_id
     document_id: int | None = None
+    markdown_truncated = False
 
     def _refresh_conn():
         nonlocal conn
@@ -134,18 +206,22 @@ def ingest_markdown(
         return conn
 
     try:
-        resolved_corpus_id, document_id = _insert_document_header(
+        resolved_corpus_id, document_id, markdown_truncated = _insert_document_header(
             conn,
             filename,
             cleaned,
             corpus_id=corpus_id,
             session_id=session_id,
             page_count=page_count,
+            max_markdown_bytes=max_markdown_bytes,
+            on_log=on_log,
         )
         conn.commit()
 
-        for start in range(0, len(chunks), batch_size):
-            batch_chunks = chunks[start : start + batch_size]
+        while True:
+            batch_chunks = list(islice(chunk_iter, batch_size))
+            if not batch_chunks:
+                break
             batch_vectors = embedder([chunk.body for chunk in batch_chunks])
             if len(batch_chunks) != len(batch_vectors):
                 raise IngestError("chunk and embedding counts do not match")
@@ -159,6 +235,7 @@ def ingest_markdown(
             document_id=document_id,
             filename=filename,
             chunk_count=persisted_chunks,
+            markdown_truncated=markdown_truncated,
         )
     except Exception:
         _safe_rollback(conn)
@@ -388,9 +465,24 @@ def _insert_document_header(
     corpus_id: int | None = None,
     session_id: str | None = None,
     page_count: int | None = None,
-) -> tuple[int, int]:
+    max_markdown_bytes: int | None = None,
+    on_log: Callable[[str], None] | None = None,
+) -> tuple[int, int, bool]:
     ensure_document_page_count(conn)
     stored_pages = int(page_count) if page_count is not None else _estimate_pages(markdown)
+    stored_markdown, was_truncated = truncate_markdown_for_storage(
+        markdown, max_bytes=max_markdown_bytes
+    )
+    if was_truncated:
+        stored_bytes = len(stored_markdown.encode("utf-8"))
+        notice = (
+            f"{filename}: truncated documents.markdown preview to {stored_bytes:,} UTF-8 bytes "
+            f"(from {len(markdown):,} characters) to stay within MariaDB MEDIUMTEXT limits; "
+            "all chunks are stored in full."
+        )
+        logger.info("%s", notice)
+        if on_log is not None:
+            on_log(notice)
     mark = _param(conn)
     with conn.cursor() as cursor:
         if corpus_id is None:
@@ -412,10 +504,10 @@ def _insert_document_header(
         cursor.execute(
             "INSERT INTO documents (filename, corpus_id, markdown, page_count) "
             f"VALUES ({mark}, {mark}, {mark}, {mark})",
-            (filename, corpus_id, markdown, stored_pages),
+            (filename, corpus_id, stored_markdown, stored_pages),
         )
         document_id = int(cursor.lastrowid)
-    return corpus_id, document_id
+    return corpus_id, document_id, was_truncated
 
 
 def _insert_chunk_batch(
@@ -472,16 +564,20 @@ def _insert_document(
     corpus_id: int | None = None,
     session_id: str | None = None,
     page_count: int | None = None,
+    max_markdown_bytes: int | None = None,
+    on_log: Callable[[str], None] | None = None,
 ) -> IngestResult:
     if len(chunks) != len(vectors):
         raise IngestError("chunk and embedding counts do not match")
-    resolved_corpus_id, document_id = _insert_document_header(
+    resolved_corpus_id, document_id, was_truncated = _insert_document_header(
         conn,
         filename,
         markdown,
         corpus_id=corpus_id,
         session_id=session_id,
         page_count=page_count,
+        max_markdown_bytes=max_markdown_bytes,
+        on_log=on_log,
     )
     _insert_chunk_batch(conn, document_id, chunks, vectors)
     return IngestResult(
@@ -489,14 +585,8 @@ def _insert_document(
         document_id=document_id,
         filename=filename,
         chunk_count=len(chunks),
+        markdown_truncated=was_truncated,
     )
-
-
-def _maybe_convert(source: Path, fallback: str) -> str:
-    convert_file = _convert_file()
-    if convert_file is None:
-        return fallback
-    return _normalize_newlines(convert_file(source))
 
 
 def _convert_required(source: Path) -> str:

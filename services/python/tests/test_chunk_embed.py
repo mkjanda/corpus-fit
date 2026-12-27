@@ -17,20 +17,29 @@ from corpusfit.chunk import (  # noqa: E402
     DEFAULT_MAX_TOKENS,
     FICTION_MAX_TOKENS,
     NONFICTION_MAX_TOKENS,
+    MarkdownChunk,
+    _MIN_BREAK_RATIO,
+    _resolve_window,
     chunk_markdown,
     count_tokens,
+    estimate_chunk_count,
+    iter_chunks,
     max_tokens_for_document_type,
     normalize_document_type,
     parse_document_types_values,
     tokenize_spans,
 )
 from corpusfit.ingest import (  # noqa: E402
+    DEFAULT_DOCUMENT_MARKDOWN_MAX_BYTES,
+    HARD_DOCUMENT_MARKDOWN_MAX_BYTES,
     IngestError,
     IngestResult,
     _insert_document,
     connect,
+    document_markdown_max_bytes,
     ingest_markdown,
     load_cleaned_markdown,
+    truncate_markdown_for_storage,
 )
 from corpusfit.pipeline import build_collection  # noqa: E402
 from corpusfit.qwen_embed import (  # noqa: E402
@@ -59,6 +68,74 @@ Britannica and a short handbook are included.
 def _word_doc(count: int) -> str:
     vocab = ("alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta")
     return " ".join(vocab[i % len(vocab)] for i in range(count))
+
+
+def _reference_chunk_markdown(
+    markdown: str,
+    max_tokens: int | None = None,
+    *,
+    overlap_tokens: int | None = None,
+    overlap_ratio: float = 0.25,
+    document_type: str | None = None,
+) -> list[MarkdownChunk]:
+    """Full-span reference implementation used to verify streaming parity."""
+    resolved_max, resolved_overlap = _resolve_window(
+        max_tokens=max_tokens,
+        overlap_tokens=overlap_tokens,
+        overlap_ratio=overlap_ratio,
+        document_type=document_type,
+    )
+    if not markdown:
+        return []
+    spans = tokenize_spans(markdown)
+    total_tokens = len(spans)
+    if total_tokens == 0:
+        return []
+    min_break = min(
+        resolved_max,
+        max(resolved_overlap + 1, int(resolved_max * _MIN_BREAK_RATIO)),
+    )
+    chunks: list[MarkdownChunk] = []
+    start_tok = 0
+    while start_tok < total_tokens:
+        remaining = total_tokens - start_tok
+        start_char = 0 if start_tok == 0 else spans[start_tok][0]
+        if remaining <= resolved_max:
+            end_char = len(markdown)
+            chunks.append(
+                MarkdownChunk(
+                    body=markdown[start_char:end_char],
+                    start_char=start_char,
+                    end_char=end_char,
+                    index=len(chunks),
+                    token_count=remaining,
+                )
+            )
+            break
+        limit_tok = start_tok + resolved_max
+        earliest_tok = start_tok + min_break
+        end_tok = limit_tok
+        found = False
+        for sep in ("\n\n", "\n"):
+            for cand in range(limit_tok, earliest_tok - 1, -1):
+                if sep in markdown[spans[cand - 1][1] : spans[cand][0]]:
+                    end_tok = cand
+                    found = True
+                    break
+            if found:
+                break
+        end_char = spans[end_tok - 1][1]
+        chunks.append(
+            MarkdownChunk(
+                body=markdown[start_char:end_char],
+                start_char=start_char,
+                end_char=end_char,
+                index=len(chunks),
+                token_count=end_tok - start_tok,
+            )
+        )
+        start_tok = max(start_tok + 1, end_tok - resolved_overlap)
+    return chunks
 
 
 class ChunkMarkdownTests(unittest.TestCase):
@@ -237,6 +314,68 @@ class ChunkMarkdownTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_document_types_values(["[not-json"], 1)
 
+    def test_iter_chunks_matches_reference_byte_for_byte_across_presets_and_breaks(self) -> None:
+        paragraph_text = "\n\n".join(_word_doc(45) for _ in range(30))
+        single_newline_text = "\n".join(_word_doc(35) for _ in range(35))
+        no_newline_text = _word_doc(1300)
+        padded_text = "   \n\n" + "\n\n".join(_word_doc(70) for _ in range(10)) + "  \n\n  "
+        mixed_text = (
+            "  # Heading\n\n"
+            + _word_doc(90)
+            + "\n"
+            + _word_doc(110)
+            + "\n\n"
+            + "Don't stop 2026 日本語! " * 80
+            + "\n"
+        )
+        cases = [
+            ("empty", ""),
+            ("whitespace", "   \n\t\n  "),
+            ("short", "# Title\n\nJust a short note.\n"),
+            ("paragraph_breaks", paragraph_text),
+            ("line_breaks", single_newline_text),
+            ("no_newlines", no_newline_text),
+            ("leading_trailing_ws", padded_text),
+            ("mixed_unicode", mixed_text),
+        ]
+        for label, text in cases:
+            for doc_type in ("fiction", None, "nonfiction"):
+                with self.subTest(case=label, document_type=doc_type):
+                    expected = _reference_chunk_markdown(text, document_type=doc_type)
+                    streamed = list(iter_chunks(text, document_type=doc_type))
+                    wrapped = chunk_markdown(text, document_type=doc_type)
+                    self.assertEqual(streamed, expected)
+                    self.assertEqual(wrapped, expected)
+
+    def test_iter_chunks_matches_reference_for_edge_windows_and_validates_eagerly(self) -> None:
+        text = _word_doc(20)
+        for max_tok, overlap in ((1, 0), (2, 0), (2, 1), (4, 1), (6, 5), (20, 0), (25, 5)):
+            with self.subTest(max_tokens=max_tok, overlap_tokens=overlap):
+                expected = _reference_chunk_markdown(
+                    text, max_tokens=max_tok, overlap_tokens=overlap
+                )
+                streamed = list(
+                    iter_chunks(text, max_tokens=max_tok, overlap_tokens=overlap)
+                )
+                self.assertEqual(streamed, expected)
+
+        with self.assertRaises(ValueError):
+            iter_chunks("hello", max_tokens=0)
+
+    def test_iter_chunks_is_lazy_and_estimate_chunk_count_scales_with_window(self) -> None:
+        text = _word_doc(1000)
+        gen = iter_chunks(text, document_type="fiction")
+        first = next(gen)
+        self.assertEqual(first.index, 0)
+        self.assertEqual(first.token_count, FICTION_MAX_TOKENS)
+        self.assertEqual(estimate_chunk_count(0), 0)
+        self.assertEqual(estimate_chunk_count(100), 1)
+        fic = estimate_chunk_count(40_000, document_type="fiction")
+        default = estimate_chunk_count(40_000, document_type=None)
+        nonfic = estimate_chunk_count(40_000, document_type="nonfiction")
+        self.assertGreater(fic, default)
+        self.assertGreater(default, nonfic)
+
 
 class LocalQwenGuardTests(unittest.TestCase):
     def test_rejects_non_local_embedding_host(self) -> None:
@@ -386,13 +525,111 @@ class IngestHelperTests(unittest.TestCase):
                     "utf-8-sig"
                 )
             )
-            filename, markdown = load_cleaned_markdown(path)
+            with patch("corpusfit.ingest._read_text", side_effect=AssertionError("should not double-read")):
+                filename, markdown = load_cleaned_markdown(path)
         self.assertEqual(filename, "entries.TAB")
         self.assertIn("| Term | Summary |", markdown)
         self.assertIn("| Piston | Compresses mixture in cylinder |", markdown)
         chunks = chunk_markdown(markdown, max_tokens=16)
         self.assertGreaterEqual(len(chunks), 1)
         self.assertEqual(markdown[chunks[0].start_char : chunks[0].end_char], chunks[0].body)
+
+    def test_truncate_markdown_for_storage_preserves_small_and_bounds_oversized_utf8(self) -> None:
+        small = "# Short\n\nUnder the cap.\n"
+        stored, truncated = truncate_markdown_for_storage(small, max_bytes=1024)
+        self.assertFalse(truncated)
+        self.assertEqual(stored, small)
+
+        # Multi-byte UTF-8 lines (3-byte CJK + 4-byte emoji) crossing the byte cap.
+        big = ("見出し行: 日本語テスト 🚀 " * 10 + "\n") * 200
+        cap = 512
+        stored_big, truncated_big = truncate_markdown_for_storage(big, max_bytes=cap)
+        self.assertTrue(truncated_big)
+        encoded = stored_big.encode("utf-8")
+        self.assertLessEqual(len(encoded), cap)
+        self.assertIn("Truncated for documents.markdown storage", stored_big)
+        self.assertIn("stored across chunks", stored_big)
+        # Cleanly decodes without replacement characters.
+        self.assertEqual(encoded.decode("utf-8"), stored_big)
+
+    def test_document_markdown_max_bytes_env_parsing_and_ceiling(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("corpusfit.envfile._REPO_ROOT", Path(tmp)):
+                with patch.dict(os.environ, {}, clear=False):
+                    os.environ.pop("CORPUSFIT_DOCUMENT_MARKDOWN_MAX_BYTES", None)
+                    self.assertEqual(
+                        document_markdown_max_bytes(),
+                        DEFAULT_DOCUMENT_MARKDOWN_MAX_BYTES,
+                    )
+                with patch.dict(
+                    os.environ, {"CORPUSFIT_DOCUMENT_MARKDOWN_MAX_BYTES": "1048576"}
+                ):
+                    self.assertEqual(document_markdown_max_bytes(), 1_048_576)
+                with patch.dict(
+                    os.environ, {"CORPUSFIT_DOCUMENT_MARKDOWN_MAX_BYTES": "999999999"}
+                ):
+                    self.assertEqual(
+                        document_markdown_max_bytes(),
+                        HARD_DOCUMENT_MARKDOWN_MAX_BYTES,
+                    )
+                with patch.dict(
+                    os.environ, {"CORPUSFIT_DOCUMENT_MARKDOWN_MAX_BYTES": "invalid"}
+                ):
+                    self.assertEqual(
+                        document_markdown_max_bytes(),
+                        DEFAULT_DOCUMENT_MARKDOWN_MAX_BYTES,
+                    )
+
+    def test_ingest_markdown_truncates_oversized_header_preview_while_storing_all_chunks(
+        self,
+    ) -> None:
+        # 600 words -> > 3,500 chars; cap documents.markdown at 400 bytes while keeping all chunks.
+        text = "\n\n".join(f"Paragraph {i}: " + _word_doc(20) for i in range(30))
+        expected_chunks = chunk_markdown(text, document_type="fiction")
+        cursor = MagicMock()
+        cursor.lastrowid = 1
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+        conn.cursor.return_value.__exit__.return_value = False
+        logs: list[str] = []
+
+        with self.assertLogs("corpusfit.ingest", level="INFO") as captured:
+            result = ingest_markdown(
+                text,
+                "huge.tab",
+                document_type="fiction",
+                connection=conn,
+                embed_fn=lambda items: [[0.0] * 1500 for _ in items],
+                max_markdown_bytes=400,
+                on_log=logs.append,
+            )
+
+        self.assertTrue(result.markdown_truncated)
+        self.assertEqual(result.chunk_count, len(expected_chunks))
+        self.assertEqual(len(logs), 1)
+        self.assertIn("truncated documents.markdown preview", logs[0])
+        self.assertTrue(any("truncated documents.markdown preview" in line for line in captured.output))
+
+        doc_call = next(
+            call
+            for call in cursor.execute.call_args_list
+            if str(call.args[0]).startswith("INSERT INTO documents")
+        )
+        stored_markdown = doc_call.args[1][2]
+        stored_pages = doc_call.args[1][3]
+        self.assertLessEqual(len(stored_markdown.encode("utf-8")), 400)
+        self.assertIn("stored across chunks", stored_markdown)
+        # Page count must still be estimated from the full document, not the truncated preview.
+        self.assertGreaterEqual(stored_pages, 2)
+
+        chunk_bodies = [
+            call.args[1][1]
+            for call in cursor.execute.call_args_list
+            if str(call.args[0]).startswith("INSERT INTO chunks")
+        ]
+        self.assertEqual(chunk_bodies, [chunk.body for chunk in expected_chunks])
 
 
 def _database_available() -> bool:

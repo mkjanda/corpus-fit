@@ -98,10 +98,12 @@ function writeStoredQuota(quota: Quota) {
   localStorage.setItem(QUOTA_STORAGE_KEY, JSON.stringify(quota));
 }
 
+const LARGE_LOCAL_TEXT_BYTES = 2 * 1024 * 1024;
+
 async function inspectLocally(file: File): Promise<PendingFile> {
-  const bytes = new Uint8Array(await file.arrayBuffer());
   const ext = extensionOf(file.name);
   if (ext === ".pdf") {
+    const bytes = new Uint8Array(await file.arrayBuffer());
     const pages = countPdfPagesFromBytes(bytes);
     if (pages) {
       return {
@@ -115,18 +117,20 @@ async function inspectLocally(file: File): Promise<PendingFile> {
       };
     }
   }
-  const text = ext === ".pdf" || ext === ".docx" ? "" : await file.text();
-  const pages =
-    ext === ".pdf" || ext === ".docx"
-      ? Math.max(1, Math.ceil(file.size / 3000))
-      : estimatePagesFromText(text);
+  const estimateFromSize =
+    ext === ".pdf" || ext === ".docx" || file.size > LARGE_LOCAL_TEXT_BYTES;
+  const pages = estimateFromSize
+    ? file.size === 0
+      ? 0
+      : Math.max(1, Math.ceil(file.size / 3000))
+    : estimatePagesFromText(await file.text());
   return {
     id: `${file.name}-${file.size}-${file.lastModified}`,
     file,
     pages,
     method: "character-estimate",
     detail:
-      ext === ".pdf" || ext === ".docx"
+      estimateFromSize
         ? `Estimated ${pages} page${pages === 1 ? "" : "s"} from file size until the server recounts.`
         : `Estimated ${pages} page${pages === 1 ? "" : "s"} at 3,000 characters per page.`,
     trained: false,
@@ -634,7 +638,12 @@ export default function HomePage() {
             continue;
           }
           if (isEmbeddingProgressEvent(event)) {
-            embeddingProgressStore.update(event.completed, event.total, event.filename);
+            embeddingProgressStore.update(
+              event.completed,
+              event.total,
+              event.filename,
+              event.estimated,
+            );
             if (typeof event.percent === "number") {
               const nextPct = event.percent;
               setProgress((prev) => (prev === nextPct ? prev : nextPct));
@@ -772,7 +781,12 @@ export default function HomePage() {
             continue;
           }
           if (isEmbeddingProgressEvent(event)) {
-            embeddingProgressStore.update(event.completed, event.total, event.filename);
+            embeddingProgressStore.update(
+              event.completed,
+              event.total,
+              event.filename,
+              event.estimated,
+            );
             if (typeof event.percent === "number") {
               const nextPct = event.percent;
               setProgress((prev) => (prev === nextPct ? prev : nextPct));

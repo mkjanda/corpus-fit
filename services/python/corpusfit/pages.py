@@ -8,15 +8,17 @@ with a minimum of one page for a non-empty file.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import codecs
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from corpusfit.convert import ConversionError, convert_file
-from corpusfit.ingest import load_cleaned_markdown
 
 PAGE_LIMIT = 50
 CHARS_PER_PAGE = 3000
 SUPPORTED_SUFFIXES = {".pdf", ".docx", ".txt", ".text", ".md", ".tab"}
+_TEXT_SUFFIXES = {".md", ".markdown", ".txt", ".text", ".tab"}
+_MEASURE_CHUNK_BYTES = 1024 * 1024
 
 
 class PageLimitError(ValueError):
@@ -30,6 +32,7 @@ class PageCount:
     method: str
     characters: int
     detail: str
+    markdown: str | None = field(default=None, repr=False, compare=False)
 
 
 def estimate_pages_from_text(text: str) -> int:
@@ -38,6 +41,83 @@ def estimate_pages_from_text(text: str) -> int:
     if not stripped:
         return 0
     return max(1, (len(stripped) + CHARS_PER_PAGE - 1) // CHARS_PER_PAGE)
+
+
+def _estimate_pages_from_char_count(stripped_length: int) -> int:
+    if stripped_length <= 0:
+        return 0
+    return max(1, (stripped_length + CHARS_PER_PAGE - 1) // CHARS_PER_PAGE)
+
+
+def _count_text_file_characters(source: Path) -> tuple[int, int]:
+    """Stream-count normalized total and stripped characters in a text-like file.
+
+    Avoids loading huge files into RAM or running full Markdown conversion twice
+    just to estimate pages.
+    """
+    with source.open("rb") as handle:
+        head = handle.read(4)
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encodings: tuple[str, ...] = ("utf-16", "utf-8", "cp1252", "latin-1")
+    elif head.startswith(b"\xef\xbb\xbf"):
+        encodings = ("utf-8-sig", "utf-8", "cp1252", "latin-1")
+    else:
+        encodings = ("utf-8", "cp1252", "latin-1")
+
+    for encoding in encodings:
+        try:
+            return _stream_count_with_encoding(source, encoding)
+        except UnicodeDecodeError:
+            continue
+    return _stream_count_with_encoding(source, "utf-8", errors="replace")
+
+
+def _stream_count_with_encoding(
+    source: Path,
+    encoding: str,
+    *,
+    errors: str = "strict",
+) -> tuple[int, int]:
+    decoder = codecs.getincrementaldecoder(encoding)(errors=errors)
+    total_chars = 0
+    first_non_ws: int | None = None
+    last_non_ws = -1
+    pending_cr = False
+
+    def _consume(text: str) -> None:
+        nonlocal total_chars, first_non_ws, last_non_ws, pending_cr
+        if not text:
+            return
+        if pending_cr:
+            if text.startswith("\n"):
+                text = text[1:]
+            pending_cr = False
+        if text.endswith("\r"):
+            pending_cr = True
+            text = text[:-1] + "\n"
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        if not normalized:
+            return
+        chunk_len = len(normalized)
+        stripped_left = normalized.lstrip()
+        if stripped_left:
+            if first_non_ws is None:
+                first_non_ws = total_chars + (chunk_len - len(stripped_left))
+            stripped_right = normalized.rstrip()
+            last_non_ws = total_chars + len(stripped_right) - 1
+        total_chars += chunk_len
+
+    with source.open("rb") as handle:
+        while True:
+            raw = handle.read(_MEASURE_CHUNK_BYTES)
+            if not raw:
+                break
+            _consume(decoder.decode(raw, final=False))
+        _consume(decoder.decode(b"", final=True))
+
+    if first_non_ws is None or last_non_ws < first_non_ws:
+        return total_chars, 0
+    return total_chars, last_non_ws - first_non_ws + 1
 
 
 def count_pdf_pages(path: Path) -> int:
@@ -52,8 +132,8 @@ def count_pdf_pages(path: Path) -> int:
         raise PageLimitError(f"could not read PDF pages from {path.name}: {exc}") from exc
 
 
-def measure_file(path: str | Path) -> PageCount:
-    """Measure one uploaded document."""
+def measure_file(path: str | Path, *, keep_markdown: bool = False) -> PageCount:
+    """Measure one uploaded document without duplicating full-document conversion."""
     source = Path(path)
     if not source.is_file():
         raise PageLimitError(f"file not found: {source}")
@@ -65,24 +145,33 @@ def measure_file(path: str | Path) -> PageCount:
         )
     if suffix == ".pdf":
         pages = count_pdf_pages(source)
-        try:
-            _filename, markdown = load_cleaned_markdown(source)
-            characters = len(markdown)
-        except Exception:
-            characters = 0
         return PageCount(
             filename=source.name,
             pages=pages,
             method="pdf-pages",
-            characters=characters,
+            characters=0,
             detail=f"{pages} PDF page{'s' if pages != 1 else ''} counted from the file.",
         )
 
+    if suffix in _TEXT_SUFFIXES:
+        try:
+            total_chars, stripped_chars = _count_text_file_characters(source)
+        except Exception as exc:
+            raise PageLimitError(f"could not read {source.name}: {exc}") from exc
+        pages = _estimate_pages_from_char_count(stripped_chars)
+        return PageCount(
+            filename=source.name,
+            pages=pages,
+            method="character-estimate",
+            characters=total_chars,
+            detail=(
+                f"Estimated {pages} page{'s' if pages != 1 else ''} from "
+                f"{total_chars} characters at {CHARS_PER_PAGE} characters per page."
+            ),
+        )
+
     try:
-        if suffix in {".md", ".markdown", ".txt", ".text", ".tab"}:
-            _filename, markdown = load_cleaned_markdown(source)
-        else:
-            markdown = convert_file(source)
+        markdown = convert_file(source)
     except (ConversionError, Exception) as exc:
         raise PageLimitError(f"could not read {source.name}: {exc}") from exc
 
@@ -96,11 +185,16 @@ def measure_file(path: str | Path) -> PageCount:
             f"Estimated {pages} page{'s' if pages != 1 else ''} from "
             f"{len(markdown)} characters at {CHARS_PER_PAGE} characters per page."
         ),
+        markdown=markdown if keep_markdown else None,
     )
 
 
-def measure_files(paths: list[Path]) -> tuple[list[PageCount], int]:
-    counts = [measure_file(path) for path in paths]
+def measure_files(
+    paths: list[Path],
+    *,
+    keep_markdown: bool = False,
+) -> tuple[list[PageCount], int]:
+    counts = [measure_file(path, keep_markdown=keep_markdown) for path in paths]
     total = sum(item.pages for item in counts)
     return counts, total
 

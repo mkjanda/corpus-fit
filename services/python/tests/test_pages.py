@@ -91,6 +91,46 @@ class PageCountTests(unittest.TestCase):
             enforce_combined_page_limit(48, 3)
         self.assertIn("already trained", str(raised.exception))
 
+    def test_measure_file_streams_text_and_tab_without_running_convert_file(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tab_path = Path(tmp) / "large.tab"
+            # Include CRLF and UTF-8 BOM to verify streaming newline/BOM handling.
+            tab_path.write_bytes(
+                ("Term\tBody\r\n" + ("alpha\tbeta\r\n" * 400)).encode("utf-8-sig")
+            )
+            with patch(
+                "corpusfit.pages.convert_file",
+                side_effect=AssertionError("convert_file should not run for .tab measurement"),
+            ):
+                measured = measure_file(tab_path)
+        self.assertEqual(measured.method, "character-estimate")
+        self.assertEqual(measured.pages, 2)
+        self.assertIsNone(measured.markdown)
+
+    def test_measure_file_caches_docx_markdown_when_requested_and_skips_pdf_extraction(self) -> None:
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            docx_path = Path(tmp) / "brief.docx"
+            docx_path.write_bytes(b"fake-docx")
+            pdf_path = Path(tmp) / "slides.pdf"
+            pdf_path.write_bytes(b"%PDF-1.4")
+
+            with patch("corpusfit.pages.convert_file", return_value="# Brief\n\nBody.\n") as conv:
+                kept = measure_file(docx_path, keep_markdown=True)
+                discarded = measure_file(docx_path, keep_markdown=False)
+            self.assertEqual(conv.call_count, 2)
+            self.assertEqual(kept.markdown, "# Brief\n\nBody.\n")
+            self.assertIsNone(discarded.markdown)
+
+            with patch("corpusfit.pages.count_pdf_pages", return_value=7) as count_pdf:
+                pdf_measured = measure_file(pdf_path, keep_markdown=True)
+            count_pdf.assert_called_once()
+            self.assertEqual(pdf_measured.pages, 7)
+            self.assertEqual(pdf_measured.method, "pdf-pages")
+
 
 if __name__ == "__main__":
     unittest.main()
