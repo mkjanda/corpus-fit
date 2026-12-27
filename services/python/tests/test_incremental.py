@@ -240,7 +240,7 @@ class IncrementCollectionTests(unittest.TestCase):
                     [new_file],
                     corpus_id=12,
                     session_id="sess-1",
-                    document_types=["nonfiction"],
+                    document_types=["analytical"],
                     on_progress=events.append,
                 )
 
@@ -250,7 +250,7 @@ class IncrementCollectionTests(unittest.TestCase):
         self.assertEqual(result.page_count, 5)
         ingest.assert_called_once()
         self.assertEqual(ingest.call_args.kwargs["corpus_id"], 12)
-        self.assertEqual(ingest.call_args.kwargs["document_type"], "nonfiction")
+        self.assertEqual(ingest.call_args.kwargs["document_type"], "analytical")
         finetune.assert_called_once()
         self.assertEqual(finetune.call_args.args[0], 12)
         messages = " ".join(str(event.get("message") or "") for event in events)

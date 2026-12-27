@@ -623,22 +623,30 @@ button:disabled {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.4rem 0.6rem;
+  gap: 0.38rem 0.6rem;
   margin-top: 0.36rem;
+}
+
+.doc-type-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.36rem 0.45rem;
 }
 
 .doc-type-option {
   display: inline-flex;
   align-items: center;
-  gap: 0.36rem;
+  gap: 0.34rem;
   margin: 0;
-  padding: 0.18rem 0.62rem 0.18rem 0.48rem;
+  padding: 0.16rem 0.56rem 0.16rem 0.44rem;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--bg-inset);
-  font-size: 0.9rem;
+  font-size: 0.88rem;
   line-height: 1.3;
   color: var(--fg);
+  white-space: nowrap;
   cursor: pointer;
   transition:
     border-color 150ms cubic-bezier(0, 0, 0.2, 1),
@@ -676,27 +684,9 @@ button:disabled {
 
 .doc-type-meta {
   font-family: var(--font-mono-stack);
-  font-size: 0.83rem;
+  font-size: 0.8rem;
   color: var(--muted);
   white-space: nowrap;
-}
-
-button.doc-type-clear {
-  background: transparent;
-  color: var(--accent-text);
-  border: 0;
-  border-radius: 4px;
-  padding: 0.1rem 0.36rem;
-  font-family: var(--font-mono-stack);
-  font-size: 0.83rem;
-  font-weight: 400;
-  text-decoration: underline;
-  text-underline-offset: 2px;
-}
-
-button.doc-type-clear:hover:not(:disabled) {
-  background: var(--bg-subtle);
-  color: var(--fg);
 }
 
 /* Progress meters */
@@ -1222,7 +1212,7 @@ footer.note {
   }
 
   .upload-panel {
-    flex: 0 1 auto;
+    flex: 0 0 auto;
     min-height: 0;
     display: flex;
     flex-direction: column;
@@ -1236,7 +1226,7 @@ footer.note {
   .upload-panel > .file-list-wrap {
     flex: 0 1 auto;
     min-height: 0;
-    max-height: clamp(10rem, 24dvh, 17.5rem);
+    max-height: clamp(11rem, 28dvh, 19rem);
     overflow-y: auto;
     padding-right: 0.25rem;
     scrollbar-color: var(--border-strong) transparent;
@@ -1363,7 +1353,15 @@ footer.note {
   }
 
   .doc-type-row {
-    gap: 0.4rem 0.5rem;
+    gap: 0.36rem 0.5rem;
+  }
+
+  .doc-type-options {
+    gap: 0.34rem 0.4rem;
+  }
+
+  .doc-type-meta {
+    white-space: normal;
   }
 
   .ask-form-row {

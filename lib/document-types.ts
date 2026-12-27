@@ -1,52 +1,65 @@
-export type DocumentType = "fiction" | "nonfiction";
-export type DocumentTypeSelection = DocumentType | null;
+export type DocumentType = "narrative" | "web_page" | "analytical";
+
+export const DEFAULT_DOCUMENT_TYPE: DocumentType = "narrative";
+
+export const DOCUMENT_TYPE_OPTIONS: readonly DocumentType[] = [
+  "narrative",
+  "web_page",
+  "analytical",
+] as const;
 
 export const DOCUMENT_TYPE_PRESETS = {
-  fiction: { label: "Fiction", tokens: 128, overlap: 32 },
-  unspecified: { label: "Unspecified", tokens: 256, overlap: 64 },
-  nonfiction: { label: "Nonfiction", tokens: 512, overlap: 128 },
+  narrative: { label: "Narrative", tokens: 128, overlap: 32 },
+  web_page: { label: "Web Page", tokens: 256, overlap: 64 },
+  analytical: { label: "Analytical", tokens: 512, overlap: 128 },
 } as const;
 
-export function normalizeDocumentType(value: unknown): DocumentTypeSelection {
+const DOCUMENT_TYPE_ALIASES: Record<string, DocumentType> = {
+  narrative: "narrative",
+  fiction: "narrative",
+  web_page: "web_page",
+  webpage: "web_page",
+  "web-page": "web_page",
+  "web page": "web_page",
+  analytical: "analytical",
+  nonfiction: "analytical",
+  "non-fiction": "analytical",
+  non_fiction: "analytical",
+  "non fiction": "analytical",
+};
+
+export function normalizeDocumentType(value: unknown): DocumentType {
   if (value === null || value === undefined) {
-    return null;
+    return DEFAULT_DOCUMENT_TYPE;
   }
   if (typeof value !== "string") {
-    throw new Error("Document type must be 'fiction', 'nonfiction', or unspecified.");
+    throw new Error("Document type must be 'narrative', 'web_page', or 'analytical'.");
   }
   const cleaned = value.trim().toLowerCase();
   if (!cleaned || cleaned === "unspecified") {
-    return null;
+    return DEFAULT_DOCUMENT_TYPE;
   }
-  if (cleaned === "fiction" || cleaned === "nonfiction") {
-    return cleaned;
+  const resolved = DOCUMENT_TYPE_ALIASES[cleaned];
+  if (resolved) {
+    return resolved;
   }
   throw new Error(
-    `Unsupported document type '${value}'. Expected 'fiction', 'nonfiction', or unspecified.`,
+    `Unsupported document type '${value}'. Expected 'narrative', 'web_page', or 'analytical'.`,
   );
 }
 
-export function toggleDocumentType(
-  current: DocumentTypeSelection,
-  clicked: DocumentType,
-): DocumentTypeSelection {
-  return current === clicked ? null : clicked;
-}
-
-export function chunkWindowSummary(selection: DocumentTypeSelection): string {
-  const preset = selection ? DOCUMENT_TYPE_PRESETS[selection] : DOCUMENT_TYPE_PRESETS.unspecified;
-  return selection
-    ? `${preset.tokens} tokens · 25% overlap`
-    : `Default · ${preset.tokens} tokens · 25% overlap`;
+export function chunkWindowSummary(selection: DocumentType = DEFAULT_DOCUMENT_TYPE): string {
+  const preset = DOCUMENT_TYPE_PRESETS[selection];
+  return `${preset.label} · ${preset.tokens} tokens · 25% overlap`;
 }
 
 export function parseDocumentTypesFromForm(
   form: FormData,
   fileCount: number,
-): DocumentTypeSelection[] {
+): DocumentType[] {
   const entries = form.getAll("document_types");
   if (entries.length === 0) {
-    return Array.from({ length: fileCount }, () => null);
+    return Array.from({ length: fileCount }, () => DEFAULT_DOCUMENT_TYPE);
   }
 
   let rawItems: unknown[];

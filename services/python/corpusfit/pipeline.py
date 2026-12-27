@@ -14,6 +14,8 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 from corpusfit.chunk import (
+    DEFAULT_DOCUMENT_TYPE,
+    document_type_label,
     estimate_chunk_count,
     max_tokens_for_document_type,
     normalize_document_type,
@@ -235,14 +237,14 @@ def _load_or_reuse_markdown(path: Path, count: PageCount) -> tuple[str, str]:
 def _resolve_document_types(
     paths: Sequence[Path],
     document_types: Sequence[str | None] | None,
-) -> list[str | None]:
+) -> list[str]:
     if document_types is None:
-        return [None] * len(paths)
+        return [DEFAULT_DOCUMENT_TYPE] * len(paths)
     if len(document_types) != len(paths):
         raise IngestError(
             f"document_types count ({len(document_types)}) does not match file count ({len(paths)})"
         )
-    resolved: list[str | None] = []
+    resolved: list[str] = []
     for raw in document_types:
         try:
             resolved.append(normalize_document_type(raw))
@@ -373,7 +375,7 @@ def build_collection(
                 ),
             )
             target_tokens = max_tokens_for_document_type(doc_type)
-            type_label = doc_type or "unspecified"
+            type_label = document_type_label(doc_type)
             embed_started = time.perf_counter()
             conn = ensure_connection(conn)
             result = ingest_markdown(
@@ -620,7 +622,7 @@ def increment_collection(
                 ),
             )
             target_tokens = max_tokens_for_document_type(doc_type)
-            type_label = doc_type or "unspecified"
+            type_label = document_type_label(doc_type)
             embed_started = time.perf_counter()
             conn = ensure_connection(conn)
             result = ingest_markdown(

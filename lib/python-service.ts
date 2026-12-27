@@ -5,7 +5,7 @@ import {
   type RequestInit as UndiciRequestInit,
 } from "undici";
 import type { NormalizedCrawlRequest } from "./crawl";
-import type { DocumentTypeSelection } from "./document-types";
+import type { DocumentType } from "./document-types";
 
 const DEFAULT_PYTHON_URL = "http://127.0.0.1:8000";
 
@@ -110,7 +110,7 @@ export async function crawlUrlViaPython(
 export function buildCollectionFormData(params: {
   sessionId: string;
   files: readonly File[];
-  documentTypes: readonly DocumentTypeSelection[];
+  documentTypes: readonly DocumentType[];
   corpusId?: number;
 }): FormData {
   if (params.documentTypes.length !== params.files.length) {

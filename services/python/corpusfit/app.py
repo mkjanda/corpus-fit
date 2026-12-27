@@ -296,7 +296,7 @@ def crawl_http(payload: CrawlRequest) -> dict:
 def _parse_document_types_form(
     raw_values: list[str] | None,
     file_count: int,
-) -> list[str | None]:
+) -> list[str]:
     try:
         return parse_document_types_values(raw_values, file_count)
     except ValueError as exc:
