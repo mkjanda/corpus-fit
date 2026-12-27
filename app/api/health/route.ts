@@ -2,6 +2,9 @@ import { NextResponse } from "next/server";
 import { pingDatabase } from "@/lib/db";
 import { pythonFetch } from "@/lib/python-service";
 
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
 export async function GET() {
   let python = {
     reachable: false,
@@ -10,7 +13,7 @@ export async function GET() {
     database: { reachable: false, detail: "python service unreachable" },
   };
   try {
-    const response = await pythonFetch("/health");
+    const response = await pythonFetch("/health", { timeoutMs: 15_000 });
     if (response.ok) {
       const payload = (await response.json()) as {
         qwen_reachable?: boolean;

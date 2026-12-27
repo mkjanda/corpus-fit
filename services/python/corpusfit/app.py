@@ -7,6 +7,7 @@ import os
 import queue
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -28,6 +29,7 @@ from corpusfit.crawl import (
 )
 from corpusfit.device import selected_device_info
 from corpusfit.embed import embed_texts
+from corpusfit.envfile import env_setting
 from corpusfit.fit import FitError
 from corpusfit.ingest import IngestError, connect
 from corpusfit.pages import PAGE_LIMIT, PageLimitError
@@ -44,8 +46,62 @@ from corpusfit.retrieve import RetrieveError
 
 ROOT = Path(__file__).resolve().parents[1]
 ENCODER_DIR = Path(os.environ.get("CORPUSFIT_ENCODER_DIR", ROOT / "var" / "encoders"))
+DEFAULT_STREAM_HEARTBEAT_SECONDS = 15.0
+_UPLOAD_CHUNK_BYTES = 1024 * 1024
+_STREAM_HEADERS = {
+    "Cache-Control": "no-cache, no-store",
+    "X-Accel-Buffering": "no",
+}
 
 app = FastAPI(title="CorpusFit Python service", version="0.1.0")
+
+
+def stream_heartbeat_seconds() -> float:
+    """Return NDJSON keep-alive heartbeat interval in seconds (`0` disables)."""
+    raw = env_setting(
+        "CORPUSFIT_STREAM_HEARTBEAT_SECONDS",
+        str(DEFAULT_STREAM_HEARTBEAT_SECONDS),
+    ).strip()
+    if not raw:
+        return DEFAULT_STREAM_HEARTBEAT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_STREAM_HEARTBEAT_SECONDS
+    if value < 0 or value != value:  # reject negative / NaN
+        return DEFAULT_STREAM_HEARTBEAT_SECONDS
+    return value
+
+
+def _stream_ndjson_events(
+    events: queue.Queue[dict | None],
+    *,
+    heartbeat_interval_s: float | None = None,
+):
+    """Yield NDJSON lines from ``events``, emitting periodic heartbeats while idle."""
+    interval = (
+        stream_heartbeat_seconds()
+        if heartbeat_interval_s is None
+        else float(heartbeat_interval_s)
+    )
+    started = time.monotonic()
+    while True:
+        try:
+            item = events.get(timeout=interval) if interval > 0 else events.get()
+        except queue.Empty:
+            yield (
+                json.dumps(
+                    {
+                        "type": "heartbeat",
+                        "elapsed_ms": int((time.monotonic() - started) * 1000),
+                    }
+                )
+                + "\n"
+            )
+            continue
+        if item is None:
+            break
+        yield json.dumps(item) + "\n"
 
 
 class EmbedRequest(BaseModel):
@@ -125,8 +181,12 @@ async def _save_uploads(files: list[UploadFile], directory: Path) -> list[Path]:
             while target.exists():
                 target = directory / f"{stem}-{index}{suffix}"
                 index += 1
-        data = await upload.read()
-        target.write_bytes(data)
+        with target.open("wb") as handle:
+            while True:
+                chunk = await upload.read(_UPLOAD_CHUNK_BYTES)
+                if not chunk:
+                    break
+                handle.write(chunk)
         saved.append(target)
     return saved
 
@@ -314,14 +374,11 @@ async def collections_build(
 
     threading.Thread(target=worker, daemon=True).start()
 
-    def stream():
-        while True:
-            item = events.get()
-            if item is None:
-                break
-            yield json.dumps(item) + "\n"
-
-    return StreamingResponse(stream(), media_type="application/x-ndjson")
+    return StreamingResponse(
+        _stream_ndjson_events(events),
+        media_type="application/x-ndjson",
+        headers=_STREAM_HEADERS,
+    )
 
 
 @app.post("/collections/increment")
@@ -401,14 +458,11 @@ async def collections_increment(
 
     threading.Thread(target=worker, daemon=True).start()
 
-    def stream():
-        while True:
-            item = events.get()
-            if item is None:
-                break
-            yield json.dumps(item) + "\n"
-
-    return StreamingResponse(stream(), media_type="application/x-ndjson")
+    return StreamingResponse(
+        _stream_ndjson_events(events),
+        media_type="application/x-ndjson",
+        headers=_STREAM_HEADERS,
+    )
 
 
 @app.post("/retrieve")

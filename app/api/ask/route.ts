@@ -14,6 +14,9 @@ import {
 
 type Hit = AskHit;
 
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
 export async function POST(request: Request) {
   const existing = await readSessionId();
   const sessionId = existing || newSessionToken();

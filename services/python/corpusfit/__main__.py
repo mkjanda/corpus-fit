@@ -14,10 +14,28 @@ if str(_SERVICE_ROOT) not in sys.path:
 import uvicorn
 
 
+def _uvicorn_keep_alive_timeout() -> int:
+    raw = os.environ.get("CORPUSFIT_UVICORN_TIMEOUT_KEEP_ALIVE", "").strip()
+    if raw:
+        try:
+            value = int(raw)
+            if value >= 1:
+                return value
+        except ValueError:
+            pass
+    return 75
+
+
 def main() -> None:
     host = os.environ.get("CORPUSFIT_HOST", "127.0.0.1")
     port = int(os.environ.get("CORPUSFIT_PORT", "8000"))
-    uvicorn.run("corpusfit.app:app", host=host, port=port, reload=False)
+    uvicorn.run(
+        "corpusfit.app:app",
+        host=host,
+        port=port,
+        reload=False,
+        timeout_keep_alive=_uvicorn_keep_alive_timeout(),
+    )
 
 
 if __name__ == "__main__":

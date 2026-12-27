@@ -745,6 +745,72 @@ button.doc-type-clear:hover:not(:disabled) {
   font-size: 0.92rem;
 }
 
+/* Per-chunk embedding progress bar */
+.embed-progress {
+  margin-top: 0.65rem;
+  padding: 0.58rem 0.78rem 0.62rem;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-inset);
+}
+
+.embed-progress.is-complete {
+  border-color: rgba(42, 157, 143, 0.42);
+}
+
+.embed-progress-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.25rem 0.6rem;
+  margin-bottom: 0.38rem;
+  font-family: var(--font-mono-stack);
+  font-size: 0.83rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.embed-progress-title {
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  font-size: 0.76rem;
+}
+
+.embed-progress-count {
+  color: var(--accent-text);
+  font-weight: 500;
+}
+
+.embed-progress.is-complete .embed-progress-count {
+  color: var(--ok);
+}
+
+.embed-progress-track {
+  height: 0.5rem;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.embed-progress-fill {
+  height: 100%;
+  background: linear-gradient(90deg, var(--accent), var(--accent-text));
+  border-radius: 999px;
+  transition: width 80ms linear;
+}
+
+.embed-progress-file {
+  margin: 0.34rem 0 0;
+  font-family: var(--font-mono-stack);
+  font-size: 0.78rem;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* Banners */
 .banner {
   margin: 0.65rem 0 0;

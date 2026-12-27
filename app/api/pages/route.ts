@@ -3,6 +3,7 @@ import { UNSUPPORTED_FILE_MESSAGE, findUnsupportedFilenames } from "@/lib/limits
 import { pythonFetch } from "@/lib/python-service";
 
 export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
 
 export async function POST(request: Request) {
   const form = await request.formData();

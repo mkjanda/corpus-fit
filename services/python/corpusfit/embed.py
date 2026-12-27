@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from typing import Callable
 
 import numpy as np
 
@@ -30,7 +31,11 @@ def stub_embed_one(text: str, dim: int = EMBEDDING_DIM) -> np.ndarray:
     return vector / norm
 
 
-def embed_texts(texts: list[str]) -> tuple[np.ndarray, bool]:
+def embed_texts(
+    texts: list[str],
+    *,
+    on_chunk: Callable[[int, int], None] | None = None,
+) -> tuple[np.ndarray, bool]:
     """Return (N, 1500) vectors and whether the stub path was used."""
     if embedding_model_configured():
         # Production wiring is left for a later change. Fail closed rather than
@@ -39,5 +44,13 @@ def embed_texts(texts: list[str]) -> tuple[np.ndarray, bool]:
             "EMBEDDING_API_URL is set, but the third-party embedding client "
             "is not implemented in this skeleton."
         )
-    matrix = np.vstack([stub_embed_one(text) for text in texts])
+    if not texts:
+        return np.empty((0, EMBEDDING_DIM), dtype=np.float64), True
+    total = len(texts)
+    rows: list[np.ndarray] = []
+    for index, text in enumerate(texts, start=1):
+        rows.append(stub_embed_one(text))
+        if on_chunk is not None:
+            on_chunk(index, total)
+    matrix = np.vstack(rows)
     return matrix, True

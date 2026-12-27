@@ -12,7 +12,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Sequence
 
-from corpusfit.chunk import max_tokens_for_document_type, normalize_document_type
+from corpusfit.chunk import (
+    MarkdownChunk,
+    chunk_markdown,
+    max_tokens_for_document_type,
+    normalize_document_type,
+)
 from corpusfit.device import select_device
 from corpusfit.fit import FitError, encoder_dir, fine_tune_corpus, fit_corpus
 from corpusfit.ingest import (
@@ -21,6 +26,7 @@ from corpusfit.ingest import (
     corpus_document_count,
     corpus_session_id,
     corpus_stored_page_count,
+    ensure_connection,
     ensure_document_page_count,
     ingest_markdown,
     load_cleaned_markdown,
@@ -60,6 +66,111 @@ def _emit(on_progress: ProgressFn | None, **event) -> None:
 def _embed_chunks(texts: Sequence[str]) -> list[list[float]]:
     vectors, _stub = pipeline_embed_texts(texts)
     return vectors
+
+
+@dataclass(frozen=True)
+class _PreparedDocument:
+    filename: str
+    markdown: str
+    doc_type: str | None
+    page_count: int
+    chunks: list[MarkdownChunk]
+
+
+def _prepare_documents(
+    paths: Sequence[Path],
+    resolved_types: Sequence[str | None],
+    counts: Sequence[PageCount],
+    on_progress: ProgressFn | None,
+    *,
+    corpus_id: int | None = None,
+) -> tuple[list[_PreparedDocument], int]:
+    prepared: list[_PreparedDocument] = []
+    total_chunks = 0
+    for index, path in enumerate(paths, start=1):
+        label = (
+            f"Converting and chunking new document {path.name} ({index}/{len(paths)}) "
+            f"for collection {corpus_id}."
+            if corpus_id is not None
+            else f"Converting and chunking {path.name} ({index}/{len(paths)})."
+        )
+        _emit(
+            on_progress,
+            type="progress",
+            stage="ingest",
+            level="info",
+            percent=10,
+            message=label,
+        )
+        convert_started = time.perf_counter()
+        filename, markdown = load_cleaned_markdown(path)
+        convert_ms = int((time.perf_counter() - convert_started) * 1000)
+        doc_type = resolved_types[index - 1]
+        cleaned = markdown.replace("\r\n", "\n").replace("\r", "\n")
+        chunks = chunk_markdown(cleaned, document_type=doc_type)
+        total_chunks += len(chunks)
+        _emit(
+            on_progress,
+            type="log",
+            stage="ingest",
+            level="debug",
+            message=(
+                f"Converted {filename} to {len(cleaned)} characters of Markdown "
+                f"({len(chunks)} chunks) in {convert_ms} ms."
+            ),
+        )
+        prepared.append(
+            _PreparedDocument(
+                filename=filename,
+                markdown=cleaned,
+                doc_type=doc_type,
+                page_count=counts[index - 1].pages,
+                chunks=chunks,
+            )
+        )
+    return prepared, total_chunks
+
+
+def _make_embed_fn(
+    filename: str,
+    completed_offset: int,
+    total_chunks: int,
+    on_progress: ProgressFn | None,
+):
+    if on_progress is None:
+        return _embed_chunks
+
+    doc_completed = 0
+
+    def _embed(texts: Sequence[str]) -> list[list[float]]:
+        nonlocal doc_completed
+        batch_start = doc_completed
+
+        def _on_chunk(done_in_batch: int, _batch_total: int) -> None:
+            nonlocal doc_completed
+            doc_completed = batch_start + done_in_batch
+            effective_total = max(total_chunks, completed_offset + doc_completed)
+            if effective_total <= 0:
+                return
+            completed = min(effective_total, completed_offset + doc_completed)
+            overall_pct = min(54, 10 + int(44 * completed / effective_total))
+            # Structured per-chunk progress event without `message` so the UI
+            # progress bar increments smoothly without flooding the Developer Log.
+            _emit(
+                on_progress,
+                type="progress",
+                stage="embedding",
+                completed=completed,
+                total=effective_total,
+                percent=overall_pct,
+                filename=filename,
+            )
+
+        vectors, _stub = pipeline_embed_texts(texts, on_chunk=_on_chunk)
+        doc_completed = batch_start + len(vectors)
+        return vectors
+
+    return _embed
 
 
 def _resolve_document_types(
@@ -160,52 +271,48 @@ def build_collection(
     corpus_id: int | None = None
     chunk_count = 0
     try:
-        for index, path in enumerate(paths, start=1):
+        prepared, total_chunks = _prepare_documents(
+            paths, resolved_types, counts, on_progress
+        )
+        if total_chunks > 0:
             _emit(
                 on_progress,
                 type="progress",
-                stage="ingest",
-                level="info",
-                percent=10 + int(40 * (index - 1) / max(len(paths), 1)),
-                message=f"Converting and ingesting {path.name} ({index}/{len(paths)}).",
+                stage="embedding",
+                completed=0,
+                total=total_chunks,
+                percent=10,
             )
-            convert_started = time.perf_counter()
-            filename, markdown = load_cleaned_markdown(path)
-            convert_ms = int((time.perf_counter() - convert_started) * 1000)
-            _emit(
-                on_progress,
-                type="log",
-                stage="ingest",
-                level="debug",
-                message=(
-                    f"Converted {filename} to {len(markdown)} characters of Markdown "
-                    f"in {convert_ms} ms."
-                ),
-            )
-            doc_type = resolved_types[index - 1]
-            target_tokens = max_tokens_for_document_type(doc_type)
-            type_label = doc_type or "unspecified"
+        completed_offset = 0
+        for doc in prepared:
+            target_tokens = max_tokens_for_document_type(doc.doc_type)
+            type_label = doc.doc_type or "unspecified"
             embed_started = time.perf_counter()
+            conn = ensure_connection(conn)
             result = ingest_markdown(
-                markdown,
-                filename,
-                document_type=doc_type,
+                doc.markdown,
+                doc.filename,
+                document_type=doc.doc_type,
                 connection=conn,
                 corpus_id=corpus_id,
                 session_id=session_id,
-                embed_fn=_embed_chunks,
-                page_count=counts[index - 1].pages,
+                embed_fn=_make_embed_fn(
+                    doc.filename, completed_offset, total_chunks, on_progress
+                ),
+                page_count=doc.page_count,
+                precomputed_chunks=doc.chunks,
             )
             embed_ms = int((time.perf_counter() - embed_started) * 1000)
             corpus_id = result.corpus_id
             chunk_count += result.chunk_count
+            completed_offset += len(doc.chunks)
             _emit(
                 on_progress,
                 type="log",
                 stage="embed",
                 level="info",
                 message=(
-                    f"{filename}: corpus {corpus_id}, {result.chunk_count} chunks "
+                    f"{doc.filename}: corpus {corpus_id}, {result.chunk_count} chunks "
                     f"({type_label}, {target_tokens} tokens, 25% overlap) "
                     f"embedded in {embed_ms} ms."
                 ),
@@ -247,6 +354,7 @@ def build_collection(
             )
 
         fit_started = time.perf_counter()
+        conn = ensure_connection(conn)
         fit_result = fit_corpus(
             corpus_id,
             connection=conn,
@@ -378,56 +486,49 @@ def increment_collection(
             )
 
         new_chunks = 0
-        for index, path in enumerate(paths, start=1):
+        prepared, total_chunks = _prepare_documents(
+            paths, resolved_types, counts, on_progress, corpus_id=corpus_id
+        )
+        if total_chunks > 0:
             _emit(
                 on_progress,
                 type="progress",
-                stage="ingest",
-                level="info",
-                percent=10 + int(40 * (index - 1) / max(len(paths), 1)),
-                message=(
-                    f"Converting and ingesting new document {path.name} "
-                    f"({index}/{len(paths)}) into collection {corpus_id}."
-                ),
+                stage="embedding",
+                completed=0,
+                total=total_chunks,
+                percent=10,
             )
-            convert_started = time.perf_counter()
-            filename, markdown = load_cleaned_markdown(path)
-            convert_ms = int((time.perf_counter() - convert_started) * 1000)
-            _emit(
-                on_progress,
-                type="log",
-                stage="ingest",
-                level="debug",
-                message=(
-                    f"Converted {filename} to {len(markdown)} characters of Markdown "
-                    f"in {convert_ms} ms."
-                ),
-            )
-            doc_type = resolved_types[index - 1]
-            target_tokens = max_tokens_for_document_type(doc_type)
-            type_label = doc_type or "unspecified"
+        completed_offset = 0
+        for doc in prepared:
+            target_tokens = max_tokens_for_document_type(doc.doc_type)
+            type_label = doc.doc_type or "unspecified"
             embed_started = time.perf_counter()
+            conn = ensure_connection(conn)
             result = ingest_markdown(
-                markdown,
-                filename,
-                document_type=doc_type,
+                doc.markdown,
+                doc.filename,
+                document_type=doc.doc_type,
                 connection=conn,
                 corpus_id=corpus_id,
                 session_id=session_id,
-                embed_fn=_embed_chunks,
-                page_count=counts[index - 1].pages,
+                embed_fn=_make_embed_fn(
+                    doc.filename, completed_offset, total_chunks, on_progress
+                ),
+                page_count=doc.page_count,
+                precomputed_chunks=doc.chunks,
             )
             embed_ms = int((time.perf_counter() - embed_started) * 1000)
             if result.corpus_id != corpus_id:
                 raise IngestError("incremental ingest started a new corpus")
             new_chunks += result.chunk_count
+            completed_offset += len(doc.chunks)
             _emit(
                 on_progress,
                 type="log",
                 stage="embed",
                 level="info",
                 message=(
-                    f"{filename}: kept collection {corpus_id}, added {result.chunk_count} "
+                    f"{doc.filename}: kept collection {corpus_id}, added {result.chunk_count} "
                     f"chunks ({type_label}, {target_tokens} tokens, 25% overlap) "
                     f"in {embed_ms} ms."
                 ),
@@ -467,6 +568,7 @@ def increment_collection(
             )
 
         fit_started = time.perf_counter()
+        conn = ensure_connection(conn)
         fit_result = fine_tune_corpus(
             corpus_id,
             connection=conn,

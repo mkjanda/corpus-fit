@@ -3,7 +3,7 @@ import { CrawlValidationError, validateCrawlRequest } from "@/lib/crawl";
 import { crawlUrlViaPython } from "@/lib/python-service";
 
 export const runtime = "nodejs";
-export const maxDuration = 120;
+export const dynamic = "force-dynamic";
 
 export async function POST(request: Request) {
   const rawBody = await request.json().catch(() => null);

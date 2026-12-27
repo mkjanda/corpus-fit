@@ -1,0 +1,200 @@
+import type { LogLevel } from "./log";
+
+export type EmbeddingProgressState = {
+  active: boolean;
+  completed: number;
+  total: number;
+  filename: string | null;
+};
+
+export const EMPTY_EMBEDDING_PROGRESS: EmbeddingProgressState = {
+  active: false,
+  completed: 0,
+  total: 0,
+  filename: null,
+};
+
+export type TrainStreamEvent = {
+  type?: string;
+  level?: LogLevel;
+  stage?: string;
+  message?: string;
+  percent?: number;
+  completed?: number;
+  total?: number;
+  filename?: string;
+  corpus_id?: number;
+  document_count?: number;
+  chunk_count?: number;
+  elapsed_ms?: number;
+  reconstruction_loss?: number;
+};
+
+export function parseTrainStreamLine(line: string): TrainStreamEvent | null {
+  const trimmed = line.trim();
+  if (!trimmed) {
+    return null;
+  }
+  return JSON.parse(trimmed) as TrainStreamEvent;
+}
+
+export function isHeartbeatEvent(event: TrainStreamEvent): boolean {
+  return event.type === "heartbeat";
+}
+
+export function isEmbeddingProgressEvent(
+  event: TrainStreamEvent,
+): event is TrainStreamEvent & { completed: number; total: number } {
+  return (
+    event.type === "progress" &&
+    event.stage === "embedding" &&
+    typeof event.completed === "number" &&
+    Number.isFinite(event.completed) &&
+    typeof event.total === "number" &&
+    Number.isFinite(event.total) &&
+    event.total > 0
+  );
+}
+
+export function shouldLogTrainEvent(event: TrainStreamEvent): boolean {
+  if (isHeartbeatEvent(event) || isEmbeddingProgressEvent(event)) {
+    return false;
+  }
+  return Boolean(event.message);
+}
+
+export function embeddingProgressPercent(completed: number, total: number): number {
+  if (!Number.isFinite(total) || total <= 0) {
+    return 0;
+  }
+  const clamped = Math.max(0, Math.min(total, Number.isFinite(completed) ? completed : 0));
+  return Math.round((clamped / total) * 100);
+}
+
+export function formatEmbeddingProgressLabel(completed: number, total: number): string {
+  const safeTotal = Math.max(0, Math.trunc(total));
+  const safeCompleted = Math.max(0, Math.min(safeTotal, Math.trunc(completed)));
+  const pct = embeddingProgressPercent(safeCompleted, safeTotal);
+  const unit = safeTotal === 1 ? "chunk" : "chunks";
+  return `Embedded ${safeCompleted.toLocaleString("en-US")} / ${safeTotal.toLocaleString("en-US")} ${unit} · ${pct}%`;
+}
+
+export type EmbeddingProgressStore = {
+  getSnapshot: () => EmbeddingProgressState;
+  subscribe: (listener: () => void) => () => void;
+  update: (completed: number, total: number, filename?: string | null) => void;
+  flush: () => void;
+  reset: () => void;
+};
+
+type ScheduleFn = (cb: () => void) => number;
+type CancelFn = (id: number) => void;
+
+/**
+ * Coalesced store for per-chunk embedding progress.
+ *
+ * Updates arriving faster than one animation frame are merged before notifying
+ * subscribers so only the progress bar re-renders (at most once per frame) and
+ * the rest of the page stays idle during large embedding runs.
+ */
+export function createEmbeddingProgressStore(options?: {
+  scheduleFrame?: ScheduleFn;
+  cancelFrame?: CancelFn;
+}): EmbeddingProgressStore {
+  const scheduleFrame: ScheduleFn =
+    options?.scheduleFrame ??
+    ((cb) =>
+      typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame(cb)
+        : (setTimeout(cb, 16) as unknown as number));
+  const cancelFrame: CancelFn =
+    options?.cancelFrame ??
+    ((id) => {
+      if (typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(id);
+      } else {
+        clearTimeout(id);
+      }
+    });
+
+  let snapshot: EmbeddingProgressState = EMPTY_EMBEDDING_PROGRESS;
+  let pending: EmbeddingProgressState | null = null;
+  let frameId: number | null = null;
+  const listeners = new Set<() => void>();
+
+  const emit = () => {
+    for (const listener of listeners) {
+      listener();
+    }
+  };
+
+  const commit = (next: EmbeddingProgressState) => {
+    if (
+      snapshot.active === next.active &&
+      snapshot.completed === next.completed &&
+      snapshot.total === next.total &&
+      snapshot.filename === next.filename
+    ) {
+      return;
+    }
+    snapshot = next;
+    emit();
+  };
+
+  const flush = () => {
+    if (frameId !== null) {
+      cancelFrame(frameId);
+      frameId = null;
+    }
+    if (pending !== null) {
+      const next = pending;
+      pending = null;
+      commit(next);
+    }
+  };
+
+  const update = (completed: number, total: number, filename?: string | null) => {
+    if (!Number.isFinite(total) || total <= 0) {
+      return;
+    }
+    const clamped = Math.max(0, Math.min(total, Math.trunc(completed)));
+    pending = {
+      active: true,
+      completed: clamped,
+      total: Math.trunc(total),
+      filename: filename ?? snapshot.filename ?? null,
+    };
+    if (frameId === null) {
+      frameId = scheduleFrame(() => {
+        frameId = null;
+        if (pending !== null) {
+          const next = pending;
+          pending = null;
+          commit(next);
+        }
+      });
+    }
+  };
+
+  const reset = () => {
+    if (frameId !== null) {
+      cancelFrame(frameId);
+      frameId = null;
+    }
+    pending = null;
+    commit(EMPTY_EMBEDDING_PROGRESS);
+  };
+
+  return {
+    getSnapshot: () => snapshot,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    update,
+    flush,
+    reset,
+  };
+}
