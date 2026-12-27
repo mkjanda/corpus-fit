@@ -1,9 +1,29 @@
+import type { NormalizedCrawlRequest } from "./crawl";
 import type { DocumentTypeSelection } from "./document-types";
 
 const DEFAULT_PYTHON_URL = "http://127.0.0.1:8000";
 
 export function pythonServiceUrl(): string {
   return process.env.PYTHON_SERVICE_URL || DEFAULT_PYTHON_URL;
+}
+
+export function buildPythonCrawlPayload(request: NormalizedCrawlRequest) {
+  return {
+    url: request.url,
+    crawl_same_domain: request.crawlSameDomain,
+    max_pages: request.maxPages,
+    max_depth: request.maxDepth,
+    remaining_page_budget: request.remainingPageBudget,
+  };
+}
+
+export async function crawlUrlViaPython(
+  request: NormalizedCrawlRequest,
+): Promise<Response> {
+  return pythonFetch("/crawl", {
+    method: "POST",
+    body: JSON.stringify(buildPythonCrawlPayload(request)),
+  });
 }
 
 export function buildCollectionFormData(params: {

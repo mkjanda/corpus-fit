@@ -8,8 +8,8 @@ The intended default collection is the 1911 Encyclopædia Britannica. That encod
 
 ## Features
 
-- Training page at `/`: upload documents, train a collection, ask questions, and read a rewritten answer plus the retrieved passages
-- User collections from PDF, Word (`.docx`), Markdown, plain text, and tab-delimited (`.tab`) files
+- Training page at `/`: upload documents or fetch/crawl webpages, train a collection, ask questions, and read a rewritten answer plus the retrieved passages
+- User collections from PDF, Word (`.docx`), Markdown, plain text, tab-delimited (`.tab`) files, and fetched/crawled webpages (Playwright headless Chromium DOM extraction with HTML fallback, same-domain BFS link crawling, and SSRF protection)
 - Incremental addition to a trained user collection fine-tunes that collection only
 - Two-stage retrieval: 256-dimensional manifold search followed by 1500-dimensional re-ranking
 - On-screen developer log with selectable verbosity (`error`, `warn`, `info`, `debug`) and color-coded levels
@@ -17,7 +17,7 @@ The intended default collection is the 1911 Encyclopædia Britannica. That encod
 - 20 questions per day per session
 - 50 pages of uploaded documents per collection, including documents already trained
 
-After retrieval, the ask path rewrites the answer with local Qwen chat when Ollama is reachable. The default chat model is `qwen3:14b` (`QWEN_CHAT_MODEL`). Embeddings still use `QWEN_EMBED_MODEL`, default `qwen3-embedding:latest`. The chat model is not used for embeddings. Retrieved passages stay available under the answer. If Ollama or the chat model is unavailable, the answer falls back to the re-ranked passages and says so. URL ingestion, Britannica search, highlighted answer spans, and optional display name or PIN are not implemented on this branch.
+After retrieval, the ask path rewrites the answer with local Qwen chat when Ollama is reachable. The default chat model is `qwen3:14b` (`QWEN_CHAT_MODEL`). Embeddings still use `QWEN_EMBED_MODEL`, default `qwen3-embedding:latest`. The chat model is not used for embeddings. Retrieved passages stay available under the answer. If Ollama or the chat model is unavailable, the answer falls back to the re-ranked passages and says so. Britannica search, highlighted answer spans, and optional display name or PIN are not implemented on this branch.
 
 ## Architecture
 
@@ -44,9 +44,9 @@ Reduced vectors and original embeddings are both stored. At query time the 256-d
 
 ## Training page
 
-The home page is the training and question interface. It shows live status for the Python service, local Qwen, MariaDB, and the daily question count. On laptop and desktop widths (960px and wider), upload and training sit in the left column and asking and answers sit in the right column. On narrower phone screens, those sections stay in a single-column stack.
+The home page is the training and question interface. It shows live status for the Python service, local Qwen, MariaDB, and the daily question count. On laptop and desktop widths (960px and wider), upload and training sit in the left column (2/5 width, 40%) and asking and answers sit in the right column (3/5 width, 60%). On narrower phone screens, those sections stay in a single-column stack.
 
-Upload PDF, Word, Markdown, text, or `.tab` files with the file button or drag-and-drop area, optionally mark each document as Fiction (128-token chunks) or Nonfiction (512-token chunks) or leave it unspecified (256-token chunks, all with 25% overlap), remove files that are not yet trained, then train. Progress messages stream while the run converts, embeds, trains, and projects. After a successful train, ask questions against that collection. The answer panel shows the local Qwen rewrite when chat is available and lists the retrieved passages inside a bounded scrollable container so long answers stay readable without pushing the developer log out of view.
+Upload PDF, Word, Markdown, text, or `.tab` files with the file button or drag-and-drop area—or enter an `http://`/`https://` webpage URL to extract readable Markdown and optionally crawl same-domain links (enabled by default with a configurable max-pages cap). Crawled pages stage as `.md` documents with `# Title` and `Source:` headers, support per-document Fiction (128-token chunks) or Nonfiction (512-token chunks) or unspecified (256-token chunks, all with 25% overlap) radios, can be removed before training, and count toward the same 50-page limit. Progress messages stream while the run converts, embeds, trains, and projects. After a successful train, ask questions against that collection. The answer panel shows the local Qwen rewrite when chat is available and lists the retrieved passages inside a bounded scrollable container so long answers stay readable without pushing the developer log out of view.
 
 PDF page counts are read from the file. Word, Markdown, plain text, and `.tab` files do not carry a reliable printed page count, so those files are estimated at 3,000 characters per page. The page and the train endpoints both enforce a 50-page collection limit. That limit covers the whole collection, including documents that were already trained.
 
@@ -62,7 +62,7 @@ Incremental training continues from the saved autoencoder weights for that corpu
 
 ## Developer log
 
-The interface includes a developer log that records uploads, removals, page-limit checks, training progress, incremental training, retrieval steps, question counts, timings, and errors. Training records the reconstruction loss from comparing the forward-pass input matrix with the decoder reconstruction. A question records the nearest-neighbor 256-d candidate count and each kept hit's 256-d and 1500-d scores. On laptop and desktop widths (`960px` and wider), the log stays open in a bottom dock sized so 8–12 entries remain visible alongside the two-column workspace while long answers and cited passages scroll inside the answer panel. On phone widths (`<= 700px`), the log collapses by default into a compact bottom bar with a live latest-entry preview and expands into a scrollable drawer on demand. Verbosity is selectable (`error`, `warn`, `info`, `debug`). Choosing a level shows that level and every stricter one. Entries are color-coded by level. The log can be cleared.
+The interface includes a developer log that records uploads, webpage crawls (engine used: headless Chromium vs HTML fallback, pages extracted, same-domain links discovered and followed, skipped URLs or budget stops), removals, page-limit checks, training progress, incremental training, retrieval steps, question counts, timings, and errors. Training records the reconstruction loss from comparing the forward-pass input matrix with the decoder reconstruction. A question records the nearest-neighbor 256-d candidate count and each kept hit's 256-d and 1500-d scores. On laptop and desktop widths (`960px` and wider), the log stays open in a bottom dock sized so 8–12 entries remain visible alongside the two-column workspace while long answers and cited passages scroll inside the answer panel. On phone widths (`<= 700px`), the log collapses by default into a compact bottom bar with a live latest-entry preview and expands into a scrollable drawer on demand. Verbosity is selectable (`error`, `warn`, `info`, `debug`). Choosing a level shows that level and every stricter one. Entries are color-coded by level. The log can be cleared.
 
 ## Stack
 
@@ -77,7 +77,7 @@ No accounts. A long random token is stored in an httpOnly cookie on first use an
 
 ## Status
 
-Résumé project. User-collection training, incremental training, retrieval, local Qwen answer rewrite, the training page, and the synthetic known-item evaluator are implemented on this branch. The Britannica encoder and index, third-party language-model answers, and URL collection builds are not included.
+Résumé project. User-collection training, incremental training, webpage URL extraction and same-domain crawling, retrieval, local Qwen answer rewrite, the training page, and the synthetic known-item evaluator are implemented on this branch. The Britannica encoder and index and third-party language-model answers are not included.
 
 ## Setup
 
@@ -109,7 +109,7 @@ The web app listens on http://localhost:3000.
 npm test
 ```
 
-The unit tests cover the 50-page estimate, the combined collection page cap, supported upload extensions (including `.tab`), the 20-question daily cap, log verbosity filtering, and ask-answer formatting for a successful rewrite and a passage fallback. They do not need MariaDB.
+The unit tests cover the 50-page estimate, the combined collection page cap, supported upload extensions (including `.tab`), the 20-question daily cap, log verbosity filtering, `/api/crawl` validation and proxying, and ask-answer formatting for a successful rewrite and a passage fallback. They do not need MariaDB.
 
 Python tests (from `services/python`):
 
@@ -125,10 +125,13 @@ Python service (from `services/python`):
 python -m venv .venv
 .venv\Scripts\activate
 pip install -r requirements.txt
+playwright install chromium
 python -m corpusfit
 ```
 
-On Unix, activate with `source .venv/bin/activate`.
+On Unix, activate with `source .venv/bin/activate`. You can also install from `services/python/pyproject.toml` with `pip install -e ".[browser]"` followed by `playwright install chromium`.
+
+`playwright install chromium` enables headless Chromium rendering for `/crawl` so JavaScript-rendered pages and dynamically injected `<a href>` links are extracted from the live DOM. If Playwright or Chromium is unavailable at runtime, `/crawl` automatically falls back to the built-in HTML parser and reports `html-fallback` in the response and developer log. All seed URLs, crawled links, and redirects are validated against SSRF rules (`http://` and `https://` only; DNS is resolved and loopback, private, link-local, multicast, CGNAT, and reserved addresses are blocked).
 
 `pip install torch` does not install the same build on every OS. The current PyPI Windows wheel is CPU-only (`2.16.0+cpu`, `torch.version.cuda` is unset). The current PyPI Linux wheel is CUDA-capable (`2.16.0+cu132`). `pip install -r requirements.txt` follows that default, so Linux gets a CUDA-capable Torch and Windows gets a CPU Torch.
 
@@ -146,7 +149,7 @@ python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda
 
 A Windows GPU install should print a `+cu132` version. If the NVIDIA driver is older than CUDA 13.2, use the matching index from the PyTorch install selector instead of `cu132`.
 
-The service listens on http://127.0.0.1:8000 and exposes `/health`, `/embed`, `/train`, `/project`, `/pages`, `/collections/build`, `/collections/increment`, and `/retrieve`. `/health` reports the selected compute device and the configured chat model. Until a third-party embedding model is configured, `/embed` returns deterministic stub vectors for local pipeline checks. The web train path calls local Qwen embeddings when that service is reachable. After retrieval, the web ask path rewrites the answer with the local chat model when Ollama lists that model. Local Qwen stays on Ollama at `http://127.0.0.1:11434`; CorpusFit does not reimplement those embeddings or the chat model. If that process already uses the GPU, autoencoder training, projection, and in-process matrix work still use CUDA when Torch can allocate on it.
+The service listens on http://127.0.0.1:8000 and exposes `/health`, `/embed`, `/train`, `/project`, `/pages`, `/crawl`, `/collections/build`, `/collections/increment`, and `/retrieve`. `/health` reports the selected compute device and the configured chat model. Until a third-party embedding model is configured, `/embed` returns deterministic stub vectors for local pipeline checks. The web train path calls local Qwen embeddings when that service is reachable. After retrieval, the web ask path rewrites the answer with the local chat model when Ollama lists that model. Local Qwen stays on Ollama at `http://127.0.0.1:11434`; CorpusFit does not reimplement those embeddings or the chat model. If that process already uses the GPU, autoencoder training, projection, and in-process matrix work still use CUDA when Torch can allocate on it.
 
 Device selection probes Torch CUDA first, then CuPy if that library is already installed. If no GPU is present, or Torch cannot use a CUDA runtime, the service logs the choice and uses NumPy on CPU. A GPU is not required. `CORPUSFIT_DEVICE=cpu` keeps the CPU path even when a GPU is visible.
 

@@ -17,11 +17,20 @@ from pydantic import BaseModel, Field
 from corpusfit import EMBEDDING_DIM, MANIFOLD_DIM
 from corpusfit.autoencoder import Autoencoder
 from corpusfit.chunk import parse_document_types_values
+from corpusfit.crawl import (
+    CrawlError,
+    DEFAULT_MAX_DEPTH,
+    DEFAULT_MAX_PAGES,
+    DEFAULT_PAGE_TIMEOUT_S,
+    DEFAULT_TOTAL_TIMEOUT_S,
+    SSRFError,
+    crawl_site,
+)
 from corpusfit.device import selected_device_info
 from corpusfit.embed import embed_texts
 from corpusfit.fit import FitError
 from corpusfit.ingest import IngestError, connect
-from corpusfit.pages import PageLimitError
+from corpusfit.pages import PAGE_LIMIT, PageLimitError
 from corpusfit.pipeline import (
     ask_collection,
     build_collection,
@@ -57,6 +66,16 @@ class AskRequest(BaseModel):
     question: str
     corpus_id: int
     session_id: str
+
+
+class CrawlRequest(BaseModel):
+    url: str
+    crawl_same_domain: bool = True
+    max_pages: int = Field(default=DEFAULT_MAX_PAGES, ge=1, le=PAGE_LIMIT)
+    max_depth: int = Field(default=DEFAULT_MAX_DEPTH, ge=0, le=5)
+    remaining_page_budget: int = Field(default=PAGE_LIMIT, ge=0, le=PAGE_LIMIT)
+    page_timeout_s: float = Field(default=DEFAULT_PAGE_TIMEOUT_S, ge=1.0, le=30.0)
+    total_timeout_s: float = Field(default=DEFAULT_TOTAL_TIMEOUT_S, ge=5.0, le=120.0)
 
 
 def _as_matrix(vectors: list[list[float]]) -> np.ndarray:
@@ -190,6 +209,28 @@ async def pages(files: list[UploadFile] = File(...)) -> dict:
             return page_counts_payload(paths)
         except PageLimitError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/crawl")
+def crawl_http(payload: CrawlRequest) -> dict:
+    """Extract readable Markdown from a URL and optionally BFS-crawl same-domain links."""
+    try:
+        result = crawl_site(
+            payload.url,
+            crawl_same_domain=payload.crawl_same_domain,
+            max_pages=payload.max_pages,
+            max_depth=payload.max_depth,
+            remaining_page_budget=payload.remaining_page_budget,
+            page_timeout_s=payload.page_timeout_s,
+            total_timeout_s=payload.total_timeout_s,
+        )
+    except SSRFError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except CrawlError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"crawl failed: {exc}") from exc
+    return result.to_dict()
 
 
 def _parse_document_types_form(

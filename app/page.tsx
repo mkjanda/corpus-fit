@@ -19,6 +19,13 @@ import {
   type PageMethod,
 } from "@/lib/limits";
 import {
+  DEFAULT_CRAWL_MAX_PAGES,
+  crawledPageToFile,
+  summarizeSkippedUrls,
+  validateCrawlUrl,
+  type CrawlResponse,
+} from "@/lib/crawl";
+import {
   chunkWindowSummary,
   type DocumentType,
   type DocumentTypeSelection,
@@ -43,6 +50,7 @@ type PendingFile = {
   detail: string;
   trained: boolean;
   documentType: DocumentTypeSelection;
+  sourceUrl?: string;
 };
 
 type Quota = {
@@ -123,6 +131,10 @@ export default function HomePage() {
   const booted = useRef(false);
   const [files, setFiles] = useState<PendingFile[]>([]);
   const [dragOver, setDragOver] = useState(false);
+  const [crawlUrl, setCrawlUrl] = useState("");
+  const [crawlSameDomain, setCrawlSameDomain] = useState(true);
+  const [crawlMaxPages, setCrawlMaxPages] = useState(DEFAULT_CRAWL_MAX_PAGES);
+  const [crawling, setCrawling] = useState(false);
   const [training, setTraining] = useState(false);
   const [progress, setProgress] = useState(0);
   const [progressMessage, setProgressMessage] = useState("No training run yet.");
@@ -366,6 +378,184 @@ export default function HomePage() {
     event.preventDefault();
     setDragOver(false);
     void addFiles(event.dataTransfer.files);
+  }
+
+  async function onCrawl(event: FormEvent) {
+    event.preventDefault();
+    if (crawling || training) {
+      return;
+    }
+    setFileError("");
+
+    let normalizedUrl: string;
+    try {
+      normalizedUrl = validateCrawlUrl(crawlUrl);
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Enter a valid http:// or https:// URL.";
+      setFileError(message);
+      append("error", "crawl", message);
+      return;
+    }
+
+    const remainingBudget = Math.max(0, PAGE_LIMIT - pageTotal);
+    if (remainingBudget <= 0) {
+      const message = `Collection already has ${pageTotal} of ${PAGE_LIMIT} pages. Remove files before crawling more webpages.`;
+      setFileError(message);
+      append("error", "crawl", message);
+      return;
+    }
+
+    const requestedMaxPages = crawlSameDomain
+      ? Math.max(1, Math.min(crawlMaxPages || DEFAULT_CRAWL_MAX_PAGES, PAGE_LIMIT))
+      : 1;
+
+    setCrawling(true);
+    append(
+      "info",
+      "crawl",
+      `Crawling ${normalizedUrl} (same-domain=${crawlSameDomain ? "on" : "off"}, maxPages=${requestedMaxPages}, budget=${remainingBudget} pages)…`,
+    );
+
+    try {
+      const response = await fetch("/api/crawl", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          url: normalizedUrl,
+          crawlSameDomain,
+          maxPages: requestedMaxPages,
+          remainingPageBudget: remainingBudget,
+        }),
+      });
+      const payload = (await response.json().catch(() => ({}))) as Partial<CrawlResponse> & {
+        error?: string;
+      };
+      if (!response.ok) {
+        const message = payload.error || `Crawl failed with HTTP ${response.status}.`;
+        setFileError(message);
+        append("error", "crawl", message);
+        return;
+      }
+
+      const engineLabel =
+        payload.engine === "playwright"
+          ? "Playwright headless Chromium"
+          : "HTML fallback parser";
+      const pages = payload.pages || [];
+      const skipped = payload.skipped || [];
+      const crawlErrors = payload.errors || [];
+
+      if (payload.engine === "html-fallback" && payload.fallback_reason) {
+        append(
+          "warn",
+          "crawl",
+          `Headless Chromium unavailable (${payload.fallback_reason}); used ${engineLabel}.`,
+        );
+      }
+
+      append(
+        "info",
+        "crawl",
+        `Extracted ${pages.length} page(s) (${payload.total_estimated_pages ?? 0} est. pages) via ${engineLabel} in ${payload.elapsed_ms ?? 0} ms.`,
+      );
+
+      if (payload.crawl_same_domain) {
+        append(
+          "info",
+          "crawl",
+          `Same-domain crawl on ${payload.domain || "host"}: ${payload.links_discovered ?? 0} same-domain link(s) discovered, ${payload.links_followed ?? 0} followed.`,
+        );
+      }
+
+      if (payload.stopped_reason === "page_budget") {
+        append(
+          "warn",
+          "crawl",
+          `Crawl stopped at the remaining ${PAGE_LIMIT}-page collection budget (${remainingBudget} pages available).`,
+        );
+      } else if (payload.stopped_reason === "timeout") {
+        append("warn", "crawl", "Crawl stopped because the total crawl timeout was reached.");
+      } else if (payload.stopped_reason === "max_pages") {
+        append(
+          "debug",
+          "crawl",
+          `Crawl reached max-pages limit (${payload.max_pages ?? requestedMaxPages}).`,
+        );
+      }
+
+      if (skipped.length > 0) {
+        const summary = summarizeSkippedUrls(skipped);
+        const hasSsrf = skipped.some((item) => item.reason.startsWith("ssrf-blocked"));
+        append(
+          hasSsrf ? "warn" : "debug",
+          "crawl",
+          `Skipped ${skipped.length} URL(s): ${summary}.`,
+        );
+      }
+
+      for (const item of crawlErrors) {
+        append("warn", "crawl", `Failed to crawl ${item.url}: ${item.error}`);
+      }
+
+      if (pages.length === 0) {
+        const message =
+          payload.stopped_reason === "page_budget"
+            ? `Page exceeded the remaining ${remainingBudget}-page collection budget.`
+            : "No readable text could be staged from that URL.";
+        setFileError(message);
+        append("warn", "crawl", message);
+        return;
+      }
+
+      const existingNames = new Set(files.map((item) => item.file.name));
+      const now = Date.now();
+      const staged: PendingFile[] = pages.map((page, index) => {
+        const file = crawledPageToFile(page, existingNames);
+        const estPages =
+          typeof page.estimated_pages === "number" && page.estimated_pages > 0
+            ? page.estimated_pages
+            : estimatePagesFromText(page.markdown);
+        return {
+          id: `crawl-${now}-${index}-${file.name}`,
+          file,
+          pages: estPages,
+          method: "character-estimate",
+          detail: `Crawled from ${page.url} (${page.characters} chars, estimated ${estPages} page${estPages === 1 ? "" : "s"}).`,
+          trained: false,
+          documentType: null,
+          sourceUrl: page.url,
+        };
+      });
+
+      const next = [...files, ...staged];
+      setFiles(next);
+      setCrawlUrl("");
+
+      const counted = totalPages(next.map((item) => item.pages));
+      if (isOverPageLimit(counted)) {
+        const message = trainedCorpusId
+          ? `This collection would be ${counted} pages including documents already trained. Remove new files until the total is ${PAGE_LIMIT} or fewer.`
+          : `This collection would be ${counted} pages. Remove files until the total is ${PAGE_LIMIT} or fewer.`;
+        setFileError(message);
+        append("error", "pages", `Collection is ${counted} pages (limit ${PAGE_LIMIT}).`);
+      }
+
+      if (trainedCorpusId) {
+        setCollectionDirty(true);
+        append(
+          "info",
+          "crawl",
+          `Collection ${trainedCorpusId} is still trained. Staged webpage documents wait for an incremental train.`,
+        );
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Webpage crawl request failed.";
+      setFileError(message);
+      append("error", "crawl", message);
+    } finally {
+      setCrawling(false);
+    }
   }
 
   async function onTrain() {
@@ -812,8 +1002,8 @@ export default function HomePage() {
                   </span>
                 </div>
                 <p className="hint">
-                  PDF, Word (.docx), Markdown, text, or .tab · {PAGE_LIMIT}-page limit including
-                  trained documents.
+                  PDF, Word (.docx), Markdown, text, .tab, or webpage URL · {PAGE_LIMIT}-page limit
+                  including trained documents.
                 </p>
                 <div
                   className={`dropzone${dragOver ? " dragover" : ""}`}
@@ -843,6 +1033,67 @@ export default function HomePage() {
                   </label>
                 </div>
 
+                <form className="url-crawl-form" onSubmit={onCrawl}>
+                  <div className="url-crawl-row">
+                    <label htmlFor="crawl-url" className="sr-only">
+                      Webpage URL to fetch or crawl
+                    </label>
+                    <input
+                      id="crawl-url"
+                      type="url"
+                      value={crawlUrl}
+                      onChange={(event) => setCrawlUrl(event.target.value)}
+                      placeholder="https://example.com/docs"
+                      disabled={crawling || training}
+                      autoComplete="off"
+                      spellCheck={false}
+                    />
+                    <button
+                      type="submit"
+                      className="secondary url-crawl-submit"
+                      disabled={crawling || training || !crawlUrl.trim()}
+                    >
+                      {crawling
+                        ? "Crawling…"
+                        : crawlSameDomain
+                          ? "Crawl"
+                          : "Fetch URL"}
+                    </button>
+                  </div>
+                  <div className="url-crawl-options">
+                    <label className="crawl-toggle">
+                      <input
+                        type="checkbox"
+                        checked={crawlSameDomain}
+                        onChange={(event) => setCrawlSameDomain(event.target.checked)}
+                        disabled={crawling || training}
+                      />
+                      <span>Crawl same-domain links</span>
+                    </label>
+                    {crawlSameDomain ? (
+                      <label className="crawl-limit">
+                        <span>Max pages</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={PAGE_LIMIT}
+                          value={crawlMaxPages}
+                          onChange={(event) => {
+                            const val = Number(event.target.value);
+                            if (Number.isFinite(val)) {
+                              setCrawlMaxPages(
+                                Math.max(1, Math.min(PAGE_LIMIT, Math.trunc(val))),
+                              );
+                            }
+                          }}
+                          disabled={crawling || training}
+                          aria-label="Maximum pages to crawl"
+                        />
+                      </label>
+                    ) : null}
+                  </div>
+                </form>
+
                 {fileError ? (
                   <p className="banner error" role="alert">
                     {fileError}
@@ -858,11 +1109,14 @@ export default function HomePage() {
                         <li key={item.id}>
                           <div className="file-row-top">
                             <div className="file-meta">
-                              <strong>{item.file.name}</strong>
+                              <strong title={item.sourceUrl || item.file.name}>
+                                {item.file.name}
+                              </strong>
                               <span>
                                 {item.pages} page{item.pages === 1 ? "" : "s"} ·{" "}
                                 {item.method === "pdf-pages" ? "counted" : "estimated"} ·{" "}
                                 {(item.file.size / 1024).toFixed(1)} KB
+                                {item.sourceUrl ? " · web" : ""}
                                 {item.trained ? " · trained" : trainedCorpusId ? " · new" : ""}
                               </span>
                             </div>
