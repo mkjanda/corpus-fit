@@ -88,6 +88,7 @@ class FineTuneCorpusTests(unittest.TestCase):
 
             cursor.fetchall.return_value = old_rows + new_rows
             cursor.execute.reset_mock()
+            cursor.executemany.reset_mock()
             result = fine_tune_corpus(
                 4,
                 connection=conn,
@@ -103,15 +104,16 @@ class FineTuneCorpusTests(unittest.TestCase):
             self.assertTrue(result.encoder_changed)
             self.assertTrue(encoder_weights_changed(before, after))
 
-            update_calls = [
-                call
-                for call in cursor.execute.call_args_list
+            update_rows = [
+                row
+                for call in cursor.executemany.call_args_list
                 if str(call.args[0]).startswith("UPDATE chunks SET vector_256")
+                for row in call.args[1]
             ]
-            self.assertEqual(len(update_calls), 9)
-            projected_ids = [call.args[1][1] for call in update_calls]
+            self.assertEqual(len(update_rows), 9)
+            projected_ids = [row[1] for row in update_rows]
             self.assertEqual(projected_ids, [100, 101, 102, 103, 104, 105, 200, 201, 202])
-            first_payload = json.loads(update_calls[0].args[1][0])
+            first_payload = json.loads(update_rows[0][0])
             self.assertEqual(len(first_payload), MANIFOLD_DIM)
 
     def test_fine_tune_requires_new_chunks(self) -> None:

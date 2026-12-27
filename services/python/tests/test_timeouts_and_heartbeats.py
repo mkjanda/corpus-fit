@@ -741,9 +741,13 @@ class DatabaseReconnectTests(unittest.TestCase):
         projected = np.zeros((5, MANIFOLD_DIM), dtype=np.float64)
 
         write_vector_256(conn, [1, 2, 3, 4, 5], projected, commit_every=2)
-        # Rows 2 and 4 trigger intermediate commits; caller commits final row 5.
+        # Batches [1,2] and [3,4] trigger intermediate commits; caller commits final batch [5].
         self.assertEqual(conn.commit.call_count, 2)
-        self.assertEqual(cursor.execute.call_count, 5)
+        self.assertEqual(cursor.executemany.call_count, 3)
+        self.assertEqual(
+            [len(call.args[1]) for call in cursor.executemany.call_args_list],
+            [2, 2, 1],
+        )
 
     def test_fit_corpus_recovers_when_connection_drops_during_training(self) -> None:
         rng = np.random.default_rng(7)
@@ -776,12 +780,13 @@ class DatabaseReconnectTests(unittest.TestCase):
         self.assertEqual(result.chunk_count, 4)
         fresh.commit.assert_called_once()
         fresh.close.assert_called_once()
-        update_calls = [
-            call
-            for call in fresh_cursor.execute.call_args_list
+        update_rows = [
+            row
+            for call in fresh_cursor.executemany.call_args_list
             if str(call.args[0]).startswith("UPDATE chunks SET vector_256")
+            for row in call.args[1]
         ]
-        self.assertEqual(len(update_calls), 4)
+        self.assertEqual(len(update_rows), 4)
 
 
 class BatchedEncodeTests(unittest.TestCase):

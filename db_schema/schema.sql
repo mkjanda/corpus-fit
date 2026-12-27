@@ -36,6 +36,7 @@ CREATE TABLE chunks (
   vector_1500 VECTOR(1500),
   vector_full MEDIUMBLOB,
   vector_256 VECTOR(256),
+  vector_32 VECTOR(32),
   metadata JSON,
   PRIMARY KEY (id),
   CONSTRAINT chunks_document

@@ -176,14 +176,25 @@ python -m corpusfit.ingest path\to\document.md
 
 CLI ingest starts a new corpus for each document. Chunking splits cleaned Markdown into offline token windows with 25% overlap (`--document-type narrative` [default] for 128 tokens / 32 overlap, `--document-type web_page` for 256 tokens / 64 overlap, `--document-type analytical` for 512 tokens / 128 overlap). `chunks.metadata` stores each chunk's `index`, `offset` (`start_char`), `end_char`, and `token_count` relative to the cleaned Markdown. The training page appends later documents to the same `corpus_id`.
 
-Train a collection autoencoder on `chunks.vector_1500`, project the rows onto the 256-d manifold, and write `chunks.vector_256`:
+Train collection autoencoders and populate `chunks.vector_256` and/or the staged `256 → 128 → 64 → 32` stepdown `chunks.vector_32`:
 
 ```
-python -m corpusfit.fit
+# Backfill chunks.vector_32 directly from existing chunks.vector_256 (does not modify vector_256)
+python -m corpusfit.fit --stage 32
+python -m corpusfit.fit --corpus-id 1 --stage 32
+
+# Verify whether saved {corpus_id}.npz matches stored chunks.vector_256 (read-only)
+python -m corpusfit.fit --corpus-id 1 --verify-256
+
+# Recalculate chunks.vector_256 only (default when --stage is omitted)
+python -m corpusfit.fit --stage 256
 python -m corpusfit.fit --corpus-id 1
+
+# Recalculate chunks.vector_256 and then chunks.vector_32
+python -m corpusfit.fit --corpus-id 1 --stage both
 ```
 
-The network is 1500 → 1024 → 512 → 256 and is trained with reconstruction loss. The encoder is saved under `services/python/var/encoders`; the decoder is discarded after training. A training checkpoint is kept beside the encoder so a later incremental run can continue from the same weights. Each corpus is fitted on its own embeddings only. After an incremental train, if the encoder changed, every chunk in that corpus is re-projected to 256-d.
+The 256-d network (`D → ... → 256`, e.g. `1500 → 1024 → 512 → 256` or `1024 → 768 → 512 → 256`) and the staged 32-d stepdown (`256 → 128 → 64 → 32`, with internal L2-normalization of `vector_256` inputs and a signed linear 32-d bottleneck) are trained with reconstruction loss. Encoders and checkpoints are saved under `services/python/var/encoders` (`{corpus_id}.npz` / `{corpus_id}.train.npz` and `{corpus_id}.32.npz` / `{corpus_id}.32.train.npz`). Each corpus is fitted on its own embeddings only. New web builds and incremental trains automatically populate both `vector_256` and `vector_32`; live retrieval continues filtering on `vector_256`.
 
 Retrieve passages for a question against one fitted corpus:
 

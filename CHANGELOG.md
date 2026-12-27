@@ -4,6 +4,13 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Staged `256 → 32` stepdown autoencoder (`chunks.vector_32`) and batched MariaDB backfill
+
+- Generalized `Autoencoder` (`services/python/corpusfit/autoencoder.py`) with configurable `bottleneck_dim` (default `MANIFOLD_DIM = 256`, plus `COARSE_DIM = 32` and `STEPDOWN_32_HIDDEN_DIMS = (128, 64)` in `corpusfit/__init__.py`), optional `bottleneck_relu: bool = True` (set `False` for the linear signed 32-d bottleneck), and `normalize_input: bool = False` (set `True` for the `256 → 32` stage so L2-normalization applies identically in `train()` and `encode()` without altering stored `chunks.vector_256`). Persisted `bottleneck_relu` and `normalize_input` in `.npz` encoder and checkpoint archives with backwards-compatible defaults (`True`, `False`) for legacy `.npz` files, and moved epoch loss accumulation on-device (`device.py` `sum_square`/`scalar_to_float`) to eliminate per-batch GPU→CPU sync stalls during training.
+- Added `vector_32 VECTOR(32)` to `db_schema/schema.sql`, `ensure_chunks_vector_32(conn)` in `services/python/corpusfit/ingest.py` (`ALTER TABLE chunks ADD COLUMN IF NOT EXISTS vector_32 VECTOR(32)`), and `.32.npz` / `.32.train.npz` path helpers + generalized bottleneck validation in `services/python/corpusfit/project.py`.
+- Updated `services/python/corpusfit/fit.py` with keyset-paginated DB reads (`WHERE chunks.id > ? ORDER BY chunks.id LIMIT ?`), batched `cursor.executemany(...)` writes with periodic commits (`write_vector_256` and `write_vector_32`), standalone `fit_vector_32_corpus(...)` and `fine_tune_vector_32_corpus(...)` trained directly on existing `chunks.vector_256` without modifying `vector_256` (with a clear error if any chunks are missing `vector_256`), `--stage 32|256|both`, and `--verify-256` to sample-check `{corpus_id}.npz` against stored `chunks.vector_256`.
+- Wired automatic `vector_32` training/fine-tuning into `build_collection` and `increment_collection` in `services/python/corpusfit/pipeline.py`, while keeping live retrieval (`retrieve.py`) filtering on `vector_256`.
+
 ### Voyage AI (`voyage-4-large`) embeddings with variable-dimension pipeline support
 
 - Added `services/python/corpusfit/voyage_embed.py` implementing Voyage AI's `POST https://api.voyageai.com/v1/embeddings` REST API using Python stdlib (`urllib.request`, zero extra dependencies):

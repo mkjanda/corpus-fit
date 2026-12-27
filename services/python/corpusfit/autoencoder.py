@@ -29,39 +29,67 @@ from pathlib import Path
 
 import numpy as np
 
-from corpusfit import EMBEDDING_DIM, HIDDEN_DIMS, MANIFOLD_DIM
+from corpusfit import (
+    COARSE_DIM,
+    EMBEDDING_DIM,
+    HIDDEN_DIMS,
+    MANIFOLD_DIM,
+    STEPDOWN_32_HIDDEN_DIMS,
+)
 from corpusfit.device import as_numpy, device_of, resolve_compute, select_device
 
 
-def hidden_dims_for_input(input_dim: int) -> tuple[int, ...]:
-    """Choose two ReLU hidden layer widths bridging ``input_dim`` to 256-d.
+def hidden_dims_for_input(
+    input_dim: int,
+    bottleneck_dim: int = MANIFOLD_DIM,
+) -> tuple[int, ...]:
+    """Choose two ReLU hidden layer widths bridging ``input_dim`` to ``bottleneck_dim``.
 
     Preserves the README's ``(1024, 512)`` widths for 1500-d and larger inputs
-    (including 2048-d Voyage embeddings) and narrows monotonically for 1024-d
-    (``768 -> 512``) and smaller Matryoshka widths.
+    (including 2048-d Voyage embeddings) targeting 256-d, narrows monotonically
+    for 1024-d (``768 -> 512``), and uses ``(128, 64)`` for the staged
+    ``256 -> 32`` stepdown.
     """
     if input_dim < 1:
         raise ValueError(f"input_dim must be positive; got {input_dim}")
-    if input_dim > 1024:
-        return HIDDEN_DIMS
-    if input_dim == 1024:
-        return (768, 512)
-    if input_dim > 512:
-        return (max(512, (input_dim * 3) // 4), 512)
-    if input_dim > MANIFOLD_DIM:
-        first = max(MANIFOLD_DIM, (input_dim * 3) // 4)
-        second = max(MANIFOLD_DIM, (input_dim * 5) // 8)
+    if bottleneck_dim < 1:
+        raise ValueError(f"bottleneck_dim must be positive; got {bottleneck_dim}")
+    if bottleneck_dim == MANIFOLD_DIM:
+        if input_dim > 1024:
+            return HIDDEN_DIMS
+        if input_dim == 1024:
+            return (768, 512)
+        if input_dim > 512:
+            return (max(512, (input_dim * 3) // 4), 512)
+        if input_dim > MANIFOLD_DIM:
+            first = max(MANIFOLD_DIM, (input_dim * 3) // 4)
+            second = max(MANIFOLD_DIM, (input_dim * 5) // 8)
+            return (first, second)
+        return (MANIFOLD_DIM, MANIFOLD_DIM)
+    if input_dim == MANIFOLD_DIM and bottleneck_dim == COARSE_DIM:
+        return STEPDOWN_32_HIDDEN_DIMS
+    if input_dim > bottleneck_dim:
+        first = max(bottleneck_dim, input_dim // 2)
+        second = max(bottleneck_dim, first // 2)
         return (first, second)
-    return (MANIFOLD_DIM, MANIFOLD_DIM)
+    return (bottleneck_dim, bottleneck_dim)
+
+
+def _l2_normalize_rows(matrix: np.ndarray) -> np.ndarray:
+    """L2-normalize each row to unit length, leaving zero vectors as zero."""
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    nonzero = norms > 1e-12
+    safe = np.where(nonzero, norms, 1.0)
+    return np.where(nonzero, matrix / safe, 0.0)
 
 
 def _relu(x: np.ndarray) -> np.ndarray:
     """Rectified linear unit: keep positive values, zero the rest.
 
     ReLU is the nonlinearity that makes the bottleneck a manifold rather than
-    a linear subspace. It is applied after every layer except the final
-    reconstruction layer, which must be free to reproduce signed embedding
-    coordinates.
+    a linear subspace. It is applied after hidden layers and optionally at the
+    bottleneck; the final reconstruction layer is always linear so it can
+    reproduce signed embedding coordinates.
     """
     return np.maximum(x, 0.0)
 
@@ -78,13 +106,13 @@ def _relu_grad(x: np.ndarray) -> np.ndarray:
 class Autoencoder:
     """Feed-forward bottleneck autoencoder for one collection's embeddings.
 
-    Layer widths are fixed by the package constants:
+    Default layer widths match the README 256-d manifold stage:
 
         1500 → 1024 → 512 → 256 → 512 → 1024 → 1500
 
-    ``bottleneck_index`` is 3, meaning the first three weight matrices are
-    the encoder (they produce the 256-d code) and the remaining three are
-    the decoder (they rebuild 1500-d from that code).
+    The same class also supports variable full-embedding widths and the staged
+    ``256 → 128 → 64 → 32`` stepdown (with optional input L2-normalization and
+    a linear signed 32-d bottleneck).
     """
 
     def __init__(
@@ -93,7 +121,10 @@ class Autoencoder:
         device: str | None = None,
         *,
         input_dim: int = EMBEDDING_DIM,
+        bottleneck_dim: int = MANIFOLD_DIM,
         hidden_dims: Sequence[int] | None = None,
+        bottleneck_relu: bool = True,
+        normalize_input: bool = False,
     ) -> None:
         # A fixed default seed keeps skeleton /train runs reproducible. Callers
         # that want a different initialisation can pass their own generator.
@@ -103,22 +134,27 @@ class Autoencoder:
         self.last_compute_device = self.device
         if int(input_dim) < 1:
             raise ValueError(f"input_dim must be positive; got {input_dim}")
+        if int(bottleneck_dim) < 1:
+            raise ValueError(f"bottleneck_dim must be positive; got {bottleneck_dim}")
         self.input_dim = int(input_dim)
+        self.bottleneck_dim = int(bottleneck_dim)
         self.hidden_dims = tuple(
             int(width)
             for width in (
                 hidden_dims
                 if hidden_dims is not None
-                else hidden_dims_for_input(self.input_dim)
+                else hidden_dims_for_input(self.input_dim, self.bottleneck_dim)
             )
         )
+        self.bottleneck_relu = bool(bottleneck_relu)
+        self.normalize_input = bool(normalize_input)
 
         # Full stack used during training. After discard_decoder() only the
         # encoder layers remain meaningful.
         dims = [
             self.input_dim,
             *self.hidden_dims,
-            MANIFOLD_DIM,
+            self.bottleneck_dim,
             *reversed(self.hidden_dims),
             self.input_dim,
         ]
@@ -127,7 +163,7 @@ class Autoencoder:
         for fan_in, fan_out in zip(dims, dims[1:]):
             # He initialisation: variance 2/fan_in is the usual choice when the
             # following activation is ReLU, and it also works for the linear
-            # output layer at this scale.
+            # output/bottleneck layers at this scale.
             scale = np.sqrt(2.0 / fan_in)
             self.weights.append(self.compute.from_numpy(rng.normal(0.0, scale, size=(fan_in, fan_out))))
             self.biases.append(self.compute.from_numpy(np.zeros(fan_out, dtype=np.float64)))
@@ -138,8 +174,8 @@ class Autoencoder:
 
     @property
     def encoder_dims(self) -> tuple[int, ...]:
-        """Layer widths from full embedding dimension through the 256-d bottleneck."""
-        return (self.input_dim, *self.hidden_dims, MANIFOLD_DIM)
+        """Layer widths from input dimension through the bottleneck."""
+        return (self.input_dim, *self.hidden_dims, self.bottleneck_dim)
 
     @property
     def parameter_device(self) -> str:
@@ -175,6 +211,23 @@ class Autoencoder:
     def _place(self, array: np.ndarray):
         return self.compute.from_numpy(np.asarray(array, dtype=np.float64))
 
+    def _prepare_inputs(self, x: np.ndarray) -> np.ndarray:
+        rows = np.asarray(x, dtype=np.float64)
+        if rows.ndim == 1:
+            rows = rows.reshape(1, -1)
+        if rows.ndim != 2 or rows.shape[1] != self.input_dim:
+            raise ValueError(f"expected vectors of shape (N, {self.input_dim})")
+        if self.normalize_input:
+            rows = _l2_normalize_rows(rows)
+        return rows
+
+    def _layer_has_relu(self, layer_index: int) -> bool:
+        if layer_index == len(self.weights) - 1:
+            return False
+        if layer_index == self.bottleneck_index - 1:
+            return self.bottleneck_relu
+        return True
+
     def _forward(self, x) -> tuple[list, list]:
         """Run the full autoencoder and keep every activation for backprop.
 
@@ -182,47 +235,45 @@ class Autoencoder:
 
         - ``activations[0]`` is the input batch.
         - ``activations[i+1]`` is the output of layer ``i``.
-        - ``preacts[i]`` is the affine result ``hidden @ W + b`` before ReLU.
+        - ``preacts[i]`` is the affine result ``hidden @ W + b`` before activation.
 
-        Hidden layers (including the 256-d bottleneck) apply ReLU. The last
-        layer is linear so the reconstruction can match the original embedding.
+        Hidden layers apply ReLU; the bottleneck applies ReLU only when
+        ``bottleneck_relu`` is True. The final reconstruction layer is linear.
         """
         self._require_decoder()
         hidden = x if not isinstance(x, np.ndarray) else self._place(x)
         self.last_compute_device = device_of(hidden)
         activations = [hidden]
         preacts: list = []
-        last = len(self.weights) - 1
         compute = self.compute
         for i in range(len(self.weights)):
             weight, bias = self._layer(i)
             z = compute.add(compute.matmul(hidden, weight), bias)
             preacts.append(z)
-            hidden = z if i == last else compute.relu(z)
+            hidden = compute.relu(z) if self._layer_has_relu(i) else z
             activations.append(hidden)
         return activations, preacts
 
     def encode(self, x: np.ndarray, *, batch_size: int = 4096) -> np.ndarray:
-        """Project 1500-d rows onto the 256-d nonlinear manifold.
+        """Project input rows onto the bottleneck manifold.
 
-        Only the encoder layers run. This is the operation used after training
-        to fill ``chunks.vector_256`` and, later, to project a question vector.
-        ReLU is applied at the bottleneck, so every stored 256-d coordinate is
-        non-negative.
+        Only the encoder layers run. When ``normalize_input`` is True, rows are
+        L2-normalized before layer 0 without mutating the caller's array.
         """
-        if x.ndim == 1:
-            x = x.reshape(1, -1)
-        if x.ndim != 2 or x.shape[1] != self.input_dim:
-            raise ValueError(f"expected vectors of shape (N, {self.input_dim})")
-        rows = np.asarray(x, dtype=np.float64)
+        rows = self._prepare_inputs(x)
         compute = self.compute
+        bottleneck_layer = self.bottleneck_index - 1
 
         def _encode_slice(slice_rows: np.ndarray) -> np.ndarray:
             hidden = self._place(slice_rows)
             self.last_compute_device = device_of(hidden)
             for i in range(self.bottleneck_index):
                 weight, bias = self._layer(i)
-                hidden = compute.relu(compute.add(compute.matmul(hidden, weight), bias))
+                z = compute.add(compute.matmul(hidden, weight), bias)
+                if i == bottleneck_layer and not self.bottleneck_relu:
+                    hidden = z
+                else:
+                    hidden = compute.relu(z)
             return compute.to_numpy(hidden)
 
         if rows.shape[0] <= batch_size:
@@ -233,24 +284,28 @@ class Autoencoder:
                 for start in range(0, rows.shape[0], batch_size)
             ]
             encoded = np.vstack(parts)
-        if encoded.shape[1] != MANIFOLD_DIM:
-            raise RuntimeError("encoder output is not 256-dimensional")
+        if encoded.shape[1] != self.bottleneck_dim:
+            raise RuntimeError(
+                f"encoder output is not {self.bottleneck_dim}-dimensional"
+            )
         return encoded
 
     def reconstruct(self, x: np.ndarray) -> np.ndarray:
         """Encode then decode. Available only while the decoder is still present."""
-        activations, _ = self._forward(x)
+        prepared = self._prepare_inputs(x)
+        activations, _ = self._forward(prepared)
         return self.compute.to_numpy(activations[-1])
 
     def reconstruction_loss(self, vectors: np.ndarray) -> float:
         """Mean squared reconstruction error over ``vectors``.
 
-        This is the training objective. It can be measured before the decoder
-        is discarded, which is useful for tests and for logging.
+        This is the training objective. When ``normalize_input`` is True, loss
+        is measured against the L2-normalized inputs that ``train()`` targets.
         """
-        recon = self.reconstruct(vectors)
-        host = np.asarray(vectors, dtype=np.float64)
-        return float(np.mean((recon - host) ** 2))
+        target = self._prepare_inputs(vectors)
+        activations, _ = self._forward(target)
+        recon = self.compute.to_numpy(activations[-1])
+        return float(np.mean((recon - target) ** 2))
 
     def train(
         self,
@@ -262,13 +317,12 @@ class Autoencoder:
     ) -> float:
         """Fit encoder and decoder to ``vectors`` with reconstruction loss.
 
-        ``vectors`` must have shape ``(N, 1500)``. Each epoch shuffles the
+        ``vectors`` must have shape ``(N, input_dim)``. Each epoch shuffles the
         rows, walks them in mini-batches, and takes a gradient step on the
-        mean squared error between the reconstruction and the original batch.
+        mean squared error between the reconstruction and the target batch.
 
-        Returns the mean reconstruction loss of the last epoch. The decoder
-        is still present when this method returns; the collection fitter
-        discards it immediately afterwards.
+        Loss is accumulated on the active compute device across mini-batches
+        and synced to host once per epoch so CUDA runs avoid per-batch stalls.
         """
         self._require_decoder()
         if vectors.ndim != 2 or vectors.shape[1] != self.input_dim:
@@ -284,24 +338,27 @@ class Autoencoder:
         data = np.asarray(vectors, dtype=np.float64)
         if not np.all(np.isfinite(data)):
             raise ValueError("training vectors must be finite")
+        if self.normalize_input:
+            data = _l2_normalize_rows(data)
         # Shuffle seed is independent of the weight-initialisation seed so a
         # reloaded encoder and a freshly trained one stay comparable in tests.
         rng = np.random.default_rng(1)
         last_loss = 0.0
         compute = self.compute
         select_device(log=True)
+        total_elements = n * self.input_dim
         for epoch in range(1, epochs + 1):
             order = rng.permutation(n)
-            epoch_loss = 0.0
+            epoch_sq_sum = compute.scalar_zero()
             for start in range(0, n, batch_size):
                 batch = self._place(data[order[start : start + batch_size]])
                 self.last_compute_device = device_of(batch)
                 activations, preacts = self._forward(batch)
                 recon = activations[-1]
 
-                # Reconstruction loss for this batch: mean of squared residuals.
+                # Accumulate sum of squared residuals on-device; sync once per epoch.
                 error = compute.subtract(recon, batch)
-                epoch_loss += compute.mean_square(error) * int(batch.shape[0])
+                epoch_sq_sum = compute.add(epoch_sq_sum, compute.sum_square(error))
 
                 # d/d(recon) of mean((recon - batch)^2) = 2/B * (recon - batch).
                 grad = compute.scale(error, 2.0 / int(batch.shape[0]))
@@ -313,17 +370,17 @@ class Autoencoder:
                     dw = compute.matmul(compute.transpose(activations[i]), grad)
                     db = compute.sum_rows(grad)
                     if i > 0:
-                        # Push the gradient through this layer, then through
-                        # the ReLU that produced the previous activation.
-                        grad = compute.multiply(
-                            compute.matmul(grad, compute.transpose(weight)),
-                            compute.relu_grad(preacts[i - 1]),
-                        )
+                        grad = compute.matmul(grad, compute.transpose(weight))
+                        if self._layer_has_relu(i - 1):
+                            grad = compute.multiply(
+                                grad,
+                                compute.relu_grad(preacts[i - 1]),
+                            )
                     self.weights[i] = compute.subtract(weight, compute.scale(dw, lr))
                     bias = self.biases[i]
                     assert bias is not None
                     self.biases[i] = compute.subtract(bias, compute.scale(db, lr))
-            last_loss = epoch_loss / n
+            last_loss = compute.scalar_to_float(epoch_sq_sum) / total_elements
             if on_epoch is not None:
                 on_epoch(epoch, epochs, last_loss)
         return last_loss
@@ -332,8 +389,8 @@ class Autoencoder:
         """Drop decoder weights so only the encoder remains.
 
         README: the encoder is retained and the decoder is discarded after
-        training. Query-time projection never needs to reconstruct 1500-d
-        vectors; re-ranking uses the original ``vector_1500`` values instead.
+        training. Query-time projection never needs to reconstruct input
+        vectors; re-ranking uses the original full embeddings instead.
         """
         for i in range(self.bottleneck_index, len(self.weights)):
             self.weights[i] = None
@@ -341,7 +398,7 @@ class Autoencoder:
         self.decoder_discarded = True
 
     def save_encoder(self, path: Path) -> None:
-        """Write only the encoder weights to ``path`` (a ``.npz`` file).
+        """Write only the encoder weights and metadata to ``path`` (a ``.npz`` file).
 
         Decoder matrices are omitted even if they have not been discarded yet,
         so a saved file cannot be used to reconstruct embeddings.
@@ -353,16 +410,18 @@ class Autoencoder:
             weight, bias = self._layer(i)
             payload[f"w{i}"] = as_numpy(weight)
             payload[f"b{i}"] = as_numpy(bias)
+        payload["bottleneck_relu"] = np.array(self.bottleneck_relu, dtype=np.bool_)
+        payload["normalize_input"] = np.array(self.normalize_input, dtype=np.bool_)
         np.savez(path, **payload)
 
     @classmethod
     def load_encoder(cls, path: Path, device: str | None = None) -> "Autoencoder":
         """Rebuild an encoder-only model from a file written by ``save_encoder``.
 
-        Infers ``input_dim`` and ``hidden_dims`` directly from the saved weight
-        shapes so collections trained with any embedding dimension (e.g. 1024-d
-        Voyage or 1500-d Qwen) reload seamlessly. The returned object can
-        ``encode`` but cannot ``reconstruct``.
+        Infers ``input_dim``, ``hidden_dims``, and ``bottleneck_dim`` directly
+        from the saved weight shapes, and loads ``bottleneck_relu`` /
+        ``normalize_input`` with backwards-compatible defaults (``True``,
+        ``False``) when reading legacy ``.npz`` archives.
         """
         # Copy arrays out of the archive so Windows can delete the file after
         # the context manager closes the zip handle.
@@ -376,9 +435,27 @@ class Autoencoder:
                 raise ValueError(f"encoder archive {path} contains no weight matrices")
             weights = [np.array(data[f"w{i}"], copy=True) for i in layer_indices]
             biases = [np.array(data[f"b{i}"], copy=True) for i in layer_indices]
+            bottleneck_relu = (
+                bool(np.asarray(data["bottleneck_relu"]).item())
+                if "bottleneck_relu" in data.files
+                else True
+            )
+            normalize_input = (
+                bool(np.asarray(data["normalize_input"]).item())
+                if "normalize_input" in data.files
+                else False
+            )
         input_dim = int(weights[0].shape[0])
         hidden_dims = tuple(int(w.shape[1]) for w in weights[:-1])
-        model = cls(device=device, input_dim=input_dim, hidden_dims=hidden_dims)
+        bottleneck_dim = int(weights[-1].shape[1])
+        model = cls(
+            device=device,
+            input_dim=input_dim,
+            bottleneck_dim=bottleneck_dim,
+            hidden_dims=hidden_dims,
+            bottleneck_relu=bottleneck_relu,
+            normalize_input=normalize_input,
+        )
         for i, (weight, bias) in enumerate(zip(weights, biases)):
             model.weights[i] = model._place(weight)
             model.biases[i] = model._place(bias)
@@ -400,6 +477,8 @@ class Autoencoder:
             weight, bias = self._layer(i)
             payload[f"w{i}"] = as_numpy(weight)
             payload[f"b{i}"] = as_numpy(bias)
+        payload["bottleneck_relu"] = np.array(self.bottleneck_relu, dtype=np.bool_)
+        payload["normalize_input"] = np.array(self.normalize_input, dtype=np.bool_)
         np.savez(path, **payload)
 
     @classmethod
@@ -415,10 +494,28 @@ class Autoencoder:
                 raise ValueError(f"checkpoint archive {path} has invalid layer count")
             weights = [np.array(data[f"w{i}"], copy=True) for i in layer_indices]
             biases = [np.array(data[f"b{i}"], copy=True) for i in layer_indices]
+            bottleneck_relu = (
+                bool(np.asarray(data["bottleneck_relu"]).item())
+                if "bottleneck_relu" in data.files
+                else True
+            )
+            normalize_input = (
+                bool(np.asarray(data["normalize_input"]).item())
+                if "normalize_input" in data.files
+                else False
+            )
         bottleneck = len(weights) // 2
         input_dim = int(weights[0].shape[0])
         hidden_dims = tuple(int(w.shape[1]) for w in weights[: bottleneck - 1])
-        model = cls(device=device, input_dim=input_dim, hidden_dims=hidden_dims)
+        bottleneck_dim = int(weights[bottleneck - 1].shape[1])
+        model = cls(
+            device=device,
+            input_dim=input_dim,
+            bottleneck_dim=bottleneck_dim,
+            hidden_dims=hidden_dims,
+            bottleneck_relu=bottleneck_relu,
+            normalize_input=normalize_input,
+        )
         for i, (weight, bias) in enumerate(zip(weights, biases)):
             model.weights[i] = model._place(weight)
             model.biases[i] = model._place(bias)
@@ -427,8 +524,19 @@ class Autoencoder:
 
     def restore_encoder_weights(self, encoder: "Autoencoder") -> None:
         """Copy encoder layers from a previously saved encoder-only model."""
+        if (
+            encoder.input_dim != self.input_dim
+            or encoder.bottleneck_dim != self.bottleneck_dim
+            or encoder.hidden_dims != self.hidden_dims
+        ):
+            raise ValueError(
+                f"cannot restore encoder of shape {encoder.encoder_dims} "
+                f"into model of shape {self.encoder_dims}"
+            )
         for i in range(self.bottleneck_index):
             weight, bias = encoder._layer(i)
             self.weights[i] = self._place(as_numpy(weight))
             self.biases[i] = self._place(as_numpy(bias))
+        self.bottleneck_relu = encoder.bottleneck_relu
+        self.normalize_input = encoder.normalize_input
         self.decoder_discarded = False
