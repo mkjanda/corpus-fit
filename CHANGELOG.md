@@ -4,6 +4,12 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### `michaeljanda.me` visual restyle, viewport workspace, and phone log drawer
+
+- Restyled the CorpusFit web UI to match `https://michaeljanda.me`: obsidian background (`#0a0c0d`), elevated slate panels (`#121618`, `#1a1f21`), off-white ink (`#e8ece9`), muted sage-slate (`#8b9690`), teal accents (`#2a9d8f`, `#14919b`), hairline borders (`#242b2d`, `#343c3e`), warm-paper primary button hover (`#f3efe6`), matching dark favicon, styled per-document `Fiction`/`Nonfiction` genre radio pills, and the four-font typography stack (`Fraunces` display headings, `Source Sans 3` UI body, `Source Serif 4` answers, and `IBM Plex Mono` eyebrows, scores, status pills, and logs).
+- Redesigned the two-column laptop/desktop layout (`960px+`, `>= 680px` viewport height) into a single-screen viewport-fitting workspace with a compact sticky header combining branding and live service/quota pills, asymmetric `0.88fr / 1.12fr` columns, inline Ask input + CTA, and a flex-growing `.answer-scroll` pane so Upload, Train, Ask, Answer, and the 8–12-line Developer Log stay visible together without outer-page double-scrolling.
+- Arranged the phone developer log (`<= 700px`) as a collapsible bottom drawer: collapsed by default into a compact ~55px bar with entry count, a live 1-line preview of the latest entry, and a `Show`/`Hide` toggle that expands into a scrollable drawer with verbosity and clear controls.
+
 ### Token-based overlapping chunking and per-document genre selection
 
 - Replaced character-based zero-overlap chunking with offline token-based chunking using 25% overlap by default:
