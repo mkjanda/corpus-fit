@@ -1,58 +1,263 @@
-"""Split cleaned Markdown into contiguous chunks with start offsets."""
+"""Split cleaned Markdown into overlapping token chunks with character offsets."""
 
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import dataclass
 
-DEFAULT_MAX_CHARS = 1200
-_MIN_BREAK_RATIO = 0.4
+FICTION_MAX_TOKENS = 128
+DEFAULT_MAX_TOKENS = 256
+NONFICTION_MAX_TOKENS = 512
+DEFAULT_OVERLAP_RATIO = 0.25
+
+DOCUMENT_TYPE_TOKENS: dict[str | None, int] = {
+    "fiction": FICTION_MAX_TOKENS,
+    None: DEFAULT_MAX_TOKENS,
+    "nonfiction": NONFICTION_MAX_TOKENS,
+}
+
+_MIN_BREAK_RATIO = 0.6
+
+# Offline deterministic pre-tokenizer modeled on GPT/Qwen token boundaries:
+# English contractions, single CJK/Kana/Hangul characters, 1-3 digit runs,
+# alphabetic word runs, and individual non-whitespace punctuation/symbols.
+_TOKEN_RE = re.compile(
+    r"(?:'(?:[sSdDmMtT]|[rR][eE]|[vV][eE]|[lL][lL])"
+    r"|[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]"
+    r"|\d{1,3}"
+    r"|[^\W\d_\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]+"
+    r"|[^\s])"
+)
 
 
 @dataclass(frozen=True)
 class MarkdownChunk:
-    """A contiguous slice of cleaned Markdown."""
+    """A slice of cleaned Markdown with exact character bounds and index."""
 
     body: str
-    offset: int
+    start_char: int
+    end_char: int
+    index: int
+    token_count: int = 0
+
+    @property
+    def offset(self) -> int:
+        """Start character offset in the cleaned Markdown (alias for ``start_char``)."""
+        return self.start_char
 
     @property
     def metadata(self) -> dict[str, int]:
-        return {"offset": self.offset}
+        return {
+            "index": self.index,
+            "offset": self.start_char,
+            "start_char": self.start_char,
+            "end_char": self.end_char,
+            "token_count": self.token_count,
+        }
 
 
-def chunk_markdown(markdown: str, max_chars: int = DEFAULT_MAX_CHARS) -> list[MarkdownChunk]:
-    """Return chunks whose bodies concatenate back to ``markdown``.
+def normalize_document_type(document_type: str | None) -> str | None:
+    """Normalize a document type to ``'fiction'``, ``'nonfiction'``, or ``None``."""
+    if document_type is None:
+        return None
+    if not isinstance(document_type, str):
+        raise ValueError("document_type must be a string or None")
+    cleaned = document_type.strip().lower()
+    if not cleaned or cleaned == "unspecified":
+        return None
+    if cleaned in ("fiction", "nonfiction"):
+        return cleaned
+    raise ValueError(
+        f"unsupported document_type {document_type!r}; "
+        "expected 'fiction', 'nonfiction', or unspecified"
+    )
 
-    Each chunk records the character offset of its start in the cleaned
-    Markdown. Breaks prefer paragraph boundaries, then line breaks, then
-    whitespace. An empty document yields no chunks.
+
+def max_tokens_for_document_type(document_type: str | None = None) -> int:
+    """Return the token window size for ``document_type``."""
+    normalized = normalize_document_type(document_type)
+    return DOCUMENT_TYPE_TOKENS[normalized]
+
+
+def parse_document_types_values(
+    raw_values: list[str] | None,
+    file_count: int,
+) -> list[str | None]:
+    """Parse per-file document types from repeated form values or a JSON array."""
+    if file_count < 0:
+        raise ValueError("file_count must be non-negative")
+    if not raw_values:
+        return [None] * file_count
+
+    import json
+
+    items: list[object]
+    if len(raw_values) == 1 and raw_values[0].lstrip().startswith("["):
+        try:
+            decoded = json.loads(raw_values[0])
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid document_types JSON: {exc}") from exc
+        if not isinstance(decoded, list):
+            raise ValueError("document_types JSON must be an array")
+        items = decoded
+    else:
+        items = list(raw_values)
+
+    if len(items) != file_count:
+        raise ValueError(
+            f"document_types count ({len(items)}) must match uploaded file count ({file_count})"
+        )
+
+    resolved: list[str | None] = []
+    for item in items:
+        if item is None:
+            resolved.append(None)
+            continue
+        if not isinstance(item, str):
+            raise ValueError(
+                "each document_types entry must be 'fiction', 'nonfiction', or unspecified"
+            )
+        resolved.append(normalize_document_type(item))
+    return resolved
+
+
+def tokenize_spans(text: str) -> list[tuple[int, int]]:
+    """Return ``(start_char, end_char)`` spans for every offline token in ``text``."""
+    if not text:
+        return []
+    return [(match.start(), match.end()) for match in _TOKEN_RE.finditer(text)]
+
+
+def count_tokens(text: str) -> int:
+    """Count offline tokens in ``text``."""
+    return len(tokenize_spans(text))
+
+
+def _resolve_window(
+    max_tokens: int | None,
+    overlap_tokens: int | None,
+    overlap_ratio: float,
+    document_type: str | None,
+) -> tuple[int, int]:
+    normalized_type = normalize_document_type(document_type)
+    if max_tokens is None:
+        resolved_max = DOCUMENT_TYPE_TOKENS[normalized_type]
+    else:
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1:
+            raise ValueError("max_tokens must be an integer of at least 1")
+        resolved_max = max_tokens
+
+    if overlap_tokens is not None:
+        if isinstance(overlap_tokens, bool) or not isinstance(overlap_tokens, int):
+            raise ValueError("overlap_tokens must be an integer")
+        if overlap_tokens < 0 or overlap_tokens >= resolved_max:
+            raise ValueError(
+                f"overlap_tokens must be between 0 and {resolved_max - 1}; got {overlap_tokens}"
+            )
+        return resolved_max, overlap_tokens
+
+    if (
+        isinstance(overlap_ratio, bool)
+        or not isinstance(overlap_ratio, (int, float))
+        or not math.isfinite(overlap_ratio)
+        or overlap_ratio < 0.0
+        or overlap_ratio >= 1.0
+    ):
+        raise ValueError("overlap_ratio must be a finite number in [0, 1)")
+
+    resolved_overlap = min(resolved_max - 1, max(0, int(resolved_max * overlap_ratio)))
+    return resolved_max, resolved_overlap
+
+
+def chunk_markdown(
+    markdown: str,
+    max_tokens: int | None = None,
+    *,
+    overlap_tokens: int | None = None,
+    overlap_ratio: float = DEFAULT_OVERLAP_RATIO,
+    document_type: str | None = None,
+) -> list[MarkdownChunk]:
+    """Split cleaned Markdown into token-bounded chunks with 25% default overlap.
+
+    Token windows by ``document_type`` when ``max_tokens`` is omitted:
+
+    - ``"fiction"``: 128 tokens (32-token overlap at 25%)
+    - ``None`` / ``"unspecified"``: 256 tokens (64-token overlap at 25%)
+    - ``"nonfiction"``: 512 tokens (128-token overlap at 25%)
+
+    Each ``MarkdownChunk`` records its 0-based ``index``, exact ``start_char``
+    and ``end_char`` offsets in ``markdown``, ``body == markdown[start_char:end_char]``,
+    and ``token_count``. Breaks prefer paragraph boundaries (``\\n\\n``), then
+    line breaks (``\\n``), then exact token boundaries, while guaranteeing strict
+    forward progress on every step. Empty or whitespace-only input yields ``[]``.
     """
-    if max_chars < 1:
-        raise ValueError("max_chars must be at least 1")
+    resolved_max, resolved_overlap = _resolve_window(
+        max_tokens=max_tokens,
+        overlap_tokens=overlap_tokens,
+        overlap_ratio=overlap_ratio,
+        document_type=document_type,
+    )
     if not markdown:
         return []
 
-    chunks: list[MarkdownChunk] = []
-    start = 0
-    length = len(markdown)
-    min_break = max(1, int(max_chars * _MIN_BREAK_RATIO))
+    spans = tokenize_spans(markdown)
+    total_tokens = len(spans)
+    if total_tokens == 0:
+        return []
 
-    while start < length:
-        remaining = length - start
-        if remaining <= max_chars:
-            chunks.append(MarkdownChunk(body=markdown[start:], offset=start))
+    min_break = min(
+        resolved_max,
+        max(resolved_overlap + 1, int(resolved_max * _MIN_BREAK_RATIO)),
+    )
+
+    chunks: list[MarkdownChunk] = []
+    start_tok = 0
+
+    while start_tok < total_tokens:
+        remaining = total_tokens - start_tok
+        start_char = 0 if start_tok == 0 else spans[start_tok][0]
+        if remaining <= resolved_max:
+            end_char = len(markdown)
+            chunks.append(
+                MarkdownChunk(
+                    body=markdown[start_char:end_char],
+                    start_char=start_char,
+                    end_char=end_char,
+                    index=len(chunks),
+                    token_count=remaining,
+                )
+            )
             break
-        window = markdown[start : start + max_chars]
-        split_at = _best_break(window, min_break)
-        end = start + split_at
-        chunks.append(MarkdownChunk(body=markdown[start:end], offset=start))
-        start = end
+
+        end_tok = _best_token_break(markdown, spans, start_tok, resolved_max, min_break)
+        end_char = spans[end_tok - 1][1]
+        chunks.append(
+            MarkdownChunk(
+                body=markdown[start_char:end_char],
+                start_char=start_char,
+                end_char=end_char,
+                index=len(chunks),
+                token_count=end_tok - start_tok,
+            )
+        )
+        start_tok = max(start_tok + 1, end_tok - resolved_overlap)
+
     return chunks
 
 
-def _best_break(window: str, min_break: int) -> int:
-    for separator in ("\n\n", "\n", " "):
-        index = window.rfind(separator)
-        if index >= min_break:
-            return index + len(separator)
-    return len(window)
+def _best_token_break(
+    markdown: str,
+    spans: list[tuple[int, int]],
+    start_tok: int,
+    max_tokens: int,
+    min_break: int,
+) -> int:
+    limit_tok = start_tok + max_tokens
+    earliest_tok = start_tok + min_break
+    for separator in ("\n\n", "\n"):
+        for end_tok in range(limit_tok, earliest_tok - 1, -1):
+            gap = markdown[spans[end_tok - 1][1] : spans[end_tok][0]]
+            if separator in gap:
+                return end_tok
+    return limit_tok

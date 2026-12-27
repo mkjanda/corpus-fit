@@ -46,7 +46,7 @@ Reduced vectors and original embeddings are both stored. At query time the 256-d
 
 The home page is the training and question interface. It shows live status for the Python service, local Qwen, MariaDB, and the daily question count. On laptop and desktop widths (960px and wider), upload and training sit in the left column and asking and answers sit in the right column. On narrower phone screens, those sections stay in a single-column stack.
 
-Upload PDF, Word, Markdown, or text files with the file button or drag-and-drop area, remove files that are not yet trained, then train. Progress messages stream while the run converts, embeds, trains, and projects. After a successful train, ask questions against that collection. The answer panel shows the local Qwen rewrite when chat is available and lists the retrieved passages inside a bounded scrollable container so long answers stay readable without pushing the developer log out of view.
+Upload PDF, Word, Markdown, or text files with the file button or drag-and-drop area, optionally mark each document as Fiction (128-token chunks) or Nonfiction (512-token chunks) or leave it unspecified (256-token chunks, all with 25% overlap), remove files that are not yet trained, then train. Progress messages stream while the run converts, embeds, trains, and projects. After a successful train, ask questions against that collection. The answer panel shows the local Qwen rewrite when chat is available and lists the retrieved passages inside a bounded scrollable container so long answers stay readable without pushing the developer log out of view.
 
 PDF page counts are read from the file. Word, Markdown, and plain text do not carry a reliable printed page count, so those files are estimated at 3,000 characters per page. The page and the train endpoints both enforce a 50-page collection limit. That limit covers the whole collection, including documents that were already trained.
 
@@ -156,7 +156,7 @@ Chunk and embed cleaned Markdown with local Qwen and MariaDB:
 python -m corpusfit.ingest path\to\document.md
 ```
 
-CLI ingest starts a new corpus for each document. `chunks.metadata` stores the chunk start offset in the cleaned Markdown. The training page appends later documents to the same `corpus_id`.
+CLI ingest starts a new corpus for each document. Chunking splits cleaned Markdown into offline token windows with 25% overlap (`--document-type fiction` for 128 tokens / 32 overlap, default unspecified for 256 tokens / 64 overlap, `--document-type nonfiction` for 512 tokens / 128 overlap). `chunks.metadata` stores each chunk's `index`, `offset` (`start_char`), `end_char`, and `token_count` relative to the cleaned Markdown. The training page appends later documents to the same `corpus_id`.
 
 Train a collection autoencoder on `chunks.vector_1500`, project the rows onto the 256-d manifold, and write `chunks.vector_256`:
 

@@ -4,6 +4,15 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Token-based overlapping chunking and per-document genre selection
+
+- Replaced character-based zero-overlap chunking with offline token-based chunking using 25% overlap by default:
+  - Fiction: 128 tokens (32-token overlap)
+  - Unspecified (default, including questions in retrieval): 256 tokens (64-token overlap)
+  - Nonfiction: 512 tokens (128-token overlap)
+- `MarkdownChunk` and stored `chunks.metadata` record exact `index`, `start_char` (`offset`), `end_char`, and `token_count` relative to the cleaned Markdown string, with guaranteed forward progress on all edge cases.
+- Added per-document `Fiction` and `Nonfiction` radio buttons (defaulting to unspecified, with click-to-clear and an explicit `Clear` control) to uploaded-document rows for both initial and incremental training, forwarding each file's setting end-to-end through Next.js API routes to the Python service.
+
 ### Larger developer log and scrollable answer panel
 
 - On laptop and desktop widths (`960px` and wider), the bottom developer log dock is taller (`clamp(11rem, 25dvh, 17rem)`, `min-height: 6.5rem`) and aligns with the `1280px` workspace width so more log entries stay visible at once.

@@ -59,13 +59,21 @@ class QuestionChunkTests(unittest.TestCase):
             "Explain the connecting rod as well, with enough extra words "
             "that a tiny window has to split the question."
         )
-        expected = chunk_markdown(question, max_chars=40)
-        actual = chunk_question(question, max_chars=40)
+        expected = chunk_markdown(question, max_tokens=12)
+        actual = chunk_question(question, max_tokens=12)
         self.assertEqual(
-            [(chunk.body, chunk.offset) for chunk in actual],
-            [(chunk.body, chunk.offset) for chunk in expected],
+            [(chunk.body, chunk.start_char, chunk.end_char, chunk.index) for chunk in actual],
+            [(chunk.body, chunk.start_char, chunk.end_char, chunk.index) for chunk in expected],
         )
         self.assertGreater(len(actual), 1)
+        self.assertLess(actual[1].start_char, actual[0].end_char)
+
+    def test_default_question_window_is_256_tokens_with_25_percent_overlap(self) -> None:
+        long_question = " ".join(["piston"] * 300)
+        chunks = chunk_question(long_question)
+        self.assertEqual(len(chunks), 2)
+        self.assertEqual(chunks[0].token_count, 256)
+        self.assertEqual(chunks[1].token_count, 108)  # 64 overlap + 44 remaining tokens
 
     def test_empty_question_is_rejected(self) -> None:
         with self.assertRaises(RetrieveError):

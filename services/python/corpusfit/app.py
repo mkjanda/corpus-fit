@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from corpusfit import EMBEDDING_DIM, MANIFOLD_DIM
 from corpusfit.autoencoder import Autoencoder
+from corpusfit.chunk import parse_document_types_values
 from corpusfit.device import selected_device_info
 from corpusfit.embed import embed_texts
 from corpusfit.fit import FitError
@@ -191,14 +192,26 @@ async def pages(files: list[UploadFile] = File(...)) -> dict:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _parse_document_types_form(
+    raw_values: list[str] | None,
+    file_count: int,
+) -> list[str | None]:
+    try:
+        return parse_document_types_values(raw_values, file_count)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.post("/collections/build")
 async def collections_build(
     session_id: str = Form(...),
     files: list[UploadFile] = File(...),
+    document_types: list[str] | None = Form(default=None),
 ) -> StreamingResponse:
     """Ingest uploaded documents and train one collection, streaming NDJSON."""
     if not files:
         raise HTTPException(status_code=400, detail="upload at least one file")
+    resolved_types = _parse_document_types_form(document_types, len(files))
 
     tmp = tempfile.TemporaryDirectory(prefix="corpusfit-build-")
     try:
@@ -215,7 +228,10 @@ async def collections_build(
     def worker() -> None:
         try:
             result = build_collection(
-                paths, session_id=session_id, on_progress=on_progress
+                paths,
+                session_id=session_id,
+                document_types=resolved_types,
+                on_progress=on_progress,
             )
             events.put(
                 {
@@ -272,12 +288,14 @@ async def collections_increment(
     session_id: str = Form(...),
     corpus_id: int = Form(...),
     files: list[UploadFile] = File(...),
+    document_types: list[str] | None = Form(default=None),
 ) -> StreamingResponse:
     """Add documents to a trained collection and fine-tune, streaming NDJSON."""
     if not files:
         raise HTTPException(status_code=400, detail="upload at least one file")
     if corpus_id < 1:
         raise HTTPException(status_code=400, detail="corpus_id is required")
+    resolved_types = _parse_document_types_form(document_types, len(files))
 
     tmp = tempfile.TemporaryDirectory(prefix="corpusfit-increment-")
     try:
@@ -297,6 +315,7 @@ async def collections_increment(
                 paths,
                 corpus_id=corpus_id,
                 session_id=session_id,
+                document_types=resolved_types,
                 on_progress=on_progress,
             )
             events.put(
