@@ -3,8 +3,10 @@
 import { DragEvent, FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import DeveloperLog from "@/app/components/DeveloperLog";
 import {
+  FILE_INPUT_ACCEPT,
   PAGE_LIMIT,
   QUESTION_DAILY_LIMIT,
+  UNSUPPORTED_FILE_MESSAGE,
   canAskQuestion,
   countPdfPagesFromBytes,
   estimatePagesFromText,
@@ -239,7 +241,7 @@ export default function HomePage() {
     for (const file of incoming) {
       if (!isAcceptedFilename(file.name)) {
         append("error", "upload", `Rejected ${file.name}: unsupported type.`);
-        setFileError("Upload PDF, Word (.docx), Markdown, or plain text files.");
+        setFileError(UNSUPPORTED_FILE_MESSAGE);
         continue;
       }
       const inspected = await inspectLocally(file);
@@ -810,8 +812,8 @@ export default function HomePage() {
                   </span>
                 </div>
                 <p className="hint">
-                  PDF, Word (.docx), Markdown, or text · {PAGE_LIMIT}-page limit including trained
-                  documents.
+                  PDF, Word (.docx), Markdown, text, or .tab · {PAGE_LIMIT}-page limit including
+                  trained documents.
                 </p>
                 <div
                   className={`dropzone${dragOver ? " dragover" : ""}`}
@@ -828,7 +830,7 @@ export default function HomePage() {
                     id="file-input"
                     type="file"
                     multiple
-                    accept=".pdf,.docx,.txt,.text,.md"
+                    accept={FILE_INPUT_ACCEPT}
                     onChange={(event) => {
                       if (event.target.files) {
                         void addFiles(event.target.files);

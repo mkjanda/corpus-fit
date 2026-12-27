@@ -3,7 +3,7 @@
 CLI ingest starts a new corpus. ``session_id`` is left blank and
 ``corpus.last_access`` is set to NOW() on insert. The web pipeline can append
 later documents to an existing ``corpus_id``. When convert.py is present,
-Word, PDF, and text files are converted to Markdown before chunking.
+Word, PDF, text, and .tab files are converted to Markdown before chunking.
 """
 
 from __future__ import annotations
@@ -27,8 +27,8 @@ from corpusfit.envfile import env_setting
 from corpusfit.qwen_embed import EmbeddingError, embed_texts, qwen_reachable
 
 _SERVICE_ROOT = Path(__file__).resolve().parents[1]
-_MARKDOWN_SUFFIXES = {".md", ".markdown", ".txt", ".text"}
-_CONVERT_SUFFIXES = {".docx", ".pdf", ".txt", ".text", ".md"}
+_MARKDOWN_SUFFIXES = {".md", ".markdown", ".txt", ".text", ".tab"}
+_CONVERT_SUFFIXES = {".docx", ".pdf", ".txt", ".text", ".md", ".tab"}
 _DEFAULT_DATABASE_URL = "mysql://corpusfit:password@127.0.0.1:3306/corpus_fit"
 _ALLOWED_DB_HOSTS = {"127.0.0.1", "localhost"}
 
@@ -54,7 +54,7 @@ def load_cleaned_markdown(path: str | Path) -> tuple[str, str]:
     filename = source.name
     if suffix in _MARKDOWN_SUFFIXES and suffix not in {".docx", ".pdf"}:
         markdown = _normalize_newlines(_read_text(source))
-        if suffix in {".txt", ".text"}:
+        if suffix in {".txt", ".text", ".tab"}:
             markdown = _maybe_convert(source, markdown)
         return filename, markdown
     if suffix in _CONVERT_SUFFIXES:
@@ -62,7 +62,7 @@ def load_cleaned_markdown(path: str | Path) -> tuple[str, str]:
         return filename, markdown
     raise IngestError(
         f"unsupported file type {suffix or '(none)'}; "
-        "expected Markdown, or a Word/PDF/text file when convert.py is present"
+        "expected Markdown, or a Word/PDF/text/.tab file when convert.py is present"
     )
 
 
@@ -377,6 +377,11 @@ def _normalize_newlines(text: str) -> str:
 
 def _read_text(path: Path) -> str:
     data = path.read_bytes()
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return data.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
     for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
         try:
             return data.decode(encoding)

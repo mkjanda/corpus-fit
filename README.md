@@ -9,7 +9,7 @@ The intended default collection is the 1911 Encyclopædia Britannica. That encod
 ## Features
 
 - Training page at `/`: upload documents, train a collection, ask questions, and read a rewritten answer plus the retrieved passages
-- User collections from PDF, Word (`.docx`), Markdown, and plain text
+- User collections from PDF, Word (`.docx`), Markdown, plain text, and tab-delimited (`.tab`) files
 - Incremental addition to a trained user collection fine-tunes that collection only
 - Two-stage retrieval: 256-dimensional manifold search followed by 1500-dimensional re-ranking
 - On-screen developer log with selectable verbosity (`error`, `warn`, `info`, `debug`) and color-coded levels
@@ -46,9 +46,9 @@ Reduced vectors and original embeddings are both stored. At query time the 256-d
 
 The home page is the training and question interface. It shows live status for the Python service, local Qwen, MariaDB, and the daily question count. On laptop and desktop widths (960px and wider), upload and training sit in the left column and asking and answers sit in the right column. On narrower phone screens, those sections stay in a single-column stack.
 
-Upload PDF, Word, Markdown, or text files with the file button or drag-and-drop area, optionally mark each document as Fiction (128-token chunks) or Nonfiction (512-token chunks) or leave it unspecified (256-token chunks, all with 25% overlap), remove files that are not yet trained, then train. Progress messages stream while the run converts, embeds, trains, and projects. After a successful train, ask questions against that collection. The answer panel shows the local Qwen rewrite when chat is available and lists the retrieved passages inside a bounded scrollable container so long answers stay readable without pushing the developer log out of view.
+Upload PDF, Word, Markdown, text, or `.tab` files with the file button or drag-and-drop area, optionally mark each document as Fiction (128-token chunks) or Nonfiction (512-token chunks) or leave it unspecified (256-token chunks, all with 25% overlap), remove files that are not yet trained, then train. Progress messages stream while the run converts, embeds, trains, and projects. After a successful train, ask questions against that collection. The answer panel shows the local Qwen rewrite when chat is available and lists the retrieved passages inside a bounded scrollable container so long answers stay readable without pushing the developer log out of view.
 
-PDF page counts are read from the file. Word, Markdown, and plain text do not carry a reliable printed page count, so those files are estimated at 3,000 characters per page. The page and the train endpoints both enforce a 50-page collection limit. That limit covers the whole collection, including documents that were already trained.
+PDF page counts are read from the file. Word, Markdown, plain text, and `.tab` files do not carry a reliable printed page count, so those files are estimated at 3,000 characters per page. The page and the train endpoints both enforce a 50-page collection limit. That limit covers the whole collection, including documents that were already trained.
 
 Each browser session may ask 20 questions per UTC day. The count is stored on the server under `var/question-quota.json`, keyed by the session cookie, and mirrored in `localStorage` so a reload keeps the same remaining count. A question is counted only after retrieval succeeds.
 
@@ -109,7 +109,7 @@ The web app listens on http://localhost:3000.
 npm test
 ```
 
-The unit tests cover the 50-page estimate, the combined collection page cap, the 20-question daily cap, log verbosity filtering, and ask-answer formatting for a successful rewrite and a passage fallback. They do not need MariaDB.
+The unit tests cover the 50-page estimate, the combined collection page cap, supported upload extensions (including `.tab`), the 20-question daily cap, log verbosity filtering, and ask-answer formatting for a successful rewrite and a passage fallback. They do not need MariaDB.
 
 Python tests (from `services/python`):
 

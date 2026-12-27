@@ -1,7 +1,7 @@
 """Count or estimate document pages for the 50-page upload limit.
 
 PDF page counts come from the PDF page tree via pdfplumber. Word, Markdown,
-and plain-text files do not carry a reliable printed page count, so those
+plain-text, and .tab files do not carry a reliable printed page count, so those
 types use a documented estimate: 3,000 characters of extracted text per page,
 with a minimum of one page for a non-empty file.
 """
@@ -16,7 +16,7 @@ from corpusfit.ingest import load_cleaned_markdown
 
 PAGE_LIMIT = 50
 CHARS_PER_PAGE = 3000
-SUPPORTED_SUFFIXES = {".pdf", ".docx", ".txt", ".text", ".md"}
+SUPPORTED_SUFFIXES = {".pdf", ".docx", ".txt", ".text", ".md", ".tab"}
 
 
 class PageLimitError(ValueError):
@@ -61,7 +61,7 @@ def measure_file(path: str | Path) -> PageCount:
     if suffix not in SUPPORTED_SUFFIXES:
         raise PageLimitError(
             f"unsupported file type {suffix or '(none)'}; "
-            "upload PDF, Word (.docx), Markdown, or plain text"
+            "upload PDF, Word (.docx), Markdown, plain text, or .tab"
         )
     if suffix == ".pdf":
         pages = count_pdf_pages(source)
@@ -79,7 +79,7 @@ def measure_file(path: str | Path) -> PageCount:
         )
 
     try:
-        if suffix in {".md", ".markdown", ".txt", ".text"}:
+        if suffix in {".md", ".markdown", ".txt", ".text", ".tab"}:
             _filename, markdown = load_cleaned_markdown(source)
         else:
             markdown = convert_file(source)

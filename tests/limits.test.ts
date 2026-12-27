@@ -1,11 +1,16 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  ACCEPTED_EXTENSIONS,
+  CHARS_PER_PAGE,
+  FILE_INPUT_ACCEPT,
   PAGE_LIMIT,
   QUESTION_DAILY_LIMIT,
+  UNSUPPORTED_FILE_MESSAGE,
   canAskQuestion,
   countPdfPagesFromBytes,
   estimatePagesFromText,
+  findUnsupportedFilenames,
   isAcceptedFilename,
   combinedPageTotal,
   isOverPageLimit,
@@ -19,6 +24,18 @@ describe("page limits", () => {
     assert.equal(estimatePagesFromText("a".repeat(3000)), 1);
     assert.equal(estimatePagesFromText("a".repeat(3001)), 2);
     assert.equal(estimatePagesFromText("   "), 0);
+  });
+
+  it("estimates .tab content at 3000 characters per page", () => {
+    const shortTab = "Term\tDefinition\nPiston\tEngine cylinder component\n";
+    assert.equal(estimatePagesFromText(shortTab), 1);
+
+    const exactOnePage = "a\tb\n".repeat(CHARS_PER_PAGE / 4);
+    assert.equal(exactOnePage.trim().length, CHARS_PER_PAGE - 1);
+    assert.equal(estimatePagesFromText(exactOnePage), 1);
+
+    const overOnePage = "a".repeat(CHARS_PER_PAGE) + "\textra";
+    assert.equal(estimatePagesFromText(overOnePage), 2);
   });
 
   it("counts PDF page objects and ignores the Pages tree node", () => {
@@ -40,10 +57,26 @@ describe("page limits", () => {
     assert.equal(isOverPageLimit(combinedPageTotal(48, 3)), true);
   });
 
-  it("accepts only the documented upload types", () => {
+  it("accepts only the documented upload types including .tab case-insensitively", () => {
+    assert.ok(ACCEPTED_EXTENSIONS.includes(".tab"));
+    assert.ok(FILE_INPUT_ACCEPT.split(",").includes(".tab"));
+    assert.match(UNSUPPORTED_FILE_MESSAGE, /\.tab/);
     assert.equal(isAcceptedFilename("notes.md"), true);
     assert.equal(isAcceptedFilename("paper.PDF"), true);
+    assert.equal(isAcceptedFilename("catalog.tab"), true);
+    assert.equal(isAcceptedFilename("CATALOG.TAB"), true);
+    assert.equal(isAcceptedFilename("archive.Tab"), true);
     assert.equal(isAcceptedFilename("sheet.xlsx"), false);
+    assert.equal(isAcceptedFilename("README"), false);
+    assert.deepEqual(
+      findUnsupportedFilenames([
+        { name: "notes.md" },
+        { name: "catalog.tab" },
+        { name: "CATALOG.TAB" },
+        { name: "sheet.xlsx" },
+      ]),
+      ["sheet.xlsx"],
+    );
   });
 });
 

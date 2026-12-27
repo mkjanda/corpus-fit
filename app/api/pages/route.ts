@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { UNSUPPORTED_FILE_MESSAGE, findUnsupportedFilenames } from "@/lib/limits";
 import { pythonFetch } from "@/lib/python-service";
 
 export const runtime = "nodejs";
@@ -8,6 +9,13 @@ export async function POST(request: Request) {
   const files = form.getAll("files").filter((item): item is File => item instanceof File);
   if (files.length === 0) {
     return NextResponse.json({ error: "Upload at least one file." }, { status: 400 });
+  }
+  const unsupported = findUnsupportedFilenames(files);
+  if (unsupported.length > 0) {
+    return NextResponse.json(
+      { error: `Unsupported file type (${unsupported.join(", ")}). ${UNSUPPORTED_FILE_MESSAGE}` },
+      { status: 400 },
+    );
   }
 
   const outbound = new FormData();

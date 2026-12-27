@@ -37,6 +37,49 @@ class PageCountTests(unittest.TestCase):
         self.assertEqual(measured.method, "character-estimate")
         self.assertGreaterEqual(measured.pages, 1)
 
+    def test_tab_file_uses_3000_char_estimate_case_insensitively(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            short_tab = Path(tmp) / "glossary.tab"
+            short_tab.write_text("Term\tDefinition\nPiston\tEngine part\n", encoding="utf-8")
+            measured_short = measure_file(short_tab)
+
+            long_tab = Path(tmp) / "RECORDS.TAB"
+            # Construct a single-column-free prose .tab whose normalized text crosses 3,000 chars.
+            long_tab.write_text(("a" * CHARS_PER_PAGE) + "b\n", encoding="utf-8")
+            measured_long = measure_file(long_tab)
+
+            empty_tab = Path(tmp) / "empty.tab"
+            empty_tab.write_text("   \t  \n", encoding="utf-8")
+            measured_empty = measure_file(empty_tab)
+
+        self.assertEqual(measured_short.method, "character-estimate")
+        self.assertEqual(measured_short.pages, 1)
+        self.assertEqual(measured_long.method, "character-estimate")
+        self.assertEqual(measured_long.characters, CHARS_PER_PAGE + 2)  # trailing newline
+        self.assertEqual(measured_long.pages, 2)
+        self.assertEqual(measured_empty.method, "character-estimate")
+        self.assertEqual(measured_empty.pages, 0)
+
+    def test_unsupported_suffix_error_lists_tab(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "sheet.xlsx"
+            bad.write_bytes(b"not supported")
+            with self.assertRaises(PageLimitError) as raised:
+                measure_file(bad)
+        self.assertIn(".tab", str(raised.exception))
+
+    def test_page_counts_payload_includes_tab(self) -> None:
+        from corpusfit.pipeline import page_counts_payload
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tab_path = Path(tmp) / "items.tab"
+            tab_path.write_text("Item\tValue\nAlpha\t1\nBeta\t2\n", encoding="utf-8")
+            payload = page_counts_payload([tab_path])
+        self.assertEqual(payload["total_pages"], 1)
+        self.assertFalse(payload["over_limit"])
+        self.assertEqual(payload["files"][0]["filename"], "items.tab")
+        self.assertEqual(payload["files"][0]["method"], "character-estimate")
+
     def test_limit(self) -> None:
         enforce_page_limit(PAGE_LIMIT)
         with self.assertRaises(PageLimitError):

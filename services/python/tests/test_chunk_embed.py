@@ -378,6 +378,22 @@ class IngestHelperTests(unittest.TestCase):
         self.assertEqual(filename, "guide.md")
         self.assertEqual(markdown, SAMPLE_MARKDOWN)
 
+    def test_load_tab_file_converts_and_chunks_cleanly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "entries.TAB"
+            path.write_bytes(
+                "Term\tSummary\nPiston\tCompresses mixture in cylinder\nRadiator\tSheds coolant heat\n".encode(
+                    "utf-8-sig"
+                )
+            )
+            filename, markdown = load_cleaned_markdown(path)
+        self.assertEqual(filename, "entries.TAB")
+        self.assertIn("| Term | Summary |", markdown)
+        self.assertIn("| Piston | Compresses mixture in cylinder |", markdown)
+        chunks = chunk_markdown(markdown, max_tokens=16)
+        self.assertGreaterEqual(len(chunks), 1)
+        self.assertEqual(markdown[chunks[0].start_char : chunks[0].end_char], chunks[0].body)
+
 
 def _database_available() -> bool:
     conn = None

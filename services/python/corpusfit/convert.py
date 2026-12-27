@@ -1,4 +1,4 @@
-"""Convert Word, PDF, and plain-text documents to Markdown.
+"""Convert Word, PDF, plain-text, and tab-delimited (.tab) documents to Markdown.
 
 Detects headings, subheadings, tables, lists, and similar structure when the
 source format exposes it. Extra whitespace is collapsed in the Markdown output.
@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Sequence
 
-SUPPORTED_SUFFIXES = {".docx", ".pdf", ".txt", ".text", ".md"}
+SUPPORTED_SUFFIXES = {".docx", ".pdf", ".txt", ".text", ".md", ".tab"}
 
 _ATX_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _SETEXT_H1 = re.compile(r"^=+\s*$")
@@ -66,6 +66,8 @@ def convert_file(path: str | Path) -> str:
         blocks = _docx_blocks(source)
     elif suffix == ".pdf":
         blocks = _pdf_blocks(source)
+    elif suffix == ".tab":
+        blocks = _tab_blocks(_read_text(source))
     else:
         blocks = _text_blocks(_read_text(source))
     return render_markdown(blocks)
@@ -74,6 +76,11 @@ def convert_file(path: str | Path) -> str:
 def convert_text(text: str) -> str:
     """Convert a plain-text string to Markdown."""
     return render_markdown(_text_blocks(text))
+
+
+def convert_tab(text: str) -> str:
+    """Convert tab-delimited (.tab) text to normalized Markdown."""
+    return render_markdown(_tab_blocks(text))
 
 
 def render_markdown(blocks: Sequence[Block]) -> str:
@@ -110,8 +117,12 @@ def _render_block(block: Block) -> str:
     return _clean_paragraph(block.text)
 
 
+def _clean_table_cell(text: str) -> str:
+    return re.sub(r"(?<!\\)\|", r"\\|", _clean_inline(text))
+
+
 def _table_to_markdown(rows: Sequence[Sequence[str]]) -> str:
-    cleaned = [[_clean_inline(cell) for cell in row] for row in rows if any(c.strip() for c in row)]
+    cleaned = [[_clean_table_cell(cell) for cell in row] for row in rows if any(c.strip() for c in row)]
     if not cleaned:
         return ""
     width = max(len(row) for row in cleaned)
@@ -129,12 +140,21 @@ def _table_to_markdown(rows: Sequence[Sequence[str]]) -> str:
     return "\n".join(lines)
 
 
+def _split_markdown_table_line(line: str) -> list[str]:
+    inner = line.strip()
+    if inner.startswith("|"):
+        inner = inner[1:]
+    if inner.endswith("|") and not inner.endswith(r"\|"):
+        inner = inner[:-1]
+    return [re.sub(r"[ \t]+", " ", cell).strip() for cell in re.split(r"(?<!\\)\|", inner)]
+
+
 def _normalize_markdown(text: str) -> str:
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     lines = []
     for line in text.split("\n"):
         if line.startswith("|"):
-            cells = [re.sub(r"[ \t]+", " ", cell).strip() for cell in line.strip().strip("|").split("|")]
+            cells = _split_markdown_table_line(line)
             lines.append("| " + " | ".join(cells) + " |")
         else:
             lines.append(_WS_RUN.sub(" ", line).rstrip())
@@ -161,6 +181,11 @@ def _clean_paragraph(text: str) -> str:
 
 def _read_text(path: Path) -> str:
     data = path.read_bytes()
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return data.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
     for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
         try:
             return data.decode(encoding)
@@ -169,10 +194,14 @@ def _read_text(path: Path) -> str:
     return data.decode("utf-8", errors="replace")
 
 
-# --- plain text -------------------------------------------------------------
+# --- plain text and tab-delimited text --------------------------------------
 
 
-def _text_blocks(text: str) -> list[Block]:
+def _tab_blocks(text: str) -> list[Block]:
+    return _text_blocks(text, tab_mode=True)
+
+
+def _text_blocks(text: str, *, tab_mode: bool = False) -> list[Block]:
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     raw_lines = text.split("\n")
     blocks: list[Block] = []
@@ -196,6 +225,22 @@ def _text_blocks(text: str) -> list[Block]:
             flush_paragraph()
             i += 1
             continue
+
+        if tab_mode and _starts_tab_table(raw_lines, i):
+            table, consumed = _consume_tab_table(raw_lines, i)
+            if table:
+                flush_paragraph()
+                blocks.append(Block(kind="table", rows=table))
+                i += consumed
+                continue
+            if _has_internal_tab(line):
+                flush_paragraph()
+                cells = [_clean_inline(cell) for cell in line.split("\t")]
+                non_empty = [cell for cell in cells if cell]
+                if non_empty:
+                    blocks.append(Block(kind="paragraph", text=" | ".join(non_empty)))
+                i += 1
+                continue
 
         if _MD_TABLE_ROW.match(stripped) or _looks_like_delimited_row(stripped):
             table, consumed = _consume_text_table(raw_lines, i)
@@ -271,6 +316,51 @@ def _plain_heading_level(line: str, next_line: str) -> int:
     ):
         return 3
     return 0
+
+
+def _has_internal_tab(line: str) -> bool:
+    return "\t" in line.strip()
+
+
+def _starts_tab_table(lines: Sequence[str], index: int) -> bool:
+    line = lines[index]
+    if "\t" not in line or not line.strip():
+        return False
+    if _has_internal_tab(line):
+        return True
+    if index + 1 < len(lines) and _has_internal_tab(lines[index + 1]):
+        return True
+    return False
+
+
+def _drop_empty_columns(rows: list[list[str]]) -> list[list[str]]:
+    width = max((len(row) for row in rows), default=0)
+    if width == 0:
+        return []
+    padded = [row + [""] * (width - len(row)) for row in rows]
+    keep = [col for col in range(width) if any(row[col] for row in padded)]
+    if not keep:
+        return []
+    return [[row[col] for col in keep] for row in padded]
+
+
+def _consume_tab_table(lines: Sequence[str], start: int) -> tuple[list[list[str]], int]:
+    rows: list[list[str]] = []
+    i = start
+    while i < len(lines):
+        line = lines[i]
+        if not line.strip():
+            break
+        if "\t" not in line:
+            break
+        rows.append([_clean_inline(cell) for cell in line.split("\t")])
+        i += 1
+    if len(rows) < 2:
+        return [], 0
+    compacted = _drop_empty_columns(rows)
+    if len(compacted) < 2:
+        return [], 0
+    return compacted, i - start
 
 
 def _looks_like_delimited_row(line: str) -> bool:
@@ -622,9 +712,9 @@ def _merge_paragraph_blocks(blocks: Sequence[Block]) -> list[Block]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m corpusfit.convert",
-        description="Convert a Word, PDF, or plain-text document to Markdown.",
+        description="Convert a Word, PDF, plain-text, or .tab document to Markdown.",
     )
-    parser.add_argument("input", help="Path to a .docx, .pdf, or text file")
+    parser.add_argument("input", help="Path to a .docx, .pdf, .md, .txt, or .tab file")
     parser.add_argument(
         "-o",
         "--output",
