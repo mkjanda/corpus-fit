@@ -4,6 +4,17 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Webpage text extraction and same-domain link crawling
+
+- Added `services/python/corpusfit/crawl.py` and `POST /crawl` in `app.py` (proxied by Next.js `app/api/crawl/route.ts` and `lib/python-service.ts`) to extract clean readable Markdown and same-domain links from webpages.
+- Uses headless **Playwright Chromium** when available to render JavaScript, extract clean readable Markdown from the live DOM (stripping `<script>`, `<style>`, `<noscript>`, `<svg>`, and hidden elements), and discover `<a href>` links via `document.querySelectorAll('a[href]')` resolved against `window.location.href`. Automatically falls back to a built-in HTTP + HTML parser (`html-fallback`) when Playwright or Chromium is unavailable, reporting the active engine in responses and the Developer Log. Declared `playwright` in `services/python/pyproject.toml` (`[project.optional-dependencies].browser`) and `services/python/requirements.txt`.
+- Implements same-domain BFS link crawling with URL normalization (lowercased scheme/host, default port removal, `#fragment` stripping, deduplication), exact host matching across redirects, non-HTML asset skipping, per-page and total timeouts, max-pages/max-depth caps, remaining 50-page budget enforcement (`3,000` chars/page), and SSRF protection blocking non-`http(s)` schemes as well as loopback, private, link-local, multicast, CGNAT, and reserved IPs on seed URLs, links, and redirects.
+- Added a compact URL input (`Fetch URL` / `Crawl` button, same-domain crawl toggle enabled by default, and max-pages input) inside `01 Upload documents` that stages each extracted page as a `.md` file (`# Title` + `Source:` header, estimated page count, `Fiction`/`Nonfiction` radios, and `Remove` button) flowing through the 50-page meter, `Train collection`, and `Train incrementally`, with full crawl telemetry in the Developer Log.
+
+### 2/5 – 3/5 desktop column ratio
+
+- Updated `.workspace` at `960px+` in `app/globals.css` to `minmax(320px, 2fr) minmax(0, 3fr)` (40% left upload/train column, 60% right ask/answer column) while preserving the `min(1760px, 96vw)` desktop container, larger typography scale, zero outer double-scrolling, single-column phone layout, and collapsible mobile developer log drawer.
+
 ### Tab-delimited (`.tab`) file uploads
 
 - Added end-to-end support for `.tab` uploads (case-insensitive) alongside PDF, Word (`.docx`), Markdown, and plain text across both the Next.js app and the Python service.

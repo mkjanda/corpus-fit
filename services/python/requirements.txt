@@ -10,3 +10,5 @@ pdfplumber>=0.11.0
 pymysql>=1.1.0
 mariadb>=1.1.0
 python-multipart>=0.0.9
+# Headless browser DOM extraction for URL crawling (follow with: playwright install chromium)
+playwright>=1.49.0
