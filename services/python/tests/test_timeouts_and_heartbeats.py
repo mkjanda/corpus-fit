@@ -28,9 +28,10 @@ from corpusfit.app import (  # noqa: E402
     stream_heartbeat_seconds,
 )
 from corpusfit.autoencoder import Autoencoder  # noqa: E402
+from corpusfit.embed import embed_texts as stub_embed_texts  # noqa: E402
 from corpusfit.fit import fit_corpus  # noqa: E402
 from corpusfit.ingest import ensure_connection, ingest_markdown  # noqa: E402
-from corpusfit.pipeline import BuildResult, _make_embed_fn  # noqa: E402
+from corpusfit.pipeline import BuildResult, _make_embed_fn, build_collection  # noqa: E402
 from corpusfit.qwen_chat import (  # noqa: E402
     DEFAULT_TIMEOUT_SECONDS as DEFAULT_CHAT_TIMEOUT_SECONDS,
     ChatError,
@@ -41,6 +42,7 @@ from corpusfit.qwen_chat import (  # noqa: E402
 from corpusfit.qwen_embed import (  # noqa: E402
     DEFAULT_TIMEOUT_SECONDS as DEFAULT_EMBED_TIMEOUT_SECONDS,
     EmbeddingError,
+    embed_batch_size,
     embed_texts,
     embed_timeout_seconds,
 )
@@ -247,53 +249,118 @@ class QwenTimeoutTests(unittest.TestCase):
         self.assertFalse(result["rewrite_used"])
         self.assertIn("timed out", result["rewrite_fallback"] or "")
 
-    def test_embed_texts_reports_batch_progress(self) -> None:
-        calls: list[tuple[int, int]] = []
+    def test_embed_texts_reports_batch_and_per_chunk_progress(self) -> None:
+        batch_calls: list[tuple[int, int]] = []
+        chunk_calls: list[tuple[int, int]] = []
 
-        def fake_batch(items):
+        def fake_batch(items, on_single=None):
             return [[0.0] * EMBEDDING_DIM for _ in items]
 
         with patch("corpusfit.qwen_embed._embed_batch", side_effect=fake_batch):
             vectors = embed_texts(
                 [f"chunk {i}" for i in range(20)],
-                on_batch=lambda done, total: calls.append((done, total)),
+                on_batch=lambda done, total: batch_calls.append((done, total)),
+                on_chunk=lambda done, total: chunk_calls.append((done, total)),
             )
         self.assertEqual(len(vectors), 20)
-        self.assertEqual(calls, [(8, 20), (16, 20), (20, 20)])
+        self.assertEqual(batch_calls, [(8, 20), (16, 20), (20, 20)])
+        self.assertEqual(chunk_calls, [(i, 20) for i in range(1, 21)])
+
+    def test_embed_batch_size_env_parsing(self) -> None:
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("QWEN_EMBED_BATCH_SIZE", None)
+            self.assertEqual(embed_batch_size(), 8)
+        with patch.dict(os.environ, {"QWEN_EMBED_BATCH_SIZE": "1"}):
+            self.assertEqual(embed_batch_size(), 1)
+        with patch.dict(os.environ, {"QWEN_EMBED_BATCH_SIZE": "0"}):
+            self.assertEqual(embed_batch_size(), 1)
+        with patch.dict(os.environ, {"QWEN_EMBED_BATCH_SIZE": "bad"}):
+            self.assertEqual(embed_batch_size(), 8)
 
 
-class EmbeddingProgressMilestoneTests(unittest.TestCase):
-    def test_emits_bounded_milestones_for_large_documents_and_stays_quiet_for_small_ones(
+class PerChunkEmbeddingProgressTests(unittest.TestCase):
+    def test_stub_embed_texts_reports_each_chunk(self) -> None:
+        ticks: list[tuple[int, int]] = []
+        matrix, stub = stub_embed_texts(
+            ["a", "b", "c", "d"],
+            on_chunk=lambda done, total: ticks.append((done, total)),
+        )
+        self.assertTrue(stub)
+        self.assertEqual(matrix.shape, (4, EMBEDDING_DIM))
+        self.assertEqual(ticks, [(1, 4), (2, 4), (3, 4), (4, 4)])
+
+    def test_make_embed_fn_emits_structured_per_chunk_events_without_log_messages(
         self,
     ) -> None:
-        small_events: list[dict] = []
-        with patch(
-            "corpusfit.pipeline.pipeline_embed_texts",
-            side_effect=lambda texts, on_batch=None: (
-                [on_batch(i, len(texts)) for i in (8, len(texts))] if on_batch else None,
-                ([[0.0] * EMBEDDING_DIM for _ in texts], True),
-            )[1],
-        ):
-            fn_small = _make_embed_fn("small.md", 1, 1, small_events.append)
-            fn_small([f"c{i}" for i in range(16)])
-        self.assertEqual(small_events, [])
+        events: list[dict] = []
 
-        large_events: list[dict] = []
-
-        def fake_large_embed(texts, on_batch=None):
+        def fake_pipeline_embed(texts, on_batch=None, on_chunk=None):
             total = len(texts)
-            if on_batch is not None:
-                for done in range(8, total + 1, 8):
-                    on_batch(min(done, total), total)
-            return [[0.0] * EMBEDDING_DIM for _ in texts], False
+            if on_chunk is not None:
+                for idx in range(1, total + 1):
+                    on_chunk(idx, total)
+            return [[0.0] * EMBEDDING_DIM for _ in texts], True
 
-        with patch("corpusfit.pipeline.pipeline_embed_texts", side_effect=fake_large_embed):
-            fn_large = _make_embed_fn("huge.md", 1, 1, large_events.append)
-            fn_large([f"c{i}" for i in range(160)])
-        self.assertGreaterEqual(len(large_events), 5)
-        self.assertLessEqual(len(large_events), 10)
-        self.assertTrue(all(ev["type"] == "progress" for ev in large_events))
-        self.assertTrue(all("Embedding huge.md:" in ev["message"] for ev in large_events))
+        with patch("corpusfit.pipeline.pipeline_embed_texts", side_effect=fake_pipeline_embed):
+            first = _make_embed_fn("part1.md", 0, 10, events.append)
+            first([f"c{i}" for i in range(4)])
+            second = _make_embed_fn("part2.md", 4, 10, events.append)
+            second([f"c{i}" for i in range(6)])
+
+        self.assertEqual(len(events), 10)
+        self.assertEqual([ev["completed"] for ev in events], list(range(1, 11)))
+        self.assertTrue(all(ev["type"] == "progress" for ev in events))
+        self.assertTrue(all(ev["stage"] == "embedding" for ev in events))
+        self.assertTrue(all(ev["total"] == 10 for ev in events))
+        self.assertTrue(all("message" not in ev for ev in events))
+        self.assertEqual(events[0]["filename"], "part1.md")
+        self.assertEqual(events[-1]["filename"], "part2.md")
+
+    def test_build_collection_streams_per_chunk_embedding_events(self) -> None:
+        cursor = MagicMock()
+        cursor.lastrowid = 1
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+        conn.cursor.return_value.__exit__.return_value = False
+        events: list[dict] = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            doc = Path(tmp) / "guide.md"
+            # ~400 words with fiction preset (128 tokens, 32 overlap) -> multiple chunks.
+            doc.write_text(
+                "# Guide\n\n" + " ".join(f"word{i}" for i in range(400)) + "\n",
+                encoding="utf-8",
+            )
+            with (
+                patch("corpusfit.pipeline.connect", return_value=conn),
+                patch("corpusfit.pipeline.ensure_document_page_count"),
+                patch("corpusfit.pipeline.qwen_reachable", return_value=False),
+                patch("corpusfit.ingest.qwen_reachable", return_value=False),
+                patch("corpusfit.pipeline.fit_corpus") as fit_mock,
+            ):
+                fit_mock.return_value = type(
+                    "Fit", (), {"chunk_count": 5, "reconstruction_loss": 0.01}
+                )()
+                result = build_collection(
+                    [doc],
+                    session_id="sess-embed",
+                    document_types=["fiction"],
+                    on_progress=events.append,
+                )
+
+        embed_events = [
+            ev
+            for ev in events
+            if ev.get("type") == "progress" and ev.get("stage") == "embedding"
+        ]
+        self.assertGreater(result.chunk_count, 1)
+        total = embed_events[0]["total"]
+        self.assertGreater(total, 1)
+        self.assertEqual(
+            [ev["completed"] for ev in embed_events],
+            list(range(0, total + 1)),
+        )
+        self.assertTrue(all("message" not in ev for ev in embed_events))
 
 
 class DatabaseReconnectTests(unittest.TestCase):
@@ -329,8 +396,173 @@ class DatabaseReconnectTests(unittest.TestCase):
                 embed_fn=lambda items: [[0.0] * EMBEDDING_DIM for _ in items],
             )
         self.assertEqual(result.chunk_count, 1)
-        fresh.commit.assert_called_once()
+        # Header commit + incremental chunk batch commit.
+        self.assertGreaterEqual(fresh.commit.call_count, 2)
         fresh.close.assert_called_once()
+
+    def test_ingest_markdown_persists_chunks_incrementally_per_batch(self) -> None:
+        events: list[str] = []
+        cursor = MagicMock()
+        cursor.lastrowid = 10
+
+        def record_execute(sql, params=None):
+            if str(sql).startswith("INSERT INTO chunks"):
+                events.append("insert-chunk")
+            elif str(sql).startswith("INSERT INTO documents"):
+                events.append("insert-doc")
+
+        cursor.execute.side_effect = record_execute
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+        conn.cursor.return_value.__exit__.return_value = False
+        conn.commit.side_effect = lambda: events.append("commit")
+
+        def fake_embed(items):
+            events.append(f"embed-{len(items)}")
+            return [[0.0] * EMBEDDING_DIM for _ in items]
+
+        # 5 chunks with persist_batch_size=2 -> 3 batches (2, 2, 1)
+        text = " ".join(f"word{i}" for i in range(500))
+        result = ingest_markdown(
+            text,
+            "streamed.md",
+            document_type="fiction",
+            connection=conn,
+            embed_fn=fake_embed,
+            persist_batch_size=2,
+        )
+        self.assertGreaterEqual(result.chunk_count, 4)
+        # Header commits before the first embed, and each embedded batch commits before the next embed.
+        first_embed_idx = next(i for i, e in enumerate(events) if e.startswith("embed-"))
+        self.assertIn("insert-doc", events[:first_embed_idx])
+        self.assertIn("commit", events[:first_embed_idx])
+        second_embed_idx = next(
+            i for i, e in enumerate(events[first_embed_idx + 1 :], start=first_embed_idx + 1)
+            if e.startswith("embed-")
+        )
+        self.assertIn("insert-chunk", events[first_embed_idx:second_embed_idx])
+        self.assertIn("commit", events[first_embed_idx:second_embed_idx])
+
+    def test_ingest_markdown_keeps_committed_batches_on_mid_run_error_and_cleans_up_zero_chunk_error(
+        self,
+    ) -> None:
+        text = " ".join(f"token{i}" for i in range(500))
+
+        # Case 1: fails on batch 2 -> batch 1 stays durably committed (no DELETE).
+        cursor_mid = MagicMock()
+        cursor_mid.lastrowid = 1
+        conn_mid = MagicMock()
+        conn_mid.cursor.return_value.__enter__.return_value = cursor_mid
+        conn_mid.cursor.return_value.__exit__.return_value = False
+        batch_num = 0
+
+        def fail_second_batch(items):
+            nonlocal batch_num
+            batch_num += 1
+            if batch_num == 2:
+                raise EmbeddingError("Ollama crashed mid-run")
+            return [[0.0] * EMBEDDING_DIM for _ in items]
+
+        with self.assertRaises(EmbeddingError):
+            ingest_markdown(
+                text,
+                "midfail.md",
+                document_type="fiction",
+                connection=conn_mid,
+                embed_fn=fail_second_batch,
+                persist_batch_size=2,
+            )
+        executed_mid = [str(c.args[0]) for c in cursor_mid.execute.call_args_list]
+        self.assertEqual(
+            sum(1 for sql in executed_mid if sql.startswith("INSERT INTO chunks")),
+            2,
+        )
+        self.assertFalse(any(sql.startswith("DELETE FROM documents") for sql in executed_mid))
+
+        # Case 2: fails on batch 1 (0 chunks persisted) -> cleans up empty document/corpus shell.
+        cursor_zero = MagicMock()
+        cursor_zero.lastrowid = 1
+        conn_zero = MagicMock()
+        conn_zero.cursor.return_value.__enter__.return_value = cursor_zero
+        conn_zero.cursor.return_value.__exit__.return_value = False
+
+        with self.assertRaises(EmbeddingError):
+            ingest_markdown(
+                text,
+                "zerofail.md",
+                document_type="fiction",
+                connection=conn_zero,
+                embed_fn=lambda _items: (_ for _ in ()).throw(
+                    EmbeddingError("Ollama down")
+                ),
+                persist_batch_size=2,
+            )
+        executed_zero = [str(c.args[0]) for c in cursor_zero.execute.call_args_list]
+        self.assertTrue(any(sql.startswith("DELETE FROM documents") for sql in executed_zero))
+        self.assertTrue(any(sql.startswith("DELETE FROM corpus") for sql in executed_zero))
+
+    def test_ingest_markdown_reconnects_between_embedding_batches(self) -> None:
+        first_cursor = MagicMock()
+        first_cursor.lastrowid = 7
+        first_conn = MagicMock()
+        first_conn.cursor.return_value.__enter__.return_value = first_cursor
+        first_conn.cursor.return_value.__exit__.return_value = False
+
+        ping_calls = 0
+
+        def drop_on_second_batch(*_args, **_kwargs):
+            nonlocal ping_calls
+            ping_calls += 1
+            # Header ping (1) + batch-1 ping (2) succeed; batch-2 ping (3) drops.
+            if ping_calls >= 3:
+                raise RuntimeError("MySQL server has gone away")
+
+        first_conn.ping.side_effect = drop_on_second_batch
+
+        fresh_cursor = MagicMock()
+        fresh_conn = MagicMock()
+        fresh_conn.cursor.return_value.__enter__.return_value = fresh_cursor
+        fresh_conn.cursor.return_value.__exit__.return_value = False
+
+        text = " ".join(f"alpha{i}" for i in range(500))
+        with patch("corpusfit.ingest.connect", return_value=fresh_conn):
+            result = ingest_markdown(
+                text,
+                "reconnect.md",
+                document_type="fiction",
+                connection=first_conn,
+                embed_fn=lambda items: [[0.0] * EMBEDDING_DIM for _ in items],
+                persist_batch_size=2,
+            )
+
+        self.assertGreaterEqual(result.chunk_count, 4)
+        first_inserts = sum(
+            1
+            for c in first_cursor.execute.call_args_list
+            if str(c.args[0]).startswith("INSERT INTO chunks")
+        )
+        fresh_inserts = sum(
+            1
+            for c in fresh_cursor.execute.call_args_list
+            if str(c.args[0]).startswith("INSERT INTO chunks")
+        )
+        self.assertEqual(first_inserts, 2)
+        self.assertEqual(first_inserts + fresh_inserts, result.chunk_count)
+        fresh_conn.close.assert_called_once()
+
+    def test_write_vector_256_commits_periodically_on_large_batches(self) -> None:
+        from corpusfit.fit import write_vector_256
+
+        cursor = MagicMock()
+        conn = MagicMock()
+        conn.cursor.return_value.__enter__.return_value = cursor
+        conn.cursor.return_value.__exit__.return_value = False
+        projected = np.zeros((5, MANIFOLD_DIM), dtype=np.float64)
+
+        write_vector_256(conn, [1, 2, 3, 4, 5], projected, commit_every=2)
+        # Rows 2 and 4 trigger intermediate commits; caller commits final row 5.
+        self.assertEqual(conn.commit.call_count, 2)
+        self.assertEqual(cursor.execute.call_count, 5)
 
     def test_fit_corpus_recovers_when_connection_drops_during_training(self) -> None:
         rng = np.random.default_rng(7)

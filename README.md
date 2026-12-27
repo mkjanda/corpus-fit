@@ -94,9 +94,10 @@ Copy `.env.example` to `.env.local` and fill in local values. Do not commit secr
 - `QWEN_EMBED_MODEL`: local embedding model, default `qwen3-embedding:latest`
 - `QWEN_CHAT_MODEL`: local chat model for the answer rewrite, default `qwen3:14b`
 - `QWEN_EMBED_TIMEOUT_SECONDS`: per-batch Ollama embedding request timeout in seconds, default `600` (`0` disables)
+- `QWEN_EMBED_BATCH_SIZE`: chunks sent per Ollama `/v1/embeddings` request, default `8` (`1` for strict single-chunk requests)
 - `QWEN_CHAT_TIMEOUT_SECONDS`: Ollama chat rewrite request timeout in seconds, default `600` (`0` disables)
 
-The Python service also reads `DATABASE_URL`, `QWEN_EMBED_MODEL`, `QWEN_CHAT_MODEL`, `QWEN_EMBED_TIMEOUT_SECONDS`, `QWEN_CHAT_TIMEOUT_SECONDS`, and `CORPUSFIT_STREAM_HEARTBEAT_SECONDS` from the process environment, then from repo-root `.env.local`, then from `.env`. A process environment value wins over the file. If neither the environment nor the files set a Qwen model key, the defaults remain `qwen3-embedding:latest` and `qwen3:14b`. Put those keys in `.env.local` on a Linux deployment and restart the Python service. Local Qwen is expected at `http://127.0.0.1:11434` and does not use those API key fields. CorpusFit refuses to send embedding or chat data to a non-local host, and it refuses any Qwen URL whose port is not 11434.
+The Python service also reads `DATABASE_URL`, `QWEN_EMBED_MODEL`, `QWEN_CHAT_MODEL`, `QWEN_EMBED_TIMEOUT_SECONDS`, `QWEN_EMBED_BATCH_SIZE`, `QWEN_CHAT_TIMEOUT_SECONDS`, and `CORPUSFIT_STREAM_HEARTBEAT_SECONDS` from the process environment, then from repo-root `.env.local`, then from `.env`. A process environment value wins over the file. If neither the environment nor the files set a Qwen model key, the defaults remain `qwen3-embedding:latest` and `qwen3:14b`. Put those keys in `.env.local` on a Linux deployment and restart the Python service. Local Qwen is expected at `http://127.0.0.1:11434` and does not use those API key fields. CorpusFit refuses to send embedding or chat data to a non-local host, and it refuses any Qwen URL whose port is not 11434.
 
 Apply `db_schema/schema.sql` to MariaDB 11.7 or later when a database is available. That schema includes `documents.page_count`, which incremental training uses for the combined 50-page limit.
 

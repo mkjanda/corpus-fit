@@ -24,7 +24,12 @@ from corpusfit.chunk import (
     normalize_document_type,
 )
 from corpusfit.envfile import env_setting
-from corpusfit.qwen_embed import EmbeddingError, embed_texts, qwen_reachable
+from corpusfit.qwen_embed import (
+    EmbeddingError,
+    embed_batch_size,
+    embed_texts,
+    qwen_reachable,
+)
 
 _SERVICE_ROOT = Path(__file__).resolve().parents[1]
 _MARKDOWN_SUFFIXES = {".md", ".markdown", ".txt", ".text", ".tab"}
@@ -79,45 +84,95 @@ def ingest_markdown(
     session_id: str | None = None,
     embed_fn=None,
     page_count: int | None = None,
+    precomputed_chunks: Sequence[MarkdownChunk] | None = None,
+    persist_batch_size: int | None = None,
 ) -> IngestResult:
-    """Chunk, embed, and insert one cleaned Markdown document.
+    """Chunk, embed, and incrementally persist one cleaned Markdown document.
 
-    CLI ingest still starts a new corpus and leaves ``session_id`` blank.
-    The web pipeline passes ``session_id`` and may append later files to the
-    same ``corpus_id``.
+    Each embedded batch is inserted and committed to MariaDB as soon as its
+    1500-d vectors return, keeping ``chunks.vector_256`` NULL until
+    ``fit_corpus`` or ``fine_tune_corpus`` projects the collection. That avoids
+    buffering every 1500-d vector in RAM on huge corpora, keeps the database
+    connection active, and keeps partial runs invisible to ``/ask`` retrieval.
     """
     normalized_type = normalize_document_type(document_type)
     cleaned = _normalize_newlines(markdown)
-    chunks = chunk_markdown(
-        cleaned,
-        max_tokens=max_tokens,
-        overlap_tokens=overlap_tokens,
-        overlap_ratio=overlap_ratio,
-        document_type=normalized_type,
+    chunks = (
+        list(precomputed_chunks)
+        if precomputed_chunks is not None
+        else chunk_markdown(
+            cleaned,
+            max_tokens=max_tokens,
+            overlap_tokens=overlap_tokens,
+            overlap_ratio=overlap_ratio,
+            document_type=normalized_type,
+        )
     )
     embedder = embed_fn or embed_texts
-    vectors = embedder([chunk.body for chunk in chunks]) if chunks else []
+    batch_size = max(
+        1,
+        int(persist_batch_size if persist_batch_size is not None else embed_batch_size()),
+    )
+
     owns_connection = connection is None
     conn = connect() if owns_connection else ensure_connection(connection)
-    replaced_connection = (not owns_connection) and (conn is not connection)
+    created_corpus = corpus_id is None
+    persisted_chunks = 0
+    resolved_corpus_id: int | None = corpus_id
+    document_id: int | None = None
+
+    def _refresh_conn():
+        nonlocal conn
+        next_conn = ensure_connection(conn)
+        if next_conn is not conn:
+            if owns_connection or conn is not connection:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            conn = next_conn
+        return conn
+
     try:
-        result = _insert_document(
+        resolved_corpus_id, document_id = _insert_document_header(
             conn,
             filename,
             cleaned,
-            chunks,
-            vectors,
             corpus_id=corpus_id,
             session_id=session_id,
             page_count=page_count,
         )
         conn.commit()
-        return result
+
+        for start in range(0, len(chunks), batch_size):
+            batch_chunks = chunks[start : start + batch_size]
+            batch_vectors = embedder([chunk.body for chunk in batch_chunks])
+            if len(batch_chunks) != len(batch_vectors):
+                raise IngestError("chunk and embedding counts do not match")
+            active = _refresh_conn()
+            _insert_chunk_batch(active, document_id, batch_chunks, batch_vectors)
+            active.commit()
+            persisted_chunks += len(batch_chunks)
+
+        return IngestResult(
+            corpus_id=resolved_corpus_id,
+            document_id=document_id,
+            filename=filename,
+            chunk_count=persisted_chunks,
+        )
     except Exception:
         _safe_rollback(conn)
+        # Clean up empty header rows if embedding failed before any chunk was persisted.
+        # When chunks were already committed, keep them durably (vector_256 stays NULL).
+        if persisted_chunks == 0 and document_id is not None:
+            _cleanup_empty_document(
+                conn,
+                document_id,
+                resolved_corpus_id if created_corpus else None,
+            )
         raise
     finally:
-        if owns_connection or replaced_connection:
+        if owns_connection or conn is not connection:
             conn.close()
 
 
@@ -232,6 +287,7 @@ def pipeline_embed_texts(
     texts: Sequence[str],
     *,
     on_batch: Callable[[int, int], None] | None = None,
+    on_chunk: Callable[[int, int], None] | None = None,
 ) -> tuple[list[list[float]], bool]:
     """Embed collection chunks with local Qwen, or stub vectors if Qwen is down.
 
@@ -248,10 +304,10 @@ def pipeline_embed_texts(
         str(text).replace("\r\n", "\n").replace("\r", "\n").strip() for text in texts
     ]
     if qwen_reachable():
-        return embed_texts(cleaned, on_batch=on_batch), False
+        return embed_texts(cleaned, on_batch=on_batch, on_chunk=on_chunk), False
     from corpusfit.embed import embed_texts as stub_embed
 
-    matrix, stub = stub_embed(cleaned)
+    matrix, stub = stub_embed(cleaned, on_chunk=on_chunk)
     if on_batch is not None:
         on_batch(len(cleaned), len(cleaned))
     return matrix.tolist(), stub
@@ -324,19 +380,15 @@ def corpus_session_id(conn, corpus_id: int) -> str | None:
     return None if value is None else str(value)
 
 
-def _insert_document(
+def _insert_document_header(
     conn,
     filename: str,
     markdown: str,
-    chunks: Sequence[MarkdownChunk],
-    vectors: Sequence[Sequence[float]],
     *,
     corpus_id: int | None = None,
     session_id: str | None = None,
     page_count: int | None = None,
-) -> IngestResult:
-    if len(chunks) != len(vectors):
-        raise IngestError("chunk and embedding counts do not match")
+) -> tuple[int, int]:
     ensure_document_page_count(conn)
     stored_pages = int(page_count) if page_count is not None else _estimate_pages(markdown)
     mark = _param(conn)
@@ -363,6 +415,21 @@ def _insert_document(
             (filename, corpus_id, markdown, stored_pages),
         )
         document_id = int(cursor.lastrowid)
+    return corpus_id, document_id
+
+
+def _insert_chunk_batch(
+    conn,
+    document_id: int,
+    chunks: Sequence[MarkdownChunk],
+    vectors: Sequence[Sequence[float]],
+) -> None:
+    if len(chunks) != len(vectors):
+        raise IngestError("chunk and embedding counts do not match")
+    if not chunks:
+        return
+    mark = _param(conn)
+    with conn.cursor() as cursor:
         for chunk, vector in zip(chunks, vectors):
             cursor.execute(
                 "INSERT INTO chunks (document_id, body, vector_1500, metadata) "
@@ -374,8 +441,51 @@ def _insert_document(
                     json.dumps(chunk.metadata),
                 ),
             )
-    return IngestResult(
+
+
+def _cleanup_empty_document(
+    conn,
+    document_id: int,
+    created_corpus_id: int | None,
+) -> None:
+    try:
+        mark = _param(conn)
+        with conn.cursor() as cursor:
+            cursor.execute(f"DELETE FROM documents WHERE id = {mark}", (document_id,))
+            if created_corpus_id is not None:
+                cursor.execute(
+                    f"DELETE FROM corpus WHERE id = {mark}",
+                    (created_corpus_id,),
+                )
+        conn.commit()
+    except Exception:
+        _safe_rollback(conn)
+
+
+def _insert_document(
+    conn,
+    filename: str,
+    markdown: str,
+    chunks: Sequence[MarkdownChunk],
+    vectors: Sequence[Sequence[float]],
+    *,
+    corpus_id: int | None = None,
+    session_id: str | None = None,
+    page_count: int | None = None,
+) -> IngestResult:
+    if len(chunks) != len(vectors):
+        raise IngestError("chunk and embedding counts do not match")
+    resolved_corpus_id, document_id = _insert_document_header(
+        conn,
+        filename,
+        markdown,
         corpus_id=corpus_id,
+        session_id=session_id,
+        page_count=page_count,
+    )
+    _insert_chunk_batch(conn, document_id, chunks, vectors)
+    return IngestResult(
+        corpus_id=resolved_corpus_id,
         document_id=document_id,
         filename=filename,
         chunk_count=len(chunks),

@@ -57,6 +57,18 @@ def embed_timeout_seconds() -> float | None:
     return value
 
 
+def embed_batch_size() -> int:
+    """Return batch size for local Qwen embedding requests (default 8)."""
+    raw = env_setting("QWEN_EMBED_BATCH_SIZE", str(_BATCH_SIZE)).strip()
+    if not raw:
+        return _BATCH_SIZE
+    try:
+        value = int(raw)
+    except ValueError:
+        return _BATCH_SIZE
+    return max(1, value)
+
+
 def embed_url() -> str:
     url = QWEN_BASE_URL.rstrip("/") + QWEN_EMBED_PATH
     _assert_local_url(url)
@@ -67,24 +79,41 @@ def embed_texts(
     texts: Sequence[str],
     *,
     on_batch: Callable[[int, int], None] | None = None,
+    on_chunk: Callable[[int, int], None] | None = None,
 ) -> list[list[float]]:
     """Return one 1500-d vector per input string from local Qwen."""
     if not texts:
         return []
     total = len(texts)
+    batch_limit = embed_batch_size()
     vectors: list[list[float]] = []
     batch: list[str] = []
-    for text in texts:
-        batch.append(text)
-        if len(batch) >= _BATCH_SIZE:
-            vectors.extend(_embed_batch(batch))
-            batch = []
-            if on_batch is not None:
-                on_batch(len(vectors), total)
-    if batch:
-        vectors.extend(_embed_batch(batch))
+
+    def _flush(items: Sequence[str]) -> None:
+        base_done = len(vectors)
+        reported_live = 0
+
+        def _on_fallback_item() -> None:
+            nonlocal reported_live
+            reported_live += 1
+            if on_chunk is not None:
+                on_chunk(base_done + reported_live, total)
+
+        batch_vectors = _embed_batch(items, on_single=_on_fallback_item if on_chunk else None)
+        vectors.extend(batch_vectors)
+        if on_chunk is not None and reported_live < len(batch_vectors):
+            for idx in range(reported_live + 1, len(batch_vectors) + 1):
+                on_chunk(base_done + idx, total)
         if on_batch is not None:
             on_batch(len(vectors), total)
+
+    for text in texts:
+        batch.append(text)
+        if len(batch) >= batch_limit:
+            _flush(batch)
+            batch = []
+    if batch:
+        _flush(batch)
     if len(vectors) != total:
         raise EmbeddingError("Qwen returned a different number of vectors than inputs")
     return vectors
@@ -103,7 +132,11 @@ def qwen_reachable() -> bool:
         return False
 
 
-def _embed_batch(texts: Sequence[str]) -> list[list[float]]:
+def _embed_batch(
+    texts: Sequence[str],
+    *,
+    on_single: Callable[[], None] | None = None,
+) -> list[list[float]]:
     payload = {
         "model": qwen_model(),
         "input": list(texts),
@@ -118,6 +151,8 @@ def _embed_batch(texts: Sequence[str]) -> list[list[float]]:
         vectors: list[list[float]] = []
         for text in texts:
             vectors.extend(_embed_batch([text]))
+            if on_single is not None:
+                on_single()
         return vectors
 
 

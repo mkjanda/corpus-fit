@@ -166,11 +166,18 @@ def load_chunk_vectors(conn, corpus_id: int) -> tuple[list[int], np.ndarray]:
     return chunk_ids, np.vstack(vectors)
 
 
-def write_vector_256(conn, chunk_ids: Sequence[int], projected: np.ndarray) -> None:
+def write_vector_256(
+    conn,
+    chunk_ids: Sequence[int],
+    projected: np.ndarray,
+    *,
+    commit_every: int = 500,
+) -> None:
     """Update ``chunks.vector_256`` for each projected row.
 
     ``VEC_FromText`` accepts the same JSON array text that ingest uses for
-    ``vector_1500``. The original 1500-d column is not modified.
+    ``vector_1500``. The original 1500-d column is not modified. For large
+    corpora, periodic intermediate commits keep InnoDB transactions bounded.
     """
     if projected.ndim != 2 or projected.shape[1] != MANIFOLD_DIM:
         raise FitError(f"projected vectors must have shape (N, {MANIFOLD_DIM})")
@@ -181,10 +188,13 @@ def write_vector_256(conn, chunk_ids: Sequence[int], projected: np.ndarray) -> N
         f"UPDATE chunks SET vector_256 = VEC_FromText({mark}) "
         f"WHERE id = {mark}"
     )
+    total = len(chunk_ids)
     with conn.cursor() as cursor:
-        for chunk_id, vector in zip(chunk_ids, projected):
+        for index, (chunk_id, vector) in enumerate(zip(chunk_ids, projected), start=1):
             payload = json.dumps([float(value) for value in vector])
             cursor.execute(sql, (payload, int(chunk_id)))
+            if commit_every > 0 and index % commit_every == 0 and index < total:
+                conn.commit()
 
 
 def load_chunk_vectors_with_projection(

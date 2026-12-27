@@ -2,6 +2,7 @@
 
 import { DragEvent, FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import DeveloperLog from "@/app/components/DeveloperLog";
+import EmbeddingProgressBar from "@/app/components/EmbeddingProgressBar";
 import {
   FILE_INPUT_ACCEPT,
   PAGE_LIMIT,
@@ -31,6 +32,14 @@ import {
   type DocumentTypeSelection,
 } from "@/lib/document-types";
 import type { LogEntry, LogLevel } from "@/lib/log";
+import {
+  createEmbeddingProgressStore,
+  isEmbeddingProgressEvent,
+  isHeartbeatEvent,
+  parseTrainStreamLine,
+  shouldLogTrainEvent,
+  type EmbeddingProgressStore,
+} from "@/lib/train-stream";
 
 type Health = {
   python: {
@@ -129,6 +138,11 @@ export default function HomePage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const logId = useRef(0);
   const booted = useRef(false);
+  const embeddingProgressStoreRef = useRef<EmbeddingProgressStore | null>(null);
+  if (embeddingProgressStoreRef.current === null) {
+    embeddingProgressStoreRef.current = createEmbeddingProgressStore();
+  }
+  const embeddingProgressStore = embeddingProgressStoreRef.current;
   const [files, setFiles] = useState<PendingFile[]>([]);
   const [dragOver, setDragOver] = useState(false);
   const [crawlUrl, setCrawlUrl] = useState("");
@@ -577,6 +591,7 @@ export default function HomePage() {
     setTraining(true);
     setProgress(2);
     setProgressMessage("Starting training…");
+    embeddingProgressStore.reset();
     append("info", "train", `Train started for ${files.length} file(s), ${pageTotal} pages.`);
     const started = performance.now();
 
@@ -591,6 +606,7 @@ export default function HomePage() {
       if (!response.ok || !contentType.includes("ndjson")) {
         const payload = await response.json().catch(() => ({}));
         const message = payload.error || `Training failed with HTTP ${response.status}.`;
+        embeddingProgressStore.reset();
         setTrainError(message);
         setProgressMessage(message);
         append("error", "train", message);
@@ -603,6 +619,7 @@ export default function HomePage() {
       const decoder = new TextDecoder();
       let buffer = "";
       let finished = false;
+      let hadError = false;
       while (true) {
         const { value, done } = await reader.read();
         if (done) {
@@ -612,35 +629,34 @@ export default function HomePage() {
         const lines = buffer.split("\n");
         buffer = lines.pop() || "";
         for (const line of lines) {
-          if (!line.trim()) {
+          const event = parseTrainStreamLine(line);
+          if (!event || isHeartbeatEvent(event)) {
             continue;
           }
-          const event = JSON.parse(line) as {
-            type?: string;
-            level?: LogLevel;
-            stage?: string;
-            message?: string;
-            percent?: number;
-            corpus_id?: number;
-            elapsed_ms?: number;
-            reconstruction_loss?: number;
-            chunk_count?: number;
-          };
-          if (event.type === "heartbeat") {
+          if (isEmbeddingProgressEvent(event)) {
+            embeddingProgressStore.update(event.completed, event.total, event.filename);
+            if (typeof event.percent === "number") {
+              const nextPct = event.percent;
+              setProgress((prev) => (prev === nextPct ? prev : nextPct));
+            }
             continue;
           }
           if (typeof event.percent === "number") {
-            setProgress(event.percent);
+            const nextPct = event.percent;
+            setProgress((prev) => (prev === nextPct ? prev : nextPct));
           }
-          if (event.message) {
+          if (shouldLogTrainEvent(event) && event.message) {
             setProgressMessage(event.message);
             append(event.level || "info", event.stage || "train", event.message);
           }
           if (event.type === "error") {
+            embeddingProgressStore.reset();
             setTrainError(event.message || "Training failed.");
             finished = true;
+            hadError = true;
           }
           if (event.type === "done" && event.corpus_id) {
+            embeddingProgressStore.flush();
             finished = true;
             setTrainedCorpusId(event.corpus_id);
             setCollectionDirty(false);
@@ -663,10 +679,12 @@ export default function HomePage() {
           }
         }
       }
-      if (!finished && !trainError) {
+      embeddingProgressStore.flush();
+      if (!finished && !hadError) {
         append("warn", "train", "Training stream ended without a completion event.");
       }
     } catch (error) {
+      embeddingProgressStore.reset();
       const message = error instanceof Error ? error.message : "Training request failed.";
       setTrainError(message);
       setProgressMessage(message);
@@ -706,6 +724,7 @@ export default function HomePage() {
     setTraining(true);
     setProgress(2);
     setProgressMessage("Starting incremental training…");
+    embeddingProgressStore.reset();
     append(
       "info",
       "train",
@@ -725,6 +744,7 @@ export default function HomePage() {
       if (!response.ok || !contentType.includes("ndjson")) {
         const payload = await response.json().catch(() => ({}));
         const message = payload.error || `Incremental training failed with HTTP ${response.status}.`;
+        embeddingProgressStore.reset();
         setTrainError(message);
         setProgressMessage(message);
         append("error", "train", message);
@@ -737,6 +757,7 @@ export default function HomePage() {
       const decoder = new TextDecoder();
       let buffer = "";
       let finished = false;
+      let hadError = false;
       while (true) {
         const { value, done } = await reader.read();
         if (done) {
@@ -746,36 +767,34 @@ export default function HomePage() {
         const lines = buffer.split("\n");
         buffer = lines.pop() || "";
         for (const line of lines) {
-          if (!line.trim()) {
+          const event = parseTrainStreamLine(line);
+          if (!event || isHeartbeatEvent(event)) {
             continue;
           }
-          const event = JSON.parse(line) as {
-            type?: string;
-            level?: LogLevel;
-            stage?: string;
-            message?: string;
-            percent?: number;
-            corpus_id?: number;
-            elapsed_ms?: number;
-            reconstruction_loss?: number;
-            chunk_count?: number;
-            document_count?: number;
-          };
-          if (event.type === "heartbeat") {
+          if (isEmbeddingProgressEvent(event)) {
+            embeddingProgressStore.update(event.completed, event.total, event.filename);
+            if (typeof event.percent === "number") {
+              const nextPct = event.percent;
+              setProgress((prev) => (prev === nextPct ? prev : nextPct));
+            }
             continue;
           }
           if (typeof event.percent === "number") {
-            setProgress(event.percent);
+            const nextPct = event.percent;
+            setProgress((prev) => (prev === nextPct ? prev : nextPct));
           }
-          if (event.message) {
+          if (shouldLogTrainEvent(event) && event.message) {
             setProgressMessage(event.message);
             append(event.level || "info", event.stage || "train", event.message);
           }
           if (event.type === "error") {
+            embeddingProgressStore.reset();
             setTrainError(event.message || "Incremental training failed.");
             finished = true;
+            hadError = true;
           }
           if (event.type === "done" && event.corpus_id) {
+            embeddingProgressStore.flush();
             finished = true;
             setTrainedCorpusId(event.corpus_id);
             setCollectionDirty(false);
@@ -799,10 +818,12 @@ export default function HomePage() {
           }
         }
       }
-      if (!finished && !trainError) {
+      embeddingProgressStore.flush();
+      if (!finished && !hadError) {
         append("warn", "train", "Incremental training stream ended without a completion event.");
       }
     } catch (error) {
+      embeddingProgressStore.reset();
       const message = error instanceof Error ? error.message : "Incremental training request failed.";
       setTrainError(message);
       setProgressMessage(message);
@@ -1269,6 +1290,7 @@ export default function HomePage() {
                     <p className="hint inline-status">Train after adding documents.</p>
                   )}
                 </div>
+                <EmbeddingProgressBar store={embeddingProgressStore} />
                 <div className="progress-block" aria-live="polite">
                   <div className="meter-label">
                     <span>Training progress</span>
