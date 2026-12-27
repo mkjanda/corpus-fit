@@ -860,15 +860,35 @@ def ask_collection(
     payload.update(rewrite)
     elapsed_ms = int((time.perf_counter() - started) * 1000)
     payload["elapsed_ms"] = elapsed_ms
+    if payload.get("fallback_reason"):
+        _emit(
+            on_progress,
+            type="log",
+            stage="retrieve",
+            level="warn",
+            message=str(payload["fallback_reason"]),
+        )
+    stage_detail = (
+        f"32-d candidates={payload['coarse_candidate_count']} "
+        f"(>= {payload['coarse_threshold']:.2f}) -> "
+        f"256-d candidates={payload['candidate_count']} "
+        f"(>= {payload['manifold_threshold']:.2f})"
+        if payload.get("coarse_candidate_count") is not None
+        else (
+            f"256-d candidates={payload['candidate_count']} "
+            f"(>= {payload['manifold_threshold']:.2f})"
+        )
+    )
     _emit(
         on_progress,
         type="log",
         stage="retrieve",
         level="debug",
         message=(
+            f"path={payload['retrieval_path']} "
             f"Question chunks={payload['question_chunk_count']} "
             f"corpus chunks={payload['corpus_chunk_count']} "
-            f"256-d candidates={payload['candidate_count']} "
+            f"{stage_detail} "
             f"kept={payload['keep_count']} in {elapsed_ms} ms."
         ),
     )

@@ -15,23 +15,30 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from corpusfit import EMBEDDING_DIM, MANIFOLD_DIM  # noqa: E402
+from corpusfit import COARSE_DIM, EMBEDDING_DIM, MANIFOLD_DIM, STEPDOWN_32_HIDDEN_DIMS  # noqa: E402
 from corpusfit.autoencoder import Autoencoder  # noqa: E402
 from corpusfit.chunk import chunk_markdown  # noqa: E402
 from corpusfit.ingest import connect  # noqa: E402
-from corpusfit.project import encoder_path  # noqa: E402
+from corpusfit.project import encoder_path, project_vectors, stepdown_encoder_path  # noqa: E402
 from corpusfit.qwen_embed import qwen_reachable  # noqa: E402
 from corpusfit.retrieve import (  # noqa: E402
+    COARSE_COSINE_MIN,
     MANIFOLD_COSINE_MIN,
+    TIERED_CHUNK_THRESHOLD,
+    TIERED_MANIFOLD_COSINE_MIN,
     QuestionChunk,
     RetrieveError,
     chunk_question,
     cosine_similarity,
+    cosine_similarity_from_distance,
+    filter_coarse_candidates,
     filter_manifold_candidates,
     keep_count_from_dropoff,
     load_chunk_vectors_1500,
     load_corpus_vector_256,
     max_cosine_against_questions,
+    project_question_to_32,
+    result_to_dict,
     retrieve,
 )
 
@@ -42,14 +49,27 @@ def _unit(dim: int, axis: int) -> np.ndarray:
     return vector
 
 
-def _question_chunk(vector_256: np.ndarray, vector_1500: np.ndarray | None = None) -> QuestionChunk:
+def _question_chunk(
+    vector_256: np.ndarray,
+    vector_1500: np.ndarray | None = None,
+    vector_32: np.ndarray | None = None,
+) -> QuestionChunk:
     embedding = vector_1500 if vector_1500 is not None else np.zeros(EMBEDDING_DIM)
     return QuestionChunk(
         body="question chunk",
         offset=0,
         vector_1500=np.asarray(embedding, dtype=np.float64),
         vector_256=np.asarray(vector_256, dtype=np.float64),
+        vector_32=None if vector_32 is None else np.asarray(vector_32, dtype=np.float64),
     )
+
+
+def _vec_with_cosine(dim: int, target_cos: float, *, scale: float = 1.0) -> np.ndarray:
+    """Return a vector with exact cosine ``target_cos`` against axis-0 unit vector."""
+    v = np.zeros(dim, dtype=np.float64)
+    v[0] = target_cos
+    v[1] = float(np.sqrt(max(0.0, 1.0 - target_cos ** 2)))
+    return v * scale
 
 
 class QuestionChunkTests(unittest.TestCase):
@@ -102,28 +122,48 @@ class CosineTests(unittest.TestCase):
 
 
 class ManifoldFilterTests(unittest.TestCase):
-    def test_keeps_only_cosine_strictly_above_threshold(self) -> None:
+    def test_keeps_cosine_at_or_above_manifold_threshold(self) -> None:
         question = _question_chunk(_unit(MANIFOLD_DIM, 0))
         close = _unit(MANIFOLD_DIM, 0)
         self.assertEqual(MANIFOLD_COSINE_MIN, 0.45)
-        # Mix enough of another axis that cosine falls to 0.45 exactly:
-        # cos = 0.45 when the other component is sqrt(1-0.45^2).
-        boundary = np.zeros(MANIFOLD_DIM, dtype=np.float64)
-        boundary[0] = 0.45
-        boundary[1] = float(np.sqrt(1.0 - 0.45 ** 2))
-        # Cosine 0.50 is above the 0.45 cutoff.
-        above = np.zeros(MANIFOLD_DIM, dtype=np.float64)
-        above[0] = 0.50
-        above[1] = float(np.sqrt(1.0 - 0.50 ** 2))
+        below = _vec_with_cosine(MANIFOLD_DIM, 0.4499)
+        boundary = _vec_with_cosine(MANIFOLD_DIM, 0.45)
+        above = _vec_with_cosine(MANIFOLD_DIM, 0.50)
         far = _unit(MANIFOLD_DIM, 1)
         kept = filter_manifold_candidates(
             [question],
-            [1, 2, 3, 4],
-            np.vstack([close, boundary, above, far]),
+            [1, 2, 3, 4, 5],
+            np.vstack([close, below, boundary, above, far]),
             threshold=MANIFOLD_COSINE_MIN,
         )
-        self.assertEqual([chunk_id for chunk_id, _score in kept], [1, 3])
-        self.assertTrue(all(score > MANIFOLD_COSINE_MIN for _chunk_id, score in kept))
+        self.assertEqual([chunk_id for chunk_id, _score in kept], [1, 3, 4])
+        self.assertTrue(all(score >= MANIFOLD_COSINE_MIN - 1e-12 for _cid, score in kept))
+
+    def test_coarse_filter_keeps_cosine_at_or_above_threshold_even_when_unnormalized(self) -> None:
+        question = _question_chunk(
+            _unit(MANIFOLD_DIM, 0),
+            vector_32=_unit(COARSE_DIM, 0) * 3.7,
+        )
+        self.assertEqual(COARSE_COSINE_MIN, 0.25)
+        below = _vec_with_cosine(COARSE_DIM, 0.2499, scale=2.5)
+        boundary = _vec_with_cosine(COARSE_DIM, 0.25, scale=4.2)
+        above = _vec_with_cosine(COARSE_DIM, 0.2501, scale=0.3)
+        negative = -_unit(COARSE_DIM, 0) * 2.0
+        kept = filter_coarse_candidates(
+            [question],
+            [10, 11, 12, 13],
+            np.vstack([below, boundary, above, negative]),
+            threshold=COARSE_COSINE_MIN,
+        )
+        self.assertEqual([chunk_id for chunk_id, _score in kept], [11, 12])
+
+    def test_cosine_similarity_from_mariadb_distance(self) -> None:
+        self.assertAlmostEqual(cosine_similarity_from_distance(0.0), 1.0)
+        self.assertAlmostEqual(cosine_similarity_from_distance(0.25), 0.75)
+        self.assertAlmostEqual(cosine_similarity_from_distance(0.55), 0.45)
+        self.assertAlmostEqual(cosine_similarity_from_distance(0.75), 0.25)
+        self.assertAlmostEqual(cosine_similarity_from_distance(1.0), 0.0)
+        self.assertAlmostEqual(cosine_similarity_from_distance(2.0), -1.0)
 
 
 class DropoffTests(unittest.TestCase):
@@ -228,6 +268,7 @@ class RetrievePipelineTests(unittest.TestCase):
             cliff_rows.append((chunk_id, json.dumps(vector.tolist())))
 
         cursor = MagicMock()
+        cursor.fetchone.return_value = (len(load_256_rows), 0)
         cursor.fetchall.side_effect = [load_256_rows, cliff_rows]
         conn = MagicMock()
         conn.cursor.return_value.__enter__.return_value = cursor
@@ -254,16 +295,569 @@ class RetrievePipelineTests(unittest.TestCase):
                 )
 
         self.assertEqual(result.corpus_chunk_count, 9)
+        self.assertEqual(result.retrieval_path, "256d->full")
+        self.assertIsNone(result.coarse_candidate_count)
+        self.assertEqual(result.manifold_threshold, MANIFOLD_COSINE_MIN)
         self.assertEqual(result.candidate_count, 8)
         self.assertEqual(result.keep_count, 6)
         self.assertEqual(len(result.hits), 6)
         self.assertEqual([hit.chunk_id for hit in result.hits], [100, 101, 102, 103, 104, 105])
-        self.assertTrue(all(hit.similarity_256 > MANIFOLD_COSINE_MIN for hit in result.hits))
-        sql_256 = cursor.execute.call_args_list[0].args[0]
-        sql_1500 = cursor.execute.call_args_list[1].args[0]
+        self.assertTrue(all(hit.similarity_256 >= MANIFOLD_COSINE_MIN for hit in result.hits))
+        sql_count = cursor.execute.call_args_list[0].args[0]
+        sql_256 = cursor.execute.call_args_list[1].args[0]
+        sql_1500 = cursor.execute.call_args_list[2].args[0]
+        self.assertIn("SELECT COUNT(*)", sql_count)
         self.assertIn("VEC_ToText(chunks.vector_256)", sql_256)
         self.assertIn("VEC_ToText(chunks.vector_1500)", sql_1500)
-        self.assertNotIn(200, cursor.execute.call_args_list[1].args[1])
+        self.assertNotIn(200, cursor.execute.call_args_list[2].args[1])
+
+
+class _FakeMariaDBCursor:
+    """In-memory MariaDB cursor simulator supporting VEC_DISTANCE_COSINE queries."""
+
+    def __init__(self, conn: "_FakeMariaDBConnection") -> None:
+        self._conn = conn
+        self._one = None
+        self._rows: list[tuple] = []
+
+    def __enter__(self) -> "_FakeMariaDBCursor":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        return False
+
+    def execute(self, sql: str, params=()) -> None:
+        self._conn.executed_sql.append((sql, tuple(params)))
+        self._one = None
+        self._rows = []
+
+        if "SELECT COUNT(*)" in sql:
+            if "chunks.vector_32" in sql and not self._conn.has_vector_32_column:
+                raise RuntimeError("Unknown column 'chunks.vector_32' in 'field list'")
+            total_256 = (
+                self._conn.reported_count_256
+                if self._conn.reported_count_256 is not None
+                else sum(1 for row in self._conn.rows if row["vector_256"] is not None)
+            )
+            if "chunks.vector_32" in sql:
+                total_32 = (
+                    self._conn.reported_count_32
+                    if self._conn.reported_count_32 is not None
+                    else sum(
+                        1
+                        for row in self._conn.rows
+                        if row["vector_256"] is not None and row["vector_32"] is not None
+                    )
+                )
+                self._one = (total_256, total_32)
+            else:
+                self._one = (total_256,)
+            return
+
+        if "VEC_DISTANCE_COSINE(chunks.vector_32" in sql:
+            if not self._conn.has_vector_32_column:
+                raise RuntimeError("Unknown column 'chunks.vector_32' in 'field list'")
+            q_count = sql.split("FROM chunks")[0].count("VEC_DISTANCE_COSINE(chunks.vector_32")
+            queries = [np.asarray(json.loads(params[i]), dtype=np.float64) for i in range(q_count)]
+            corpus_id = int(params[q_count])
+            where_pairs = params[q_count + 1 :]
+            max_dist = float(where_pairs[1])
+            out = []
+            for row in sorted(self._conn.rows, key=lambda r: r["id"]):
+                if row["corpus_id"] != corpus_id or row["vector_32"] is None or row["vector_256"] is None:
+                    continue
+                dists = [1.0 - cosine_similarity(row["vector_32"], q) for q in queries]
+                best_dist = min(dists)
+                if best_dist <= max_dist:
+                    out.append((row["id"], best_dist))
+            self._rows = out
+            return
+
+        if "VEC_DISTANCE_COSINE(chunks.vector_256" in sql:
+            q_count = sql.split("FROM chunks")[0].count("VEC_DISTANCE_COSINE(chunks.vector_256")
+            queries = [np.asarray(json.loads(params[i]), dtype=np.float64) for i in range(q_count)]
+            if "WHERE chunks.id IN (" in sql:
+                id_count = sql.split("WHERE chunks.id IN (")[1].split(")")[0].count("?")
+                allowed_ids = {int(v) for v in params[q_count : q_count + id_count]}
+                where_pairs = params[q_count + id_count :]
+                max_dist = float(where_pairs[1])
+                candidates = [
+                    row
+                    for row in sorted(self._conn.rows, key=lambda r: r["id"])
+                    if row["id"] in allowed_ids and row["vector_256"] is not None
+                ]
+            else:
+                corpus_id = int(params[q_count])
+                where_pairs = params[q_count + 1 :]
+                max_dist = float(where_pairs[1])
+                candidates = [
+                    row
+                    for row in sorted(self._conn.rows, key=lambda r: r["id"])
+                    if row["corpus_id"] == corpus_id and row["vector_256"] is not None
+                ]
+            out = []
+            for row in candidates:
+                dists = [1.0 - cosine_similarity(row["vector_256"], q) for q in queries]
+                best_dist = min(dists)
+                if best_dist <= max_dist:
+                    out.append(
+                        (
+                            row["id"],
+                            row["document_id"],
+                            row["body"],
+                            json.dumps(row["metadata"]),
+                            best_dist,
+                        )
+                    )
+            self._rows = out
+            return
+
+        if "VEC_ToText(chunks.vector_256)" in sql:
+            corpus_id = int(params[0])
+            self._rows = [
+                (
+                    row["id"],
+                    row["document_id"],
+                    row["body"],
+                    json.dumps(row["metadata"]),
+                    json.dumps(row["vector_256"].tolist()),
+                )
+                for row in sorted(self._conn.rows, key=lambda r: r["id"])
+                if row["corpus_id"] == corpus_id and row["vector_256"] is not None
+            ]
+            return
+
+        if "chunks.vector_full" in sql and not self._conn.has_vector_full_column:
+            raise RuntimeError("Unknown column 'chunks.vector_full' in 'field list'")
+
+        if "chunks.vector_1500" in sql or "chunks.vector_full" in sql:
+            wanted = {int(v) for v in params}
+            out = []
+            for row in sorted(self._conn.rows, key=lambda r: r["id"]):
+                if row["id"] not in wanted:
+                    continue
+                if self._conn.has_vector_full_column and row.get("vector_full") is not None:
+                    raw = json.dumps(row["vector_full"].tolist())
+                elif row.get("vector_1500") is not None:
+                    raw = json.dumps(row["vector_1500"].tolist())
+                else:
+                    continue
+                out.append((row["id"], raw))
+            self._rows = out
+            return
+
+        raise AssertionError(f"Unexpected SQL in test simulator: {sql}")
+
+    def fetchone(self):
+        return self._one
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+class _FakeMariaDBConnection:
+    corpusfit_paramstyle = "qmark"
+
+    def __init__(
+        self,
+        rows: list[dict],
+        *,
+        reported_count_256: int | None = None,
+        reported_count_32: int | None = None,
+        has_vector_32_column: bool = True,
+        has_vector_full_column: bool = True,
+    ) -> None:
+        self.rows = rows
+        self.reported_count_256 = reported_count_256
+        self.reported_count_32 = reported_count_32
+        self.has_vector_32_column = has_vector_32_column
+        self.has_vector_full_column = has_vector_full_column
+        self.executed_sql: list[tuple[str, tuple]] = []
+
+    def cursor(self) -> _FakeMariaDBCursor:
+        return _FakeMariaDBCursor(self)
+
+    def close(self) -> None:
+        pass
+
+
+def _save_test_encoders(
+    root: Path,
+    corpus_id: int,
+    *,
+    input_dim: int = EMBEDDING_DIM,
+    include_stepdown: bool = True,
+    rng_seed: int = 0,
+) -> tuple[Path, Path]:
+    rng = np.random.default_rng(rng_seed)
+    enc = Autoencoder(input_dim=input_dim, rng=rng)
+    enc.discard_decoder()
+    enc_path = encoder_path(root, str(corpus_id))
+    enc.save_encoder(enc_path)
+    step_path = stepdown_encoder_path(root, str(corpus_id), COARSE_DIM)
+    if include_stepdown:
+        step = Autoencoder(
+            input_dim=MANIFOLD_DIM,
+            hidden_dims=STEPDOWN_32_HIDDEN_DIMS,
+            bottleneck_dim=COARSE_DIM,
+            bottleneck_relu=False,
+            normalize_input=True,
+            rng=np.random.default_rng(rng_seed + 1),
+        )
+        step.discard_decoder()
+        step.save_encoder(step_path)
+    return enc_path, step_path
+
+
+class TieredRetrievalCascadeTests(unittest.TestCase):
+    def _build_boundary_rows(self, corpus_id: int, *, full_dim: int = EMBEDDING_DIM, use_vector_full: bool = False) -> list[dict]:
+        """Build synthetic rows exercising exact 0.25, 0.45, and 0.75 cosine boundaries."""
+        specs = [
+            # (id, cos32, cos256, cos_full, scale32, scale256)
+            (1, 0.2499, 0.99, 0.99, 2.0, 3.0),   # Fails 32-d (< 0.25) on >10k; passes 256-d on <=10k
+            (2, 0.2500, 0.7499, 0.98, 4.5, 1.5), # Passes 32-d (== 0.25), fails 256-d (< 0.75) on >10k; passes <=10k
+            (3, 0.2500, 0.7500, 0.85, 3.2, 2.2), # Exact 0.25 & 0.75 boundary -> PASSES >10k!
+            (4, 0.2501, 0.7501, 0.95, 0.7, 5.1), # Just above both boundaries, highest full score -> rank #1 on >10k!
+            (5, 0.9200, 0.9100, 0.90, 1.8, 2.7), # Strong match on all stages -> rank #2 on >10k
+            (6, 0.8000, 0.6000, 0.97, 2.1, 1.9), # Passes 32-d & <=10k 256-d (>=0.45), fails >10k 256-d (<0.75)
+            (7, 0.1000, 0.4500, 0.82, 1.0, 4.0), # Exact 0.45 boundary -> passes <=10k, fails >10k
+            (8, 0.1000, 0.4499, 0.99, 1.0, 4.0), # Just below 0.45 -> fails both paths
+        ]
+        rows = []
+        for cid, c32, c256, cfull, s32, s256 in specs:
+            full_vec = _vec_with_cosine(full_dim, cfull)
+            row = {
+                "id": cid,
+                "corpus_id": corpus_id,
+                "document_id": 10,
+                "body": f"chunk body {cid}",
+                "metadata": {"chunk": cid},
+                "vector_32": _vec_with_cosine(COARSE_DIM, c32, scale=s32),
+                "vector_256": _vec_with_cosine(MANIFOLD_DIM, c256, scale=s256),
+                "vector_full": full_vec if use_vector_full else None,
+                "vector_1500": None if use_vector_full else full_vec,
+            }
+            rows.append(row)
+        return rows
+
+    def test_default_constants_match_tiered_specification(self) -> None:
+        self.assertEqual(TIERED_CHUNK_THRESHOLD, 10_000)
+        self.assertEqual(COARSE_COSINE_MIN, 0.25)
+        self.assertEqual(TIERED_MANIFOLD_COSINE_MIN, 0.75)
+        self.assertEqual(MANIFOLD_COSINE_MIN, 0.45)
+
+    def test_above_10000_chunks_uses_32d_then_256d_then_full_with_exact_boundaries(self) -> None:
+        rows = self._build_boundary_rows(corpus_id=42)
+        conn = _FakeMariaDBConnection(
+            rows,
+            reported_count_256=10_001,
+            reported_count_32=10_001,
+        )
+        q_full = _unit(EMBEDDING_DIM, 0)
+        q_256 = _unit(MANIFOLD_DIM, 0) * 2.5
+        q_32 = _unit(COARSE_DIM, 0) * 3.1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            enc_path, step_path = _save_test_encoders(Path(tmp), 42, include_stepdown=True)
+
+            def fake_project(path, matrix):
+                if Path(path) == step_path:
+                    return q_32.reshape(1, -1)
+                return q_256.reshape(1, -1)
+
+            with patch("corpusfit.retrieve.project_vectors", side_effect=fake_project):
+                result = retrieve(
+                    "What is the boundary?",
+                    42,
+                    connection=conn,
+                    encoder_root=Path(tmp),
+                    embed_fn=lambda _texts: [q_full.tolist()],
+                )
+
+        self.assertEqual(result.retrieval_path, "32d->256d->full")
+        self.assertEqual(result.corpus_chunk_count, 10_001)
+        self.assertEqual(result.coarse_threshold, 0.25)
+        self.assertEqual(result.manifold_threshold, 0.75)
+        # 32-d >= 0.25 passes chunks {2, 3, 4, 5, 6} (rejects 1 at 0.2499, 7, 8).
+        self.assertEqual(result.coarse_candidate_count, 5)
+        # 256-d >= 0.75 on those 5 passes {3, 4, 5} (rejects 2 at 0.7499 and 6 at 0.60).
+        self.assertEqual(result.candidate_count, 3)
+        self.assertEqual(result.keep_count, 3)
+        # Full-vector ranking: 4 (0.95) > 5 (0.90) > 3 (0.85).
+        self.assertEqual([h.chunk_id for h in result.hits], [4, 5, 3])
+        self.assertIsNone(result.fallback_reason)
+        self.assertAlmostEqual(result.hits[2].similarity_32, 0.25, places=4)
+        self.assertAlmostEqual(result.hits[2].similarity_256, 0.75, places=4)
+        # Verify SQL stages ran in order: COUNT -> vector_32 VEC_DISTANCE_COSINE -> vector_256 IN (...) -> full.
+        sqls = [sql for sql, _params in conn.executed_sql]
+        self.assertIn("SELECT COUNT(*)", sqls[0])
+        self.assertIn("VEC_DISTANCE_COSINE(chunks.vector_32", sqls[1])
+        self.assertIn("VEC_DISTANCE_COSINE(chunks.vector_256", sqls[2])
+        self.assertIn("WHERE chunks.id IN (", sqls[2])
+        self.assertIn("chunks.vector_full", sqls[3])
+        # Chunk 1 (failed 32-d) must never have been passed to stage 2.
+        stage2_params = conn.executed_sql[2][1]
+        self.assertNotIn(1, stage2_params[1:6])
+
+        payload = result_to_dict(result)
+        self.assertEqual(payload["retrieval_path"], "32d->256d->full")
+        self.assertEqual(payload["coarse_candidate_count"], 5)
+        self.assertEqual(payload["coarse_threshold"], 0.25)
+        self.assertEqual(payload["manifold_threshold"], 0.75)
+        self.assertIsNone(payload["fallback_reason"])
+        self.assertAlmostEqual(payload["hits"][0]["similarity_32"], 0.2501, places=4)
+
+    def test_at_exact_10000_chunks_skips_32d_and_uses_256d_045(self) -> None:
+        rows = self._build_boundary_rows(corpus_id=43)
+        conn = _FakeMariaDBConnection(
+            rows,
+            reported_count_256=10_000,
+            reported_count_32=10_000,
+        )
+        q_full = _unit(EMBEDDING_DIM, 0)
+        q_256 = _unit(MANIFOLD_DIM, 0) * 1.9
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _save_test_encoders(Path(tmp), 43, include_stepdown=True)
+            with patch(
+                "corpusfit.retrieve.project_vectors",
+                return_value=q_256.reshape(1, -1),
+            ):
+                result = retrieve(
+                    "Exact 10k boundary check",
+                    43,
+                    connection=conn,
+                    encoder_root=Path(tmp),
+                    embed_fn=lambda _texts: [q_full.tolist()],
+                )
+
+        self.assertEqual(result.retrieval_path, "256d->full")
+        self.assertIsNone(result.coarse_candidate_count)
+        self.assertIsNone(result.coarse_threshold)
+        self.assertEqual(result.manifold_threshold, 0.45)
+        self.assertIsNone(result.fallback_reason)
+        # 256-d >= 0.45 keeps {1, 2, 3, 4, 5, 6, 7} and rejects 8 (0.4499).
+        self.assertEqual(result.candidate_count, 7)
+        returned_ids = {h.chunk_id for h in result.hits}
+        self.assertIn(1, returned_ids)  # would have failed 32-d if 32-d had run
+        self.assertIn(6, returned_ids)  # 0.60 passes 0.45 but would fail 0.75
+        self.assertNotIn(8, returned_ids)
+        self.assertTrue(all(h.similarity_32 is None for h in result.hits))
+        # Confirm no vector_32 distance filter SQL was executed.
+        self.assertFalse(
+            any("VEC_DISTANCE_COSINE(chunks.vector_32" in sql for sql, _p in conn.executed_sql)
+        )
+
+    def test_graceful_fallback_when_over_10000_missing_stepdown_encoder(self) -> None:
+        rows = self._build_boundary_rows(corpus_id=44)
+        conn = _FakeMariaDBConnection(
+            rows,
+            reported_count_256=12_500,
+            reported_count_32=12_500,
+        )
+        q_full = _unit(EMBEDDING_DIM, 0)
+        q_256 = _unit(MANIFOLD_DIM, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _save_test_encoders(Path(tmp), 44, include_stepdown=False)
+            with patch(
+                "corpusfit.retrieve.project_vectors",
+                return_value=q_256.reshape(1, -1),
+            ), self.assertLogs("corpusfit.retrieve", level="WARNING") as logs:
+                result = retrieve(
+                    "Fallback without 32.npz",
+                    44,
+                    connection=conn,
+                    encoder_root=Path(tmp),
+                    embed_fn=lambda _texts: [q_full.tolist()],
+                )
+
+        self.assertEqual(result.retrieval_path, "256d->full (fallback)")
+        self.assertIsNone(result.coarse_candidate_count)
+        self.assertEqual(result.manifold_threshold, 0.45)
+        self.assertIsNotNone(result.fallback_reason)
+        self.assertIn("44.32.npz", result.fallback_reason)
+        self.assertTrue(any("44.32.npz" in msg for msg in logs.output))
+        self.assertEqual(result.candidate_count, 7)
+        self.assertEqual(result.hits[0].chunk_id, 1)
+
+    def test_graceful_fallback_when_over_10000_has_no_or_partial_vector_32(self) -> None:
+        for count_32, has_col, expected_snippet in [
+            (0, True, "no chunks have populated vector_32"),
+            (5_000, True, "only 5000 have populated vector_32"),
+            (0, False, "chunks.vector_32 column is absent"),
+        ]:
+            with self.subTest(count_32=count_32, has_col=has_col):
+                rows = self._build_boundary_rows(corpus_id=45)
+                conn = _FakeMariaDBConnection(
+                    rows,
+                    reported_count_256=15_000,
+                    reported_count_32=count_32,
+                    has_vector_32_column=has_col,
+                )
+                q_full = _unit(EMBEDDING_DIM, 0)
+                q_256 = _unit(MANIFOLD_DIM, 0)
+                with tempfile.TemporaryDirectory() as tmp:
+                    _save_test_encoders(Path(tmp), 45, include_stepdown=True)
+                    with patch(
+                        "corpusfit.retrieve.project_vectors",
+                        return_value=q_256.reshape(1, -1),
+                    ), self.assertLogs("corpusfit.retrieve", level="WARNING"):
+                        result = retrieve(
+                            "Fallback without populated vector_32",
+                            45,
+                            connection=conn,
+                            encoder_root=Path(tmp),
+                            embed_fn=lambda _texts: [q_full.tolist()],
+                        )
+                self.assertEqual(result.retrieval_path, "256d->full (fallback)")
+                self.assertIn(expected_snippet, result.fallback_reason or "")
+                self.assertEqual(result.candidate_count, 7)
+                self.assertGreaterEqual(len(result.hits), 5)
+
+    def test_tiered_cascade_end_to_end_with_real_1024d_voyage_and_stepdown_encoders(self) -> None:
+        rng = np.random.default_rng(17)
+        dim = 1024
+        full_vectors = rng.normal(size=(12, dim))
+        full_vectors /= np.linalg.norm(full_vectors, axis=1, keepdims=True)
+        # Anchor chunk 0 close to query, and spread others out.
+        query_vec = full_vectors[0].copy()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            enc = Autoencoder(input_dim=dim, rng=np.random.default_rng(1))
+            enc.train(full_vectors, epochs=5, batch_size=4)
+            enc.discard_decoder()
+            enc_file = encoder_path(root, "77")
+            enc.save_encoder(enc_file)
+            corpus_256 = project_vectors(enc_file, full_vectors)
+
+            step = Autoencoder(
+                input_dim=MANIFOLD_DIM,
+                hidden_dims=STEPDOWN_32_HIDDEN_DIMS,
+                bottleneck_dim=COARSE_DIM,
+                bottleneck_relu=False,
+                normalize_input=True,
+                rng=np.random.default_rng(2),
+            )
+            step.train(corpus_256, epochs=5, batch_size=4)
+            step.discard_decoder()
+            step_file = stepdown_encoder_path(root, "77", COARSE_DIM)
+            step.save_encoder(step_file)
+            corpus_32 = project_vectors(step_file, corpus_256)
+
+            rows = [
+                {
+                    "id": 100 + i,
+                    "corpus_id": 77,
+                    "document_id": 9,
+                    "body": f"Voyage 1024d chunk {i}",
+                    "metadata": {"index": i},
+                    "vector_32": corpus_32[i],
+                    "vector_256": corpus_256[i],
+                    "vector_full": full_vectors[i],
+                    "vector_1500": None,
+                }
+                for i in range(len(full_vectors))
+            ]
+            conn = _FakeMariaDBConnection(
+                rows,
+                reported_count_256=25_000,
+                reported_count_32=25_000,
+                has_vector_full_column=True,
+            )
+
+            result = retrieve(
+                "Voyage query",
+                77,
+                connection=conn,
+                encoder_root=root,
+                embed_fn=lambda _texts: [query_vec.tolist()],
+            )
+
+        self.assertEqual(result.retrieval_path, "32d->256d->full")
+        self.assertIsNotNone(result.question_chunks[0].vector_32)
+        self.assertEqual(result.question_chunks[0].vector_32.shape, (COARSE_DIM,))
+        self.assertEqual(result.hits[0].chunk_id, 100)
+        self.assertAlmostEqual(result.hits[0].similarity_1500, 1.0, places=4)
+        self.assertAlmostEqual(result.hits[0].similarity_256, 1.0, places=4)
+        self.assertAlmostEqual(result.hits[0].similarity_32, 1.0, places=4)
+        self.assertEqual(result_to_dict(result)["embedding_dim"], 1024)
+
+    def test_tiered_cascade_compatible_with_legacy_vector_1500_without_vector_full_column(self) -> None:
+        rows = self._build_boundary_rows(corpus_id=46, full_dim=EMBEDDING_DIM, use_vector_full=False)
+        conn = _FakeMariaDBConnection(
+            rows,
+            reported_count_256=10_500,
+            reported_count_32=10_500,
+            has_vector_full_column=False,
+        )
+        q_full = _unit(EMBEDDING_DIM, 0)
+        q_256 = _unit(MANIFOLD_DIM, 0)
+        q_32 = _unit(COARSE_DIM, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _enc_path, step_path = _save_test_encoders(Path(tmp), 46, include_stepdown=True)
+
+            def fake_project(path, matrix):
+                if Path(path) == step_path:
+                    return q_32.reshape(1, -1)
+                return q_256.reshape(1, -1)
+
+            with patch("corpusfit.retrieve.project_vectors", side_effect=fake_project):
+                result = retrieve(
+                    "Legacy 1500d tiered query",
+                    46,
+                    connection=conn,
+                    encoder_root=Path(tmp),
+                    embed_fn=lambda _texts: [q_full.tolist()],
+                )
+
+        self.assertEqual(result.retrieval_path, "32d->256d->full")
+        self.assertEqual([h.chunk_id for h in result.hits], [4, 5, 3])
+        # Verify legacy vector_1500 fallback SQL ran after vector_full column error.
+        self.assertTrue(
+            any(
+                "VEC_ToText(chunks.vector_1500)" in sql and "vector_full" not in sql
+                for sql, _p in conn.executed_sql
+            )
+        )
+
+    def test_multi_chunk_question_uses_least_distance_in_tiered_sql(self) -> None:
+        rows = self._build_boundary_rows(corpus_id=47)
+        conn = _FakeMariaDBConnection(
+            rows,
+            reported_count_256=11_000,
+            reported_count_32=11_000,
+        )
+        # Two question chunks: first orthogonal (axis 2), second matches axis 0.
+        q_full = np.vstack([_unit(EMBEDDING_DIM, 2), _unit(EMBEDDING_DIM, 0)])
+        q_256 = np.vstack([_unit(MANIFOLD_DIM, 2), _unit(MANIFOLD_DIM, 0)])
+        q_32 = np.vstack([_unit(COARSE_DIM, 2), _unit(COARSE_DIM, 0)])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _enc_path, step_path = _save_test_encoders(Path(tmp), 47, include_stepdown=True)
+
+            def fake_project(path, matrix):
+                if Path(path) == step_path:
+                    return q_32
+                return q_256
+
+            with patch("corpusfit.retrieve.project_vectors", side_effect=fake_project):
+                result = retrieve(
+                    " ".join(["piston"] * 200),
+                    47,
+                    connection=conn,
+                    encoder_root=Path(tmp),
+                    max_tokens=128,
+                    embed_fn=lambda texts: q_full[: len(texts)].tolist(),
+                )
+
+        self.assertGreater(len(result.question_chunks), 1)
+        self.assertEqual([h.chunk_id for h in result.hits], [4, 5, 3])
+        sqls = [sql for sql, _p in conn.executed_sql]
+        self.assertTrue(any("LEAST(" in sql and "chunks.vector_32" in sql for sql in sqls))
+        self.assertTrue(any("LEAST(" in sql and "chunks.vector_256" in sql for sql in sqls))
 
 
 def _database_available() -> bool:

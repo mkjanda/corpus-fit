@@ -465,6 +465,7 @@ class ProviderSelectionAndDimensionPipelineTests(unittest.TestCase):
             ]
             stage2_rows = [(10 + i, blob) for i, blob in enumerate(old_blobs)]
             ret_cursor = MagicMock()
+            ret_cursor.fetchone.return_value = (len(old_vectors), 0)
             ret_cursor.fetchall.side_effect = [stage1_rows, stage2_rows]
             ret_conn = MagicMock()
             ret_conn.cursor.return_value.__enter__.return_value = ret_cursor

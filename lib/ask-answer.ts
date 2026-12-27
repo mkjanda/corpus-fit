@@ -1,6 +1,7 @@
 export type AskHit = {
   chunk_id: number;
   document_id?: number;
+  similarity_32?: number | null;
   similarity_256: number;
   similarity_1500: number;
   body: string;
@@ -11,6 +12,9 @@ export type AskAnswerInput = {
   hits: AskHit[];
   stub: boolean;
   embeddingDim?: number;
+  manifoldThreshold?: number;
+  coarseThreshold?: number | null;
+  retrievalPath?: string;
   rewrittenAnswer?: string | null;
   rewriteFallback?: string | null;
 };
@@ -20,8 +24,18 @@ export function formatPassageAnswer(
   hits: AskHit[],
   stub: boolean,
   embeddingDim = 1500,
+  options?: {
+    manifoldThreshold?: number;
+    coarseThreshold?: number | null;
+    retrievalPath?: string;
+  },
 ): string {
   if (hits.length === 0) {
+    if (options?.retrievalPath === "32d->256d->full") {
+      const coarse = (options.coarseThreshold ?? 0.25).toFixed(2);
+      const manifold = (options.manifoldThreshold ?? 0.75).toFixed(2);
+      return `No passages in this collection passed the tiered retrieval cascade (32-d cosine >= ${coarse}, 256-d cosine >= ${manifold}).`;
+    }
     return "No passages in this collection were close enough to that question on the 256-d manifold (cosine must be greater than 0.45).";
   }
   const dim = Number.isFinite(embeddingDim) && embeddingDim > 0 ? Math.trunc(embeddingDim) : 1500;
@@ -30,7 +44,11 @@ export function formatPassageAnswer(
     : "Retrieved passages:";
   const blocks = hits.map((hit, index) => {
     const preview = hit.body.trim();
-    return `${index + 1}. [${dim}-d ${hit.similarity_1500.toFixed(3)} · 256-d ${hit.similarity_256.toFixed(3)}]\n${preview}`;
+    const coarseScore =
+      typeof hit.similarity_32 === "number"
+        ? ` · 32-d ${hit.similarity_32.toFixed(3)}`
+        : "";
+    return `${index + 1}. [${dim}-d ${hit.similarity_1500.toFixed(3)} · 256-d ${hit.similarity_256.toFixed(3)}${coarseScore}]\n${preview}`;
   });
   return `${intro}\n\nQuestion: ${question}\n\n${blocks.join("\n\n")}`;
 }
@@ -38,8 +56,13 @@ export function formatPassageAnswer(
 export function formatAskAnswer(input: AskAnswerInput): string {
   const rewritten = (input.rewrittenAnswer || "").trim();
   const dim = input.embeddingDim ?? 1500;
+  const thresholdOptions = {
+    manifoldThreshold: input.manifoldThreshold,
+    coarseThreshold: input.coarseThreshold,
+    retrievalPath: input.retrievalPath,
+  };
   if (input.hits.length === 0) {
-    return formatPassageAnswer(input.question, input.hits, input.stub, dim);
+    return formatPassageAnswer(input.question, input.hits, input.stub, dim, thresholdOptions);
   }
   if (rewritten) {
     if (input.stub) {
@@ -47,7 +70,13 @@ export function formatAskAnswer(input: AskAnswerInput): string {
     }
     return rewritten;
   }
-  const passages = formatPassageAnswer(input.question, input.hits, input.stub, dim);
+  const passages = formatPassageAnswer(
+    input.question,
+    input.hits,
+    input.stub,
+    dim,
+    thresholdOptions,
+  );
   const reason = (input.rewriteFallback || "").trim();
   const fallback = reason
     ? `Local Qwen rewrite was unavailable (${reason}), so the answer is the re-ranked passage set.`

@@ -83,6 +83,11 @@ export async function POST(request: Request) {
       elapsed_ms?: number;
       question_chunk_count?: number;
       corpus_chunk_count?: number;
+      retrieval_path?: string;
+      coarse_candidate_count?: number | null;
+      coarse_threshold?: number | null;
+      manifold_threshold?: number;
+      fallback_reason?: string | null;
       candidate_count?: number;
       keep_count?: number;
       rewritten_answer?: string | null;
@@ -118,6 +123,9 @@ export async function POST(request: Request) {
           hits,
           stub: Boolean(payload.stub_embeddings),
           embeddingDim,
+          manifoldThreshold: payload.manifold_threshold,
+          coarseThreshold: payload.coarse_threshold,
+          retrievalPath: payload.retrieval_path,
           rewrittenAnswer: rewriteUsed ? payload.rewritten_answer : null,
           rewriteFallback: payload.rewrite_fallback,
         }),
@@ -126,6 +134,11 @@ export async function POST(request: Request) {
         retrieval: {
           questionChunks: payload.question_chunk_count,
           corpusChunks: payload.corpus_chunk_count,
+          retrievalPath: payload.retrieval_path || "256d->full",
+          coarseCandidates: payload.coarse_candidate_count ?? null,
+          coarseThreshold: payload.coarse_threshold ?? null,
+          manifoldThreshold: payload.manifold_threshold ?? 0.45,
+          fallbackReason: payload.fallback_reason || null,
           candidates: payload.candidate_count,
           kept: payload.keep_count,
           stubEmbeddings: Boolean(payload.stub_embeddings),

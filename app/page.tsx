@@ -84,6 +84,7 @@ type Quota = {
 
 type Hit = {
   chunk_id: number;
+  similarity_32?: number | null;
   similarity_1500: number;
   similarity_256: number;
   body: string;
@@ -942,16 +943,32 @@ export default function HomePage() {
           ? retrieval.embeddingDim
           : activeEmbedDim;
       setHitEmbeddingDim(retrievedDim);
+      if (retrieval.fallbackReason) {
+        append("warn", "retrieve", String(retrieval.fallbackReason));
+      }
+      const retrievalPath = retrieval.retrievalPath || "256d->full";
+      const manifoldMin =
+        typeof retrieval.manifoldThreshold === "number"
+          ? retrieval.manifoldThreshold.toFixed(2)
+          : "0.45";
+      const stageSummary =
+        typeof retrieval.coarseCandidates === "number"
+          ? `32-d (>= ${(retrieval.coarseThreshold ?? 0.25).toFixed(2)}): ${retrieval.coarseCandidates} -> 256-d (>= ${manifoldMin}): ${retrieval.candidates ?? "?"} of ${retrieval.corpusChunks ?? "?"} corpus chunks`
+          : `256-d (>= ${manifoldMin}): ${retrieval.candidates ?? "?"} of ${retrieval.corpusChunks ?? "?"} corpus chunks`;
       append(
         "info",
         "retrieve",
-        `Nearest-neighbor 256-d filter: ${retrieval.candidates ?? "?"} of ${retrieval.corpusChunks ?? "?"} corpus chunks, kept ${retrieval.kept ?? "?"}, provider=${retrieval.embeddingProvider || (retrieval.stubEmbeddings ? "stub" : "qwen")} (${retrievedDim}-d), stub=${Boolean(retrieval.stubEmbeddings)} in ${Math.round(performance.now() - started)} ms.`,
+        `Retrieval (${retrievalPath}) — ${stageSummary}, kept ${retrieval.kept ?? "?"}, provider=${retrieval.embeddingProvider || (retrieval.stubEmbeddings ? "stub" : "qwen")} (${retrievedDim}-d), stub=${Boolean(retrieval.stubEmbeddings)} in ${Math.round(performance.now() - started)} ms.`,
       );
       for (const hit of payload.hits || []) {
+        const coarsePart =
+          typeof hit.similarity_32 === "number"
+            ? `32-d ${Number(hit.similarity_32).toFixed(3)} · `
+            : "";
         append(
           "info",
           "retrieve",
-          `chunk ${hit.chunk_id}: nearest-neighbor 256-d ${Number(hit.similarity_256).toFixed(3)} · ${retrievedDim}-d ${Number(hit.similarity_1500).toFixed(3)}.`,
+          `chunk ${hit.chunk_id}: ${coarsePart}256-d ${Number(hit.similarity_256).toFixed(3)} · ${retrievedDim}-d ${Number(hit.similarity_1500).toFixed(3)}.`,
         );
       }
       append(
@@ -1469,6 +1486,9 @@ export default function HomePage() {
                                   {displayedHitDim}-d {hit.similarity_1500.toFixed(3)}
                                 </span>
                                 <span>256-d {hit.similarity_256.toFixed(3)}</span>
+                                {typeof hit.similarity_32 === "number" ? (
+                                  <span>32-d {hit.similarity_32.toFixed(3)}</span>
+                                ) : null}
                               </div>
                               <p>{hit.body}</p>
                             </li>
