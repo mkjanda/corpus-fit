@@ -69,7 +69,7 @@ The interface includes a developer log that records uploads, webpage crawls (eng
 ## Stack
 
 - Next.js (React) frontend and API routes
-- Python service for page counts, ingest, training, projection, and retrieval. Linux `pip install torch` installs a CUDA-capable wheel. Windows `pip install torch` installs a CPU-only wheel, so a Windows NVIDIA GPU needs the CUDA Torch index. A usable CUDA GPU is used for autoencoder training, projection, and retrieval matrix work; otherwise those steps stay on CPU
+- Python service for page counts, ingest, training, projection, and retrieval. Linux `pip install torch` installs a CUDA-capable wheel. Windows `pip install torch` installs a CPU-only wheel, so a Windows NVIDIA GPU needs the CUDA Torch index. A usable CUDA GPU is used for autoencoder training, projection, and the in-process 256-d retrieval filter; otherwise those steps stay on CPU. Full-vector retrieval scoring always runs as one batched CPU matrix multiply
 - MariaDB for corpus, document, and chunk rows, including full-dimension embeddings (`chunks.vector_full` / `chunks.vector_1500`) and `256-d` manifold vectors (`chunks.vector_256`)
 - Voyage AI (`https://api.voyageai.com/v1/embeddings`) when `VOYAGE_API_KEY` is configured: defaults to `voyage-4-large` (`1024-d`, Matryoshka `256`/`512`/`1024`/`2048`), sending `input_type="document"` for corpus chunks and `input_type="query"` for questions, with token- and item-bounded batching plus retry/backoff on HTTP 429/5xx
 - Local Qwen at `http://127.0.0.1:11434`: answer rewrite with `QWEN_CHAT_MODEL` (default `qwen3:14b`) and fallback embeddings with `QWEN_EMBED_MODEL` (default `qwen3-embedding:latest`, `1500-d`) when Voyage is not configured. Chat and local Qwen embeddings stay on that local Ollama host and port. If neither Voyage nor local Qwen is available, the web train and ask paths use deterministic stub vectors and say so. If chat is unreachable, ask falls back to the retrieved passages
@@ -225,6 +225,8 @@ The question is chunked with the same rules as documents, embedded with the acti
   1. Skip the 32-d stage.
   2. **256-d stage** (`chunks.vector_256`): filter candidates with cosine similarity `>= 0.45` (`VEC_DISTANCE_COSINE <= 0.55`, overridable via `CORPUSFIT_MANIFOLD_COSINE_MIN`).
   3. **Full-vector stage** (`chunks.vector_full` or legacy `chunks.vector_1500`): score and rank passing candidates and apply the 5-to-8 dropoff cutoff.
+
+Both paths score all full-vector candidates in one batched matrix multiply on the CPU, keeping each candidate's best cosine against any question chunk.
 
 The retrieve CLI prints those passages and stage counts. The web ask path surfaces the active retrieval path, per-stage candidate counts, and any fallback notice in the Developer Log, and rewrites the answer with local Qwen chat when available.
 

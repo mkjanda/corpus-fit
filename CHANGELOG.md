@@ -4,6 +4,10 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Batched full-vector retrieval scoring
+
+- `_rank_candidates_full` (`services/python/corpusfit/retrieve.py`) now scores every candidate with one batched float64 matrix multiply (`batched_max_cosine_against_questions`) on the CPU, replacing one cosine computation per candidate. Each candidate keeps its best cosine against any question chunk, and the leading candidates are rescored with the scalar cosine so ranking, ties, and dropoff match the per-candidate result. The 32-d and 256-d filters and their thresholds are unchanged.
+
 ### Voyage re-embed CLI for stored chunk bodies
 
 - Added `python -m corpusfit.fit --corpus-id <id> --reembed` (`services/python/corpusfit/reembed.py`, `fit.py`) to read existing `chunks.body` rows, embed them with the current provider (Voyage `voyage-4-large` / 1024-d when configured), and write `chunks.vector_full` as `CFV1` float32 blobs.

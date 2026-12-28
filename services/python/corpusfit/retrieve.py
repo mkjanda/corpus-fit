@@ -329,6 +329,78 @@ def max_cosine_against_questions(
     return best
 
 
+def _row_norms(matrix: np.ndarray) -> np.ndarray:
+    """L2 norm of each row without allocating a matrix-sized temporary."""
+    return np.sqrt(np.einsum("ij,ij->i", matrix, matrix))
+
+
+def batched_max_cosine_against_questions(
+    corpus_vectors: np.ndarray, question_vectors: np.ndarray
+) -> np.ndarray:
+    """Best cosine for every corpus row against any question-chunk vector.
+
+    Batched form of ``max_cosine_against_questions``: one float64 matrix
+    multiply scores all ``(N, D)`` corpus rows against all ``(Q, D)`` question
+    chunks, and the result is the ``(N,)`` maximum over the question chunks.
+
+    This runs on the CPU with NumPy. The candidates already live in host
+    memory, so a single BLAS call avoids copying them to a GPU that the
+    answer model may be using.
+    """
+    queries = np.asarray(question_vectors, dtype=np.float64)
+    if queries.ndim == 1:
+        queries = queries.reshape(1, -1)
+    if queries.ndim != 2 or queries.shape[0] == 0:
+        raise RetrieveError("question vectors must be a non-empty matrix")
+    corpus = np.asarray(corpus_vectors, dtype=np.float64)
+    if corpus.ndim != 2:
+        raise RetrieveError("corpus vectors must be a matrix")
+    if corpus.shape[1] != queries.shape[1]:
+        raise RetrieveError(
+            f"cosine similarity needs equal widths; got {corpus.shape[1]} and {queries.shape[1]}"
+        )
+    if corpus.shape[0] == 0:
+        return np.empty(0, dtype=np.float64)
+
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        scores = corpus @ queries.T
+        denom = _row_norms(corpus)[:, None] * _row_norms(queries)[None, :]
+        valid = np.isfinite(denom) & (denom != 0.0)
+        np.divide(scores, denom, out=scores, where=valid)
+        scores[~valid] = 0.0
+        np.clip(scores, -1.0, 1.0, out=scores)
+    return scores.max(axis=1)
+
+
+def _refine_top_scores(
+    scores: np.ndarray, corpus: np.ndarray, queries: np.ndarray
+) -> np.ndarray:
+    """Rescore the candidates that decide the result with the scalar cosine.
+
+    A BLAS matrix multiply can round identical rows differently by a few ULPs
+    depending on their position. Recomputing the leading candidates one by one
+    keeps duplicate chunks tied and matches ``max_cosine_against_questions``
+    for every score that ranking and dropoff use.
+    """
+    window = min(MAX_KEEP + 1, scores.shape[0])
+    if window == 0:
+        return scores
+    cutoff = np.partition(scores, scores.shape[0] - window)[scores.shape[0] - window]
+    refined = np.array(scores, dtype=np.float64, copy=True)
+    seen: dict[bytes, float] = {}
+    for row in np.flatnonzero(scores >= cutoff - COSINE_BOUNDARY_EPS):
+        vector = corpus[row]
+        key = vector.tobytes()
+        score = seen.get(key)
+        if score is None:
+            score = -1.0
+            for query in queries:
+                score = max(score, cosine_similarity(vector, query))
+            seen[key] = score
+        refined[row] = score
+    return refined
+
+
 def keep_count_from_dropoff(
     scores: Sequence[float],
     min_keep: int = MIN_KEEP,
@@ -955,21 +1027,32 @@ def _rank_candidates_full(
         conn, candidate_ids, expected_dim=question_dim
     )
     question_1500 = np.vstack([chunk.vector_1500 for chunk in question_chunks])
-    scored: list[RetrievedChunk] = []
+    candidate_matrix = np.asarray(
+        [vectors_1500[chunk_id] for chunk_id in candidate_ids], dtype=np.float64
+    )
+    del vectors_1500
+    scores_1500 = _refine_top_scores(
+        batched_max_cosine_against_questions(candidate_matrix, question_1500),
+        candidate_matrix,
+        question_1500,
+    )
+    del candidate_matrix
+    # Highest full-vector cosine first. Chunk id breaks ties so order is stable.
+    order = np.lexsort((np.asarray(candidate_ids, dtype=np.int64), -scores_1500))
+    keep = keep_count_from_dropoff(scores_1500[order].tolist())
     similarity_256 = {chunk_id: score for chunk_id, score in candidates_256}
-    for chunk_id in candidate_ids:
+    kept: list[RetrievedChunk] = []
+    for row in order[:keep].tolist():
+        chunk_id = candidate_ids[row]
         document_id, body, metadata = by_id[chunk_id]
-        score_1500 = max_cosine_against_questions(
-            vectors_1500[chunk_id], question_1500
-        )
-        scored.append(
+        kept.append(
             RetrievedChunk(
                 chunk_id=chunk_id,
                 document_id=document_id,
                 body=body,
                 metadata=metadata,
                 similarity_256=similarity_256[chunk_id],
-                similarity_1500=score_1500,
+                similarity_1500=float(scores_1500[row]),
                 similarity_32=(
                     similarity_32_by_id.get(chunk_id)
                     if similarity_32_by_id is not None
@@ -977,10 +1060,7 @@ def _rank_candidates_full(
                 ),
             )
         )
-    # Highest full-vector cosine first. Chunk id breaks ties so order is stable.
-    scored.sort(key=lambda hit: (-hit.similarity_1500, hit.chunk_id))
-    keep = keep_count_from_dropoff([hit.similarity_1500 for hit in scored])
-    hits = tuple(scored[:keep])
+    hits = tuple(kept)
     return RetrieveResult(
         corpus_id=corpus_id,
         question=question,
