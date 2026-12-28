@@ -16,7 +16,14 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from corpusfit import EMBEDDING_DIM, MANIFOLD_DIM
+from corpusfit import (
+    BRITANNICA_CORPUS_ID,
+    BRITANNICA_CORPUS_LABEL,
+    CORPUS_SOURCE_BRITANNICA,
+    CORPUS_SOURCE_USER,
+    EMBEDDING_DIM,
+    MANIFOLD_DIM,
+)
 from corpusfit.autoencoder import Autoencoder
 from corpusfit.chunk import parse_document_types_values
 from corpusfit.crawl import (
@@ -32,7 +39,12 @@ from corpusfit.device import selected_device_info
 from corpusfit.embed import active_embedding_info, embed_texts
 from corpusfit.envfile import env_setting
 from corpusfit.fit import FitError
-from corpusfit.ingest import IngestError, connect
+from corpusfit.ingest import (
+    IngestError,
+    ProtectedCorpusError,
+    connect,
+    is_protected_corpus_id,
+)
 from corpusfit.pages import PAGE_LIMIT, PageLimitError
 from corpusfit.pipeline import (
     ask_collection,
@@ -43,7 +55,7 @@ from corpusfit.pipeline import (
 from corpusfit.project import encoder_path, project_vectors
 from corpusfit.qwen_chat import chat_model
 from corpusfit.qwen_embed import EmbeddingError, qwen_reachable
-from corpusfit.retrieve import RetrieveError
+from corpusfit.retrieve import RetrieveError, UnauthorizedCorpusError
 
 ROOT = Path(__file__).resolve().parents[1]
 ENCODER_DIR = Path(os.environ.get("CORPUSFIT_ENCODER_DIR", ROOT / "var" / "encoders"))
@@ -122,8 +134,9 @@ class ProjectRequest(BaseModel):
 
 class AskRequest(BaseModel):
     question: str
-    corpus_id: int
-    session_id: str
+    corpus_id: int | None = None
+    session_id: str = ""
+    corpus_source: Literal["user", "britannica"] = CORPUS_SOURCE_USER
 
 
 class CrawlRequest(BaseModel):
@@ -237,6 +250,15 @@ def train(payload: TrainRequest) -> dict:
     This HTTP path does not touch MariaDB; ``python -m corpusfit.fit`` reads
     stored chunk embeddings and writes ``chunks.vector_256``.
     """
+    cleaned_id = payload.collection_id.strip()
+    if cleaned_id.isdigit() and is_protected_corpus_id(int(cleaned_id)):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Corpus {BRITANNICA_CORPUS_ID} ({BRITANNICA_CORPUS_LABEL}) is "
+                "read-only and its encoder cannot be overwritten."
+            ),
+        )
     matrix = _as_matrix(payload.vectors)
     model = Autoencoder(input_dim=int(matrix.shape[1]))
     loss = model.train(matrix)
@@ -408,6 +430,14 @@ async def collections_increment(
         raise HTTPException(status_code=400, detail="upload at least one file")
     if corpus_id < 1:
         raise HTTPException(status_code=400, detail="corpus_id is required")
+    if is_protected_corpus_id(corpus_id):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Corpus {corpus_id} ({BRITANNICA_CORPUS_LABEL}) is read-only "
+                "and cannot be modified."
+            ),
+        )
     resolved_types = _parse_document_types_form(document_types, len(files))
 
     tmp = tempfile.TemporaryDirectory(prefix="corpusfit-increment-")
@@ -484,6 +514,7 @@ async def collections_increment(
 
 
 @app.post("/retrieve")
+@app.post("/ask")
 def retrieve_http(payload: AskRequest) -> dict:
     """Retrieve ranked passages and, when local Qwen chat is available, rewrite the answer."""
     question = payload.question.strip()
@@ -491,8 +522,15 @@ def retrieve_http(payload: AskRequest) -> dict:
         raise HTTPException(status_code=400, detail="A question is required.")
     try:
         return ask_collection(
-            question, payload.corpus_id, session_id=payload.session_id
+            question,
+            payload.corpus_id,
+            session_id=payload.session_id,
+            corpus_source=payload.corpus_source,
         )
+    except UnauthorizedCorpusError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ProtectedCorpusError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except RetrieveError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except IngestError as exc:

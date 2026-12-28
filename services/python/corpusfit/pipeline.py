@@ -13,7 +13,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Sequence
 
-from corpusfit import EMBEDDING_DIM, MANIFOLD_DIM
+from corpusfit import (
+    BRITANNICA_CORPUS_ID,
+    BRITANNICA_CORPUS_LABEL,
+    CORPUS_SOURCE_BRITANNICA,
+    CORPUS_SOURCE_USER,
+    EMBEDDING_DIM,
+    MANIFOLD_DIM,
+    VALID_CORPUS_SOURCES,
+)
 from corpusfit.autoencoder import hidden_dims_for_input
 from corpusfit.chunk import (
     DEFAULT_DOCUMENT_TYPE,
@@ -27,6 +35,8 @@ from corpusfit.embed import active_embedding_info
 from corpusfit.fit import FitError, encoder_dir, fine_tune_corpus, fit_corpus
 from corpusfit.ingest import (
     IngestError,
+    ProtectedCorpusError,
+    assert_mutable_corpus_id,
     connect,
     corpus_document_count,
     corpus_session_id,
@@ -36,10 +46,12 @@ from corpusfit.ingest import (
     ensure_connection,
     ensure_document_page_count,
     ingest_markdown,
+    is_protected_corpus_id,
     load_cleaned_markdown,
     pipeline_embed_texts,
 )
 from corpusfit.pages import (
+    PAGE_LIMIT,
     PageCount,
     PageLimitError,
     enforce_combined_page_limit,
@@ -49,7 +61,12 @@ from corpusfit.pages import (
 from corpusfit.project import encoder_path
 from corpusfit.qwen_chat import rewrite_from_passages
 from corpusfit.qwen_embed import qwen_reachable
-from corpusfit.retrieve import RetrieveError, retrieve, result_to_dict
+from corpusfit.retrieve import (
+    RetrieveError,
+    UnauthorizedCorpusError,
+    retrieve,
+    result_to_dict,
+)
 
 ProgressFn = Callable[[dict], None]
 
@@ -367,7 +384,7 @@ def build_collection(
         stage="ingest",
         level="info",
         percent=10,
-        message=f"Page check passed: {total_pages} of 50 pages.",
+        message=f"Page check passed: {total_pages} of {PAGE_LIMIT} pages.",
     )
 
     embed_info = active_embedding_info(qwen_is_reachable=qwen_reachable)
@@ -567,6 +584,7 @@ def increment_collection(
         raise IngestError("a session id is required to train a user collection")
     if corpus_id < 1:
         raise IngestError("a trained collection id is required for incremental training")
+    assert_mutable_corpus_id(corpus_id, action="modified by incremental training")
     resolved_types = _resolve_document_types(paths, document_types)
 
     _emit(
@@ -593,7 +611,7 @@ def increment_collection(
         ensure_chunks_vector_full(conn)
         ensure_chunks_vector_32(conn)
         owner = corpus_session_id(conn, corpus_id)
-        if owner != session_id:
+        if not owner or owner != session_id:
             raise IngestError("this collection does not belong to the current session")
         encoder_file = encoder_path(encoder_dir(), str(corpus_id))
         if not encoder_file.is_file():
@@ -621,7 +639,7 @@ def increment_collection(
             percent=10,
             message=(
                 f"Page check passed: {existing_pages} already trained + "
-                f"{new_pages} new = {total_pages} of 50 pages."
+                f"{new_pages} new = {total_pages} of {PAGE_LIMIT} pages."
             ),
         )
 
@@ -803,22 +821,68 @@ def increment_collection(
 
 def ask_collection(
     question: str,
-    corpus_id: int,
+    corpus_id: int | None = None,
     *,
-    session_id: str,
+    session_id: str = "",
+    corpus_source: str = CORPUS_SOURCE_USER,
     on_progress: ProgressFn | None = None,
 ) -> dict:
-    """Retrieve passages and rewrite the answer with local Qwen chat when available."""
-    started = time.perf_counter()
-    conn = connect()
-    try:
-        from corpusfit.ingest import corpus_session_id
+    """Retrieve passages and rewrite the answer with local Qwen chat when available.
 
-        owner = corpus_session_id(conn, corpus_id)
-        if owner != session_id:
-            raise RetrieveError("this collection does not belong to the current session")
-    finally:
-        conn.close()
+    Supports querying either the caller's own session corpus (``corpus_source="user"``)
+    or the read-only Encyclopedia Britannica (1911) preset (``corpus_source="britannica"``,
+    ``corpus_id=1``). Arbitrary unauthorized corpus IDs are rejected.
+    """
+    started = time.perf_counter()
+    normalized_source = (corpus_source or CORPUS_SOURCE_USER).strip().lower()
+    if normalized_source not in VALID_CORPUS_SOURCES:
+        raise RetrieveError(
+            f"Unsupported corpus_source '{corpus_source}'. "
+            f"Expected '{CORPUS_SOURCE_USER}' or '{CORPUS_SOURCE_BRITANNICA}'."
+        )
+
+    if normalized_source == CORPUS_SOURCE_BRITANNICA:
+        if corpus_id is not None and corpus_id != BRITANNICA_CORPUS_ID:
+            raise UnauthorizedCorpusError(
+                f"Britannica source only allows querying corpus {BRITANNICA_CORPUS_ID}."
+            )
+        resolved_corpus_id = BRITANNICA_CORPUS_ID
+        corpus_label = BRITANNICA_CORPUS_LABEL
+    else:
+        if (
+            corpus_id is None
+            or not isinstance(corpus_id, int)
+            or isinstance(corpus_id, bool)
+            or corpus_id < 1
+        ):
+            raise RetrieveError("Train a collection before asking a question.")
+        if is_protected_corpus_id(corpus_id):
+            raise UnauthorizedCorpusError(
+                f"Corpus {corpus_id} is reserved for {BRITANNICA_CORPUS_LABEL}. "
+                "Select Britannica to query it."
+            )
+        if not session_id:
+            raise UnauthorizedCorpusError(
+                "this collection does not belong to the current session"
+            )
+        conn = connect()
+        try:
+            from corpusfit.ingest import corpus_session_id
+
+            try:
+                owner = corpus_session_id(conn, corpus_id)
+            except IngestError as exc:
+                raise UnauthorizedCorpusError(
+                    "this collection does not belong to the current session"
+                ) from exc
+            if not owner or owner != session_id:
+                raise UnauthorizedCorpusError(
+                    "this collection does not belong to the current session"
+                )
+        finally:
+            conn.close()
+        resolved_corpus_id = corpus_id
+        corpus_label = f"Collection {resolved_corpus_id}"
 
     embed_info = active_embedding_info(qwen_is_reachable=qwen_reachable)
     stub_used = bool(embed_info["stub"])
@@ -829,7 +893,11 @@ def ask_collection(
         type="log",
         stage="retrieve",
         level="info",
-        message=f"Retrieving against collection {corpus_id}.",
+        message=(
+            f"Retrieving against {BRITANNICA_CORPUS_LABEL} (corpus #{resolved_corpus_id})."
+            if normalized_source == CORPUS_SOURCE_BRITANNICA
+            else f"Retrieving against collection {resolved_corpus_id}."
+        ),
     )
     if embed_provider == "voyage":
         _emit_embed_provider_status(
@@ -851,8 +919,10 @@ def ask_collection(
         vectors, _stub = pipeline_embed_texts(texts, input_type="query")
         return vectors
 
-    result = retrieve(question, corpus_id, embed_fn=embed_fn)
+    result = retrieve(question, resolved_corpus_id, embed_fn=embed_fn)
     payload = result_to_dict(result)
+    payload["corpus_source"] = normalized_source
+    payload["corpus_label"] = corpus_label
     payload["stub_embeddings"] = stub_used
     payload["embedding_provider"] = embed_provider
     payload["embedding_model"] = embed_model
@@ -917,9 +987,9 @@ def ask_collection(
 def page_counts_payload(paths: Sequence[Path]) -> dict:
     counts, total = measure_files(list(paths))
     return {
-        "limit": 50,
+        "limit": PAGE_LIMIT,
         "total_pages": total,
-        "over_limit": total > 50,
+        "over_limit": total > PAGE_LIMIT,
         "files": [
             {
                 "filename": item.filename,

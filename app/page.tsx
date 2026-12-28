@@ -20,6 +20,11 @@ import {
   type PageMethod,
 } from "@/lib/limits";
 import {
+  BRITANNICA_CORPUS_ID,
+  BRITANNICA_CORPUS_LABEL,
+  type CorpusSource,
+} from "@/lib/corpus-sources";
+import {
   DEFAULT_CRAWL_MAX_PAGES,
   crawledPageToFile,
   summarizeSkippedUrls,
@@ -172,6 +177,8 @@ export default function HomePage() {
   const [progressMessage, setProgressMessage] = useState("No training run yet.");
   const [trainedCorpusId, setTrainedCorpusId] = useState<number | null>(null);
   const [collectionDirty, setCollectionDirty] = useState(false);
+  const [corpusSource, setCorpusSource] = useState<CorpusSource>("user");
+  const [answeredSourceLabel, setAnsweredSourceLabel] = useState<string | null>(null);
   const [question, setQuestion] = useState("");
   const [asking, setAsking] = useState(false);
   const [answer, setAnswer] = useState("");
@@ -195,7 +202,27 @@ export default function HomePage() {
   const pageTotal = useMemo(() => totalPages(files.map((item) => item.pages)), [files]);
   const overLimit = isOverPageLimit(pageTotal);
   const questionsLeft = remainingQuestions(quota.used, quota.limit);
-  const canAskNow = Boolean(trainedCorpusId) && pendingFiles.length === 0 && !collectionDirty;
+  const isBritannica = corpusSource === "britannica";
+  const canAskNow = isBritannica
+    ? true
+    : Boolean(trainedCorpusId) && pendingFiles.length === 0 && !collectionDirty;
+
+  function selectCorpusSource(nextSource: CorpusSource) {
+    if (nextSource === corpusSource) {
+      return;
+    }
+    setCorpusSource(nextSource);
+    setAskError("");
+    append(
+      "info",
+      "ask",
+      nextSource === "britannica"
+        ? `Query source switched to ${BRITANNICA_CORPUS_LABEL} (corpus #${BRITANNICA_CORPUS_ID}, read-only).`
+        : trainedCorpusId
+          ? `Query source switched to My documents (collection #${trainedCorpusId}).`
+          : "Query source switched to My documents.",
+    );
+  }
 
   function append(level: LogLevel, source: string, message: string) {
     logId.current += 1;
@@ -707,14 +734,14 @@ export default function HomePage() {
           if (event.type === "done" && event.corpus_id) {
             embeddingProgressStore.flush();
             finished = true;
-            setTrainedCorpusId(event.corpus_id);
-            setCollectionDirty(false);
-            setFiles((prev) => prev.map((item) => ({ ...item, trained: true })));
             await fetch("/api/collection", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ corpusId: event.corpus_id }),
             });
+            setTrainedCorpusId(event.corpus_id);
+            setCollectionDirty(false);
+            setFiles((prev) => prev.map((item) => ({ ...item, trained: true })));
             append(
               "info",
               "train",
@@ -850,14 +877,14 @@ export default function HomePage() {
           if (event.type === "done" && event.corpus_id) {
             embeddingProgressStore.flush();
             finished = true;
-            setTrainedCorpusId(event.corpus_id);
-            setCollectionDirty(false);
-            setFiles((prev) => prev.map((item) => ({ ...item, trained: true })));
             await fetch("/api/collection", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ corpusId: event.corpus_id }),
             });
+            setTrainedCorpusId(event.corpus_id);
+            setCollectionDirty(false);
+            setFiles((prev) => prev.map((item) => ({ ...item, trained: true })));
             append(
               "info",
               "train",
@@ -896,10 +923,10 @@ export default function HomePage() {
     if (!canAskNow) {
       setAskError(
         pendingFiles.length > 0
-          ? "Train incrementally after adding documents before asking a question."
-          : "Train the current file list before asking a question.",
+          ? "Train incrementally after adding documents before asking a question, or switch to The Encyclopedia Britannica (1911)."
+          : "Train the current file list before asking a question, or switch to The Encyclopedia Britannica (1911).",
       );
-      append("error", "ask", "Question blocked because the collection is not trained.");
+      append("error", "ask", "Question blocked because the user collection is not trained.");
       return;
     }
     if (!canAskQuestion(quota.used, quota.limit)) {
@@ -908,16 +935,29 @@ export default function HomePage() {
       return;
     }
 
+    const activeSource = corpusSource;
+    const targetCorpusId =
+      activeSource === "britannica" ? BRITANNICA_CORPUS_ID : trainedCorpusId;
+    const targetLabel =
+      activeSource === "britannica"
+        ? `${BRITANNICA_CORPUS_LABEL} (corpus #${BRITANNICA_CORPUS_ID})`
+        : `collection ${trainedCorpusId}`;
+
     setAsking(true);
     setAnswer("");
     setHits([]);
-    append("info", "ask", `Question submitted against collection ${trainedCorpusId}.`);
+    setAnsweredSourceLabel(null);
+    append("info", "ask", `Question submitted against ${targetLabel}.`);
     const started = performance.now();
     try {
       const response = await fetch("/api/ask", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question, corpusId: trainedCorpusId }),
+        body: JSON.stringify({
+          question,
+          corpusSource: activeSource,
+          corpusId: targetCorpusId,
+        }),
       });
       const payload = await response.json();
       if (payload.quota) {
@@ -937,6 +977,11 @@ export default function HomePage() {
       }
       setAnswer(payload.answer || "");
       setHits(payload.hits || []);
+      setAnsweredSourceLabel(
+        activeSource === "britannica"
+          ? `Britannica 1911 · corpus #${BRITANNICA_CORPUS_ID}`
+          : payload.corpusLabel || `Collection ${trainedCorpusId}`,
+      );
       const retrieval = payload.retrieval || {};
       const retrievedDim =
         typeof retrieval.embeddingDim === "number" && retrieval.embeddingDim > 0
@@ -958,7 +1003,7 @@ export default function HomePage() {
       append(
         "info",
         "retrieve",
-        `Retrieval (${retrievalPath}) — ${stageSummary}, kept ${retrieval.kept ?? "?"}, provider=${retrieval.embeddingProvider || (retrieval.stubEmbeddings ? "stub" : "qwen")} (${retrievedDim}-d), stub=${Boolean(retrieval.stubEmbeddings)} in ${Math.round(performance.now() - started)} ms.`,
+        `Retrieval [${targetLabel}] (${retrievalPath}) — ${stageSummary}, kept ${retrieval.kept ?? "?"}, provider=${retrieval.embeddingProvider || (retrieval.stubEmbeddings ? "stub" : "qwen")} (${retrievedDim}-d), stub=${Boolean(retrieval.stubEmbeddings)} in ${Math.round(performance.now() - started)} ms.`,
       );
       for (const hit of payload.hits || []) {
         const coarsePart =
@@ -1412,6 +1457,55 @@ export default function HomePage() {
                       : "Qwen rewrite"}
                   </span>
                 </div>
+                <div
+                  className="query-source-bar"
+                  role="radiogroup"
+                  aria-label="Question source"
+                >
+                  <span className="query-source-label">Source</span>
+                  <div className="query-source-options">
+                    <label
+                      className={`query-source-option${
+                        corpusSource === "user" ? " is-selected" : ""
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="query-source"
+                        value="user"
+                        checked={corpusSource === "user"}
+                        disabled={asking}
+                        onChange={() => selectCorpusSource("user")}
+                      />
+                      <span>My documents</span>
+                      {trainedCorpusId ? (
+                        <span className="query-source-tag">#{trainedCorpusId}</span>
+                      ) : null}
+                    </label>
+                    <label
+                      className={`query-source-option${
+                        corpusSource === "britannica" ? " is-selected" : ""
+                      }`}
+                    >
+                      <input
+                        type="radio"
+                        name="query-source"
+                        value="britannica"
+                        checked={corpusSource === "britannica"}
+                        disabled={asking}
+                        onChange={() => selectCorpusSource("britannica")}
+                      />
+                      <span>{BRITANNICA_CORPUS_LABEL}</span>
+                      <span className="query-source-tag">corpus #{BRITANNICA_CORPUS_ID}</span>
+                    </label>
+                  </div>
+                </div>
+                {isBritannica ? (
+                  <p className="hint query-source-hint">
+                    Querying {BRITANNICA_CORPUS_LABEL} (read-only corpus #{BRITANNICA_CORPUS_ID}) —
+                    ready immediately without uploading or training documents.
+                  </p>
+                ) : null}
                 {health && !health.python.qwenReachable ? (
                   <p className="hint">
                     {voyageActive
@@ -1429,7 +1523,11 @@ export default function HomePage() {
                       rows={2}
                       value={question}
                       onChange={(event) => setQuestion(event.target.value)}
-                      placeholder="Ask about a fact, definition, or passage in the trained documents…"
+                      placeholder={
+                        isBritannica
+                          ? `Ask about an entry, fact, or topic in ${BRITANNICA_CORPUS_LABEL}…`
+                          : "Ask about a fact, definition, or passage in the trained documents…"
+                      }
                       disabled={!canAskQuestion(quota.used, quota.limit)}
                     />
                     <button
@@ -1461,11 +1559,20 @@ export default function HomePage() {
               <section className="panel answer-panel" aria-labelledby="answer-heading">
                 <div className="answer-header">
                   <h2 id="answer-heading">Answer</h2>
-                  {answer && hits.length > 0 ? (
-                    <span className="pill-badge">
-                      {hits.length} cited {hits.length === 1 ? "passage" : "passages"}
-                    </span>
-                  ) : null}
+                  <div className="answer-badges">
+                    {answeredSourceLabel ? (
+                      <span className="pill-badge ready-badge">{answeredSourceLabel}</span>
+                    ) : isBritannica ? (
+                      <span className="pill-badge">
+                        Britannica 1911 · corpus #{BRITANNICA_CORPUS_ID}
+                      </span>
+                    ) : null}
+                    {answer && hits.length > 0 ? (
+                      <span className="pill-badge">
+                        {hits.length} cited {hits.length === 1 ? "passage" : "passages"}
+                      </span>
+                    ) : null}
+                  </div>
                 </div>
                 {answer ? (
                   <div
@@ -1500,8 +1607,9 @@ export default function HomePage() {
                 ) : (
                   <div className="answer-empty">
                     <p className="empty">
-                      Ask a question after training to see the rewritten answer and retrieved
-                      passages here.
+                      {isBritannica
+                        ? `Ask a question against ${BRITANNICA_CORPUS_LABEL} (corpus #${BRITANNICA_CORPUS_ID}) to see the rewritten answer and retrieved passages here.`
+                        : "Ask a question after training to see the rewritten answer and retrieved passages here, or switch the source above to The Encyclopedia Britannica (1911)."}
                     </p>
                   </div>
                 )}

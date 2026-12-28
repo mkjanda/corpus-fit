@@ -31,7 +31,7 @@ describe("crawl request validation and helpers", () => {
       crawlSameDomain: true,
       maxPages: DEFAULT_CRAWL_MAX_PAGES,
       maxDepth: DEFAULT_CRAWL_MAX_DEPTH,
-      remainingPageBudget: 50,
+      remainingPageBudget: 200,
     });
 
     const single = validateCrawlRequest({
@@ -51,12 +51,12 @@ describe("crawl request validation and helpers", () => {
       /maxPages/,
     );
     assert.throws(
-      () => validateCrawlRequest({ url: "https://example.com/", maxPages: 51 }),
+      () => validateCrawlRequest({ url: "https://example.com/", maxPages: 201 }),
       /maxPages/,
     );
     assert.throws(
       () => validateCrawlRequest({ url: "https://example.com/", remainingPageBudget: 0 }),
-      /50-page limit/,
+      /200-page limit/,
     );
   });
 

@@ -1,4 +1,8 @@
 import { NextResponse } from "next/server";
+import {
+  BRITANNICA_CORPUS_LABEL,
+  isProtectedCorpusId,
+} from "@/lib/corpus-sources";
 import { parseDocumentTypesFromForm } from "@/lib/document-types";
 import { UNSUPPORTED_FILE_MESSAGE, findUnsupportedFilenames } from "@/lib/limits";
 import { buildCollectionFormData, pythonFetch } from "@/lib/python-service";
@@ -22,6 +26,14 @@ export async function POST(request: Request) {
     return NextResponse.json(
       { error: "Train a collection before adding documents." },
       { status: 400 },
+    );
+  }
+  if (isProtectedCorpusId(corpusId)) {
+    return NextResponse.json(
+      {
+        error: `Corpus #${corpusId} (${BRITANNICA_CORPUS_LABEL}) is read-only and cannot be modified.`,
+      },
+      { status: 403 },
     );
   }
   if (files.length === 0) {

@@ -662,7 +662,7 @@ class DatabaseReconnectTests(unittest.TestCase):
 
         # Case 2: fails on batch 1 (0 chunks persisted) -> cleans up empty document/corpus shell.
         cursor_zero = MagicMock()
-        cursor_zero.lastrowid = 1
+        cursor_zero.lastrowid = 5
         conn_zero = MagicMock()
         conn_zero.cursor.return_value.__enter__.return_value = cursor_zero
         conn_zero.cursor.return_value.__exit__.return_value = False
