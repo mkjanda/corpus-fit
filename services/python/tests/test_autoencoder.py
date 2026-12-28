@@ -106,7 +106,12 @@ class AutoencoderTrainTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 loaded.reconstruct(vectors)
             with np.load(path) as saved:
-                self.assertEqual(sorted(saved.files), ["b0", "b1", "b2", "w0", "w1", "w2"])
+                self.assertEqual(
+                    sorted(saved.files),
+                    ["b0", "b1", "b2", "bottleneck_relu", "normalize_input", "w0", "w1", "w2"],
+                )
+                self.assertTrue(bool(saved["bottleneck_relu"]))
+                self.assertFalse(bool(saved["normalize_input"]))
 
     def test_checkpoint_round_trip_keeps_decoder_for_finetune(self) -> None:
         vectors = _synthetic_vectors(6)
@@ -152,7 +157,8 @@ class DatabaseWriteBackTests(unittest.TestCase):
         sql = cursor.execute.call_args.args[0]
         self.assertIn("VEC_ToText(chunks.vector_1500)", sql)
         self.assertIn("documents.corpus_id", sql)
-        self.assertEqual(cursor.execute.call_args.args[1], (4,))
+        self.assertEqual(cursor.execute.call_args.args[1][0], 4)
+        self.assertEqual(cursor.execute.call_args.args[1][1], 0)
 
     def test_write_updates_vector_256_with_vec_fromtext(self) -> None:
         cursor = MagicMock()
@@ -164,13 +170,14 @@ class DatabaseWriteBackTests(unittest.TestCase):
             [np.linspace(0.0, 1.0, MANIFOLD_DIM), np.linspace(1.0, 0.0, MANIFOLD_DIM)]
         )
         write_vector_256(conn, [21, 22], projected)
-        self.assertEqual(cursor.execute.call_count, 2)
-        sql, params = cursor.execute.call_args_list[0].args
+        self.assertEqual(cursor.executemany.call_count, 1)
+        sql, batch_params = cursor.executemany.call_args_list[0].args
         self.assertIn("UPDATE chunks SET vector_256 = VEC_FromText(%s)", sql)
         self.assertIn("WHERE id = %s", sql)
-        stored = json.loads(params[0])
+        self.assertEqual(len(batch_params), 2)
+        stored = json.loads(batch_params[0][0])
         self.assertEqual(len(stored), MANIFOLD_DIM)
-        self.assertEqual(params[1], 21)
+        self.assertEqual(batch_params[0][1], 21)
 
     def test_fit_corpus_trains_projects_and_writes(self) -> None:
         vectors = _synthetic_vectors(6)
@@ -198,13 +205,14 @@ class DatabaseWriteBackTests(unittest.TestCase):
             loaded = Autoencoder.load_encoder(encoder_file)
             self.assertTrue(loaded.decoder_discarded)
 
-        update_calls = [
-            call
-            for call in cursor.execute.call_args_list
+        update_rows = [
+            row
+            for call in cursor.executemany.call_args_list
             if str(call.args[0]).startswith("UPDATE chunks SET vector_256")
+            for row in call.args[1]
         ]
-        self.assertEqual(len(update_calls), 6)
-        first_payload = json.loads(update_calls[0].args[1][0])
+        self.assertEqual(len(update_rows), 6)
+        first_payload = json.loads(update_rows[0][0])
         self.assertEqual(len(first_payload), MANIFOLD_DIM)
         conn.commit.assert_called()
 

@@ -316,6 +316,15 @@ class ComputeContext:
     def sum_rows(self, array):
         raise NotImplementedError
 
+    def sum_square(self, array):
+        raise NotImplementedError
+
+    def scalar_zero(self):
+        return 0.0
+
+    def scalar_to_float(self, value) -> float:
+        return float(value)
+
     def mean_square(self, array) -> float:
         host = self.to_numpy(array)
         return float(np.mean(host ** 2))
@@ -354,6 +363,9 @@ class NumpyCompute(ComputeContext):
 
     def sum_rows(self, array):
         return array.sum(axis=0)
+
+    def sum_square(self, array):
+        return float(np.sum(array * array))
 
     def scale(self, array, factor: float):
         return array * factor
@@ -395,6 +407,18 @@ class TorchCompute(ComputeContext):
     def sum_rows(self, array):
         return array.sum(dim=0)
 
+    def sum_square(self, array):
+        return (array * array).sum()
+
+    def scalar_zero(self):
+        return self._torch.zeros((), dtype=self._torch.float64, device=self._device)
+
+    def scalar_to_float(self, value) -> float:
+        return float(value.item())
+
+    def mean_square(self, array) -> float:
+        return float((array * array).mean().item())
+
     def scale(self, array, factor: float):
         return array * factor
 
@@ -435,6 +459,18 @@ class CupyCompute(ComputeContext):
 
     def sum_rows(self, array):
         return array.sum(axis=0)
+
+    def sum_square(self, array):
+        return self._cupy.sum(array * array)
+
+    def scalar_zero(self):
+        return self._cupy.zeros((), dtype=self._cupy.float64)
+
+    def scalar_to_float(self, value) -> float:
+        return float(value.item())
+
+    def mean_square(self, array) -> float:
+        return float(self._cupy.mean(array * array).item())
 
     def scale(self, array, factor: float):
         return array * factor

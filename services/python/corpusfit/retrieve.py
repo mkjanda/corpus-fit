@@ -1,24 +1,43 @@
-"""Two-stage question retrieval against one fitted corpus.
+"""Tiered question retrieval against one fitted corpus.
 
-Given a question and a ``corpus_id``, retrieval follows the README pipeline
-and the query-time contract for this collection:
+Given a question and a ``corpus_id``, retrieval follows the tiered cosine
+cascade for this collection:
 
 1. Chunk the question with the same Markdown chunker used for documents.
-2. Embed every question chunk with local Qwen at ``http://127.0.0.1:11434``,
-   then project those 1500-d embeddings through that corpus's saved
-   autoencoder so each question chunk becomes a 256-d manifold vector.
-3. Load the corpus chunks' stored 256-d vectors and keep a corpus chunk when
-   its cosine similarity to any question-chunk 256-d vector is greater than
-   0.45. The 256-d stage is the coarse filter.
-4. Load the original 1500-d vectors for only those surviving chunks.
-5. Rank the survivors by 1500-d cosine similarity to the question chunks and
-   keep the top 5 to 8 hits. The exact cutoff is the steepest consecutive
-   drop in that 5-to-8 window (see ``keep_count_from_dropoff``).
+2. Embed every question chunk with the active embedding provider (Voyage or
+   local Qwen), then project those full-dimension embeddings through that
+   corpus's saved 256-d autoencoder (``{corpus_id}.npz``).
+3. Check the corpus chunk count (chunks with ``vector_256 IS NOT NULL``)
+   against ``TIERED_CHUNK_THRESHOLD`` (default 10,000):
 
-Collections are never mixed: the encoder file and the MariaDB rows both
-belong to the single ``corpus_id`` the caller names. The original 1500-d
-columns are read and never written. Language-model answering is out of
-scope; this module returns the ranked passages.
+   - **When ``chunk_count > 10,000``** (and ``{corpus_id}.32.npz`` plus
+     populated ``chunks.vector_32`` are present):
+     a. Project the question's 256-d vectors to 32-d via ``{corpus_id}.32.npz``.
+     b. **32-d stage** (``chunks.vector_32``): filter candidates with cosine
+        similarity ``>= 0.25`` (MariaDB ``VEC_DISTANCE_COSINE <= 0.75``).
+     c. **256-d stage** (``chunks.vector_256``): evaluate those passing
+        candidates and keep those with cosine similarity ``>= 0.75``
+        (MariaDB ``VEC_DISTANCE_COSINE <= 0.25``).
+     d. **Full-vector stage** (``chunks.vector_full`` or legacy
+        ``chunks.vector_1500``): score and rank passing candidates by
+        full-vector cosine similarity, then apply ``keep_count_from_dropoff``.
+
+     If a ``> 10,000``-chunk corpus lacks ``{corpus_id}.32.npz`` or populated
+     ``chunks.vector_32`` rows, retrieval logs a warning and falls back cleanly
+     to the 256-d (``>= 0.45``) → full-vector path.
+
+   - **When ``chunk_count <= 10,000``**:
+     a. Skip the 32-d stage.
+     b. **256-d stage** (``chunks.vector_256``): filter candidates with cosine
+        similarity ``>= 0.45`` (cosine distance ``<= 0.55``).
+     c. **Full-vector stage** (``chunks.vector_full`` or legacy
+        ``chunks.vector_1500``): score and rank passing candidates by
+        full-vector cosine similarity, then apply ``keep_count_from_dropoff``.
+
+Collections are never mixed: the encoder files and MariaDB rows all belong to
+the single ``corpus_id`` the caller names. Stored vector columns are read and
+never written. Language-model answering is out of scope; this module returns
+the ranked passages.
 
 CLI, from ``services/python``::
 
@@ -29,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -36,7 +56,7 @@ from typing import Sequence
 
 import numpy as np
 
-from corpusfit import EMBEDDING_DIM, MANIFOLD_DIM
+from corpusfit import COARSE_DIM, EMBEDDING_DIM, MANIFOLD_DIM
 from corpusfit.chunk import (
     DEFAULT_MAX_TOKENS,
     DEFAULT_OVERLAP_RATIO,
@@ -45,6 +65,7 @@ from corpusfit.chunk import (
 )
 from corpusfit.device import max_cosine_against_matrix
 from corpusfit.embed import active_embed_texts
+from corpusfit.envfile import env_setting
 from corpusfit.fit import (
     FitError,
     _is_missing_vector_full_error,
@@ -52,24 +73,94 @@ from corpusfit.fit import (
     parse_vector,
 )
 from corpusfit.ingest import IngestError, _param, connect
-from corpusfit.project import encoder_input_dim, encoder_path, project_vectors
+from corpusfit.project import (
+    encoder_input_dim,
+    encoder_output_dim,
+    encoder_path,
+    project_vectors,
+    stepdown_encoder_path,
+)
 from corpusfit.qwen_embed import EmbeddingError
+
+LOGGER = logging.getLogger("corpusfit.retrieve")
 
 
 def embed_texts(texts: Sequence[str]) -> list[list[float]]:
     """Embed question chunks with the active provider using ``input_type='query'``."""
     return active_embed_texts(texts, input_type="query")
 
-# Coarse filter on the autoencoder manifold. A corpus chunk is a candidate
-# only when at least one question chunk is strictly closer than this cosine.
-MANIFOLD_COSINE_MIN = 0.45
 
-# After 1500-d re-ranking, return at least this many hits when that many
+# Corpus size threshold above which retrieval activates the 3-stage
+# 32-d -> 256-d -> full cascade.
+TIERED_CHUNK_THRESHOLD = 10_000
+
+# 3-stage cascade cosine thresholds (used when corpus chunk_count > 10,000).
+COARSE_COSINE_MIN = 0.25           # 32-d stage: cosine >= 0.25 (VEC_DISTANCE_COSINE <= 0.75)
+TIERED_MANIFOLD_COSINE_MIN = 0.75  # 256-d stage: cosine >= 0.75 (VEC_DISTANCE_COSINE <= 0.25)
+
+# 2-stage manifold cosine threshold (used when corpus chunk_count <= 10,000 or fallback).
+MANIFOLD_COSINE_MIN = 0.45         # 256-d stage: cosine >= 0.45 (VEC_DISTANCE_COSINE <= 0.55)
+
+# Tolerance for binary floating-point rounding at exact inclusive boundaries
+# (e.g. 1.0 - 0.55 == 0.44999999999999996 in IEEE-754 float64).
+COSINE_BOUNDARY_EPS = 1e-12
+
+# Batch size for SQL ``WHERE chunks.id IN (...)`` queries so large candidate
+# sets stay safely below MariaDB packet and placeholder limits.
+SQL_ID_BATCH_SIZE = 5_000
+
+# After full-vector re-ranking, return at least this many hits when that many
 # candidates survived the 256-d filter, and never more than MAX_KEEP.
 MIN_KEEP = 5
 MAX_KEEP = 8
 
 _SERVICE_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
+    raw = env_setting(name, "")
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value >= minimum else default
+
+
+def _env_float(
+    name: str,
+    default: float,
+    *,
+    minimum: float = -1.0,
+    maximum: float = 1.0,
+) -> float:
+    raw = env_setting(name, "")
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    if not np.isfinite(value) or value < minimum or value > maximum:
+        return default
+    return value
+
+
+def default_tiered_chunk_threshold() -> int:
+    return _env_int("CORPUSFIT_TIERED_CHUNK_THRESHOLD", TIERED_CHUNK_THRESHOLD, minimum=0)
+
+
+def default_coarse_cosine_min() -> float:
+    return _env_float("CORPUSFIT_COARSE_COSINE_MIN", COARSE_COSINE_MIN)
+
+
+def default_tiered_manifold_cosine_min() -> float:
+    return _env_float("CORPUSFIT_TIERED_MANIFOLD_COSINE_MIN", TIERED_MANIFOLD_COSINE_MIN)
+
+
+def default_manifold_cosine_min() -> float:
+    return _env_float("CORPUSFIT_MANIFOLD_COSINE_MIN", MANIFOLD_COSINE_MIN)
 
 
 class RetrieveError(RuntimeError):
@@ -83,9 +174,11 @@ class QuestionChunk:
     ``body``, ``start_char`` (also ``offset``), ``end_char``, and ``index``
     come from ``chunk_markdown`` (default 128 tokens with 25% overlap,
     matching the Narrative preset).
-    ``vector_1500`` is the local Qwen embedding. ``vector_256`` is that
-    embedding after the corpus encoder has projected it onto the 256-d
-    manifold.
+    ``vector_1500`` is the active full-dimension query embedding (1024-d
+    Voyage, 1500-d Qwen, etc.). ``vector_256`` is that embedding projected
+    through ``{corpus_id}.npz`` onto the 256-d manifold. ``vector_32`` is
+    populated when the 3-stage 32-d cascade runs (projected from
+    ``vector_256`` through ``{corpus_id}.32.npz``).
     """
 
     body: str
@@ -94,6 +187,7 @@ class QuestionChunk:
     vector_256: np.ndarray
     end_char: int = 0
     index: int = 0
+    vector_32: np.ndarray | None = None
 
     @property
     def start_char(self) -> int:
@@ -102,17 +196,18 @@ class QuestionChunk:
 
 @dataclass(frozen=True)
 class RetrievedChunk:
-    """One corpus chunk that survived both retrieval stages."""
+    """One corpus chunk that survived all active retrieval stages."""
 
     chunk_id: int
     document_id: int
     body: str
     metadata: dict | None
-    # Best 256-d cosine against any question chunk. This is the coarse score
-    # that had to exceed MANIFOLD_COSINE_MIN.
+    # Best 256-d cosine against any question chunk.
     similarity_256: float
-    # Best 1500-d cosine against any question chunk. Ranking uses this score.
+    # Best full-vector cosine against any question chunk. Ranking uses this score.
     similarity_1500: float
+    # Best 32-d cosine against any question chunk when the 32-d stage ran.
+    similarity_32: float | None = None
 
 
 @dataclass(frozen=True)
@@ -124,12 +219,18 @@ class RetrieveResult:
     question_chunks: tuple[QuestionChunk, ...]
     # How many corpus chunks had a stored 256-d vector.
     corpus_chunk_count: int
-    # How many of those passed the 0.45 manifold filter.
+    # How many of those passed the 256-d manifold filter.
     candidate_count: int
     # How many hits the dropoff rule kept (between MIN_KEEP and MAX_KEEP
     # when enough candidates exist).
     keep_count: int
     hits: tuple[RetrievedChunk, ...]
+    # Retrieval path metadata for logging and Developer Log visibility.
+    retrieval_path: str = "256d->full"
+    coarse_candidate_count: int | None = None
+    coarse_threshold: float | None = None
+    manifold_threshold: float = MANIFOLD_COSINE_MIN
+    fallback_reason: str | None = None
 
 
 def normalize_question(question: str) -> str:
@@ -293,6 +394,261 @@ def _parse_metadata(value) -> dict | None:
     return None
 
 
+def cosine_similarity_from_distance(distance: float) -> float:
+    """Convert MariaDB ``VEC_DISTANCE_COSINE`` (``1 - cosine``) to cosine similarity."""
+    return float(max(-1.0, min(1.0, 1.0 - float(distance))))
+
+
+def cosine_meets_threshold(score: float, threshold: float) -> bool:
+    """Return True when ``score >= threshold`` allowing IEEE-754 ULP rounding."""
+    return float(score) + COSINE_BOUNDARY_EPS >= float(threshold)
+
+
+def _is_missing_vector_32_error(exc: Exception) -> bool:
+    message = str(exc).lower()
+    return "vector_32" in message and (
+        "unknown column" in message
+        or "no such column" in message
+        or "does not exist" in message
+    )
+
+
+def count_corpus_chunks(conn, corpus_id: int) -> tuple[int, int, bool]:
+    """Return ``(count_with_vector_256, count_with_vector_32, has_vector_32_column)``.
+
+    Counts chunks belonging to ``corpus_id`` that have a populated ``vector_256``,
+    and how many of those also have a populated ``vector_32``. Falls back cleanly
+    when an older database has not yet added ``chunks.vector_32``.
+    """
+    mark = _param(conn)
+    sql = (
+        "SELECT COUNT(*), SUM(chunks.vector_32 IS NOT NULL) "
+        "FROM chunks "
+        "INNER JOIN documents ON documents.id = chunks.document_id "
+        f"WHERE documents.corpus_id = {mark} "
+        "AND chunks.vector_256 IS NOT NULL"
+    )
+    legacy_sql = (
+        "SELECT COUNT(*) "
+        "FROM chunks "
+        "INNER JOIN documents ON documents.id = chunks.document_id "
+        f"WHERE documents.corpus_id = {mark} "
+        "AND chunks.vector_256 IS NOT NULL"
+    )
+    has_vector_32 = True
+    with conn.cursor() as cursor:
+        try:
+            cursor.execute(sql, (corpus_id,))
+            row = cursor.fetchone()
+        except Exception as exc:
+            if not _is_missing_vector_32_error(exc):
+                raise
+            has_vector_32 = False
+            cursor.execute(legacy_sql, (corpus_id,))
+            row = cursor.fetchone()
+    if not row:
+        return 0, 0, has_vector_32
+    total_256 = int(row[0] or 0)
+    if not has_vector_32 or len(row) < 2:
+        return total_256, 0, has_vector_32
+    total_32 = int(row[1] or 0)
+    return total_256, total_32, True
+
+
+def _vector_json_payloads(matrix: np.ndarray) -> list[str]:
+    """Format non-zero query vectors as MariaDB ``VEC_FromText`` JSON arrays."""
+    queries = np.asarray(matrix, dtype=np.float64)
+    if queries.ndim == 1:
+        queries = queries.reshape(1, -1)
+    payloads: list[str] = []
+    for row in queries:
+        norm = float(np.linalg.norm(row))
+        if norm == 0.0 or not np.isfinite(norm):
+            continue
+        payloads.append(json.dumps([float(v) for v in row]))
+    return payloads
+
+
+def _build_cosine_distance_sql(
+    column: str, query_count: int, mark: str
+) -> tuple[str, str]:
+    """Build MariaDB ``VEC_DISTANCE_COSINE`` SELECT and WHERE clauses."""
+    if query_count == 1:
+        dist_expr = f"VEC_DISTANCE_COSINE(chunks.{column}, VEC_FromText({mark}))"
+        where_expr = f"VEC_DISTANCE_COSINE(chunks.{column}, VEC_FromText({mark})) <= {mark}"
+        return dist_expr, where_expr
+    dist_terms = [
+        f"VEC_DISTANCE_COSINE(chunks.{column}, VEC_FromText({mark}))"
+        for _ in range(query_count)
+    ]
+    dist_expr = f"LEAST({', '.join(dist_terms)})"
+    where_terms = [
+        f"VEC_DISTANCE_COSINE(chunks.{column}, VEC_FromText({mark})) <= {mark}"
+        for _ in range(query_count)
+    ]
+    where_expr = f"({' OR '.join(where_terms)})"
+    return dist_expr, where_expr
+
+
+def filter_corpus_vector_32_sql(
+    conn,
+    corpus_id: int,
+    question_chunks: Sequence[QuestionChunk],
+    threshold: float = COARSE_COSINE_MIN,
+) -> list[tuple[int, float]]:
+    """Stage 1 (32-d): filter ``chunks.vector_32`` by ``cosine >= threshold`` in SQL.
+
+    Uses MariaDB ``VEC_DISTANCE_COSINE(chunks.vector_32, VEC_FromText(?)) <= 1 - threshold``.
+    """
+    vectors = [chunk.vector_32 for chunk in question_chunks if chunk.vector_32 is not None]
+    if len(vectors) != len(question_chunks) or not vectors:
+        raise RetrieveError("question chunks are missing 32-d projected vectors")
+    query_matrix = np.vstack(vectors)
+    if query_matrix.shape[1] != COARSE_DIM:
+        raise RetrieveError(f"question 32-d vectors must have width {COARSE_DIM}")
+    payloads = _vector_json_payloads(query_matrix)
+    if not payloads:
+        return []
+    mark = _param(conn)
+    max_dist = float(1.0 - threshold) + COSINE_BOUNDARY_EPS
+    dist_expr, where_expr = _build_cosine_distance_sql("vector_32", len(payloads), mark)
+    sql = (
+        f"SELECT chunks.id, {dist_expr} AS dist_32 "
+        "FROM chunks "
+        "INNER JOIN documents ON documents.id = chunks.document_id "
+        f"WHERE documents.corpus_id = {mark} "
+        "AND chunks.vector_32 IS NOT NULL "
+        "AND chunks.vector_256 IS NOT NULL "
+        f"AND {where_expr} "
+        "ORDER BY chunks.id"
+    )
+    where_params: list[object] = []
+    for payload in payloads:
+        where_params.extend([payload, max_dist])
+    params = tuple([*payloads, corpus_id, *where_params])
+    with conn.cursor() as cursor:
+        cursor.execute(sql, params)
+        rows = cursor.fetchall()
+    kept: list[tuple[int, float]] = []
+    for chunk_id, dist in rows:
+        if dist is None:
+            continue
+        score = cosine_similarity_from_distance(float(dist))
+        if cosine_meets_threshold(score, threshold):
+            kept.append((int(chunk_id), score))
+    return kept
+
+
+def filter_candidates_vector_256_sql(
+    conn,
+    candidate_ids: Sequence[int],
+    question_chunks: Sequence[QuestionChunk],
+    threshold: float = TIERED_MANIFOLD_COSINE_MIN,
+) -> tuple[list[tuple[int, float]], dict[int, tuple[int, str, dict | None]]]:
+    """Stage 2 (256-d): evaluate 32-d survivors against ``chunks.vector_256`` in SQL.
+
+    Uses MariaDB ``VEC_DISTANCE_COSINE(chunks.vector_256, VEC_FromText(?)) <= 1 - threshold``.
+    Candidate IDs are queried in batches of ``SQL_ID_BATCH_SIZE``.
+    """
+    if not candidate_ids:
+        return [], {}
+    query_matrix = np.vstack([chunk.vector_256 for chunk in question_chunks])
+    if query_matrix.shape[1] != MANIFOLD_DIM:
+        raise RetrieveError(f"question 256-d vectors must have width {MANIFOLD_DIM}")
+    payloads = _vector_json_payloads(query_matrix)
+    if not payloads:
+        return [], {}
+    mark = _param(conn)
+    max_dist = float(1.0 - threshold) + COSINE_BOUNDARY_EPS
+    dist_expr, where_expr = _build_cosine_distance_sql("vector_256", len(payloads), mark)
+    where_params: list[object] = []
+    for payload in payloads:
+        where_params.extend([payload, max_dist])
+
+    kept: list[tuple[int, float]] = []
+    by_id: dict[int, tuple[int, str, dict | None]] = {}
+    ordered_ids = [int(cid) for cid in candidate_ids]
+    with conn.cursor() as cursor:
+        for start in range(0, len(ordered_ids), SQL_ID_BATCH_SIZE):
+            batch = ordered_ids[start : start + SQL_ID_BATCH_SIZE]
+            placeholders = ", ".join(mark for _ in batch)
+            sql = (
+                "SELECT chunks.id, chunks.document_id, chunks.body, chunks.metadata, "
+                f"{dist_expr} AS dist_256 "
+                "FROM chunks "
+                f"WHERE chunks.id IN ({placeholders}) "
+                "AND chunks.vector_256 IS NOT NULL "
+                f"AND {where_expr} "
+                "ORDER BY chunks.id"
+            )
+            params = tuple([*payloads, *batch, *where_params])
+            cursor.execute(sql, params)
+            rows = cursor.fetchall()
+            for chunk_id, document_id, body, metadata, dist in rows:
+                if dist is None:
+                    continue
+                score = cosine_similarity_from_distance(float(dist))
+                if cosine_meets_threshold(score, threshold):
+                    cid = int(chunk_id)
+                    kept.append((cid, score))
+                    by_id[cid] = (
+                        int(document_id),
+                        "" if body is None else str(body),
+                        _parse_metadata(metadata),
+                    )
+    return kept, by_id
+
+
+def filter_corpus_vector_256_sql(
+    conn,
+    corpus_id: int,
+    question_chunks: Sequence[QuestionChunk],
+    threshold: float = MANIFOLD_COSINE_MIN,
+) -> tuple[list[tuple[int, float]], dict[int, tuple[int, str, dict | None]]]:
+    """Fallback 256-d SQL filter for ``> 10,000``-chunk corpora lacking 32-d vectors."""
+    query_matrix = np.vstack([chunk.vector_256 for chunk in question_chunks])
+    if query_matrix.shape[1] != MANIFOLD_DIM:
+        raise RetrieveError(f"question 256-d vectors must have width {MANIFOLD_DIM}")
+    payloads = _vector_json_payloads(query_matrix)
+    if not payloads:
+        return [], {}
+    mark = _param(conn)
+    max_dist = float(1.0 - threshold) + COSINE_BOUNDARY_EPS
+    dist_expr, where_expr = _build_cosine_distance_sql("vector_256", len(payloads), mark)
+    sql = (
+        "SELECT chunks.id, chunks.document_id, chunks.body, chunks.metadata, "
+        f"{dist_expr} AS dist_256 "
+        "FROM chunks "
+        "INNER JOIN documents ON documents.id = chunks.document_id "
+        f"WHERE documents.corpus_id = {mark} "
+        "AND chunks.vector_256 IS NOT NULL "
+        f"AND {where_expr} "
+        "ORDER BY chunks.id"
+    )
+    where_params: list[object] = []
+    for payload in payloads:
+        where_params.extend([payload, max_dist])
+    params = tuple([*payloads, corpus_id, *where_params])
+    with conn.cursor() as cursor:
+        cursor.execute(sql, params)
+        rows = cursor.fetchall()
+    kept: list[tuple[int, float]] = []
+    by_id: dict[int, tuple[int, str, dict | None]] = {}
+    for chunk_id, document_id, body, metadata, dist in rows:
+        if dist is None:
+            continue
+        score = cosine_similarity_from_distance(float(dist))
+        if cosine_meets_threshold(score, threshold):
+            cid = int(chunk_id)
+            kept.append((cid, score))
+            by_id[cid] = (
+                int(document_id),
+                "" if body is None else str(body),
+                _parse_metadata(metadata),
+            )
+    return kept, by_id
+
+
 def load_corpus_vector_256(
     conn, corpus_id: int
 ) -> tuple[list[int], list[int], list[str], list[dict | None], np.ndarray]:
@@ -344,51 +700,59 @@ def load_chunk_vectors_1500(
     *,
     expected_dim: int | None = None,
 ) -> dict[int, np.ndarray]:
-    """Read full-dimension embeddings for the candidate ids that survived stage 1.
+    """Read full-dimension embeddings for the candidate ids that survived earlier stages.
 
     Reads ``chunks.vector_full`` when present and falls back to
     ``chunks.vector_1500`` so both Voyage (e.g. 1024-d/2048-d) and legacy
-    1500-d corpora re-rank cleanly. Only the filtered ids are requested, so
-    stage-2 re-ranking never scans the whole corpus.
+    1500-d corpora re-rank cleanly. Only the filtered ids are requested, in
+    batches of ``SQL_ID_BATCH_SIZE``.
     """
     if not chunk_ids:
         return {}
     mark = _param(conn)
-    placeholders = ", ".join(mark for _ in chunk_ids)
-    sql = (
-        "SELECT chunks.id, COALESCE(chunks.vector_full, VEC_ToText(chunks.vector_1500)) "
-        "FROM chunks "
-        f"WHERE chunks.id IN ({placeholders}) "
-        "AND (chunks.vector_full IS NOT NULL OR chunks.vector_1500 IS NOT NULL) "
-        "ORDER BY chunks.id"
-    )
-    legacy_sql = (
-        "SELECT chunks.id, VEC_ToText(chunks.vector_1500) "
-        "FROM chunks "
-        f"WHERE chunks.id IN ({placeholders}) "
-        "AND chunks.vector_1500 IS NOT NULL "
-        "ORDER BY chunks.id"
-    )
-    params = tuple(int(chunk_id) for chunk_id in chunk_ids)
-    with conn.cursor() as cursor:
-        try:
-            cursor.execute(sql, params)
-        except Exception as exc:
-            if not _is_missing_vector_full_error(exc):
-                raise
-            cursor.execute(legacy_sql, params)
-        rows = cursor.fetchall()
+    ordered_ids = [int(chunk_id) for chunk_id in chunk_ids]
     found: dict[int, np.ndarray] = {}
     resolved_dim = expected_dim
-    for chunk_id, raw in rows:
-        try:
-            parsed = parse_vector(raw, resolved_dim)
-        except FitError as exc:
-            raise RetrieveError(str(exc)) from exc
-        if resolved_dim is None:
-            resolved_dim = int(parsed.shape[0])
-        found[int(chunk_id)] = parsed
-    missing = [int(chunk_id) for chunk_id in chunk_ids if int(chunk_id) not in found]
+    use_legacy = False
+    with conn.cursor() as cursor:
+        for start in range(0, len(ordered_ids), SQL_ID_BATCH_SIZE):
+            batch = ordered_ids[start : start + SQL_ID_BATCH_SIZE]
+            placeholders = ", ".join(mark for _ in batch)
+            sql = (
+                "SELECT chunks.id, COALESCE(chunks.vector_full, VEC_ToText(chunks.vector_1500)) "
+                "FROM chunks "
+                f"WHERE chunks.id IN ({placeholders}) "
+                "AND (chunks.vector_full IS NOT NULL OR chunks.vector_1500 IS NOT NULL) "
+                "ORDER BY chunks.id"
+            )
+            legacy_sql = (
+                "SELECT chunks.id, VEC_ToText(chunks.vector_1500) "
+                "FROM chunks "
+                f"WHERE chunks.id IN ({placeholders}) "
+                "AND chunks.vector_1500 IS NOT NULL "
+                "ORDER BY chunks.id"
+            )
+            params = tuple(batch)
+            if use_legacy:
+                cursor.execute(legacy_sql, params)
+            else:
+                try:
+                    cursor.execute(sql, params)
+                except Exception as exc:
+                    if not _is_missing_vector_full_error(exc):
+                        raise
+                    use_legacy = True
+                    cursor.execute(legacy_sql, params)
+            rows = cursor.fetchall()
+            for chunk_id, raw in rows:
+                try:
+                    parsed = parse_vector(raw, resolved_dim)
+                except FitError as exc:
+                    raise RetrieveError(str(exc)) from exc
+                if resolved_dim is None:
+                    resolved_dim = int(parsed.shape[0])
+                found[int(chunk_id)] = parsed
+    missing = [cid for cid in ordered_ids if cid not in found]
     if missing:
         raise RetrieveError(
             "candidate chunks are missing full embeddings: "
@@ -448,18 +812,86 @@ def embed_and_project_question(
     return projected
 
 
+def project_question_to_32(
+    question_chunks: Sequence[QuestionChunk],
+    stepdown_encoder_file: Path,
+) -> list[QuestionChunk]:
+    """Project question 256-d vectors through ``{corpus_id}.32.npz`` to 32-d.
+
+    Reuses ``project_vectors`` -> ``Autoencoder.load_encoder``, preserving the
+    stepdown encoder's saved ``normalize_input`` and ``bottleneck_relu`` settings.
+    """
+    if not question_chunks:
+        raise RetrieveError("question produced no chunks")
+    stepdown_encoder_file = Path(stepdown_encoder_file)
+    if not stepdown_encoder_file.is_file():
+        raise RetrieveError(f"no stepdown encoder at {stepdown_encoder_file}")
+    try:
+        in_dim = encoder_input_dim(stepdown_encoder_file)
+        out_dim = encoder_output_dim(stepdown_encoder_file)
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        raise RetrieveError(str(exc)) from exc
+    if in_dim != MANIFOLD_DIM or out_dim != COARSE_DIM:
+        raise RetrieveError(
+            f"stepdown encoder {stepdown_encoder_file} has shape {in_dim}->{out_dim}; "
+            f"expected {MANIFOLD_DIM}->{COARSE_DIM}"
+        )
+    matrix_256 = np.vstack([chunk.vector_256 for chunk in question_chunks])
+    try:
+        matrix_32 = project_vectors(stepdown_encoder_file, matrix_256)
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        raise RetrieveError(str(exc)) from exc
+    if matrix_32.shape != (len(question_chunks), COARSE_DIM):
+        raise RetrieveError(f"stepdown encoder projection is not {COARSE_DIM}-dimensional")
+    return [
+        QuestionChunk(
+            body=chunk.body,
+            offset=chunk.offset,
+            end_char=chunk.end_char,
+            index=chunk.index,
+            vector_1500=chunk.vector_1500,
+            vector_256=chunk.vector_256,
+            vector_32=np.array(vector_32, copy=True),
+        )
+        for chunk, vector_32 in zip(question_chunks, matrix_32)
+    ]
+
+
+def filter_coarse_candidates(
+    question_chunks: Sequence[QuestionChunk],
+    chunk_ids: Sequence[int],
+    corpus_vectors_32: np.ndarray,
+    threshold: float = COARSE_COSINE_MIN,
+) -> list[tuple[int, float]]:
+    """Keep corpus chunks whose 32-d cosine to the question is ``>= threshold``."""
+    if corpus_vectors_32.ndim != 2 or corpus_vectors_32.shape[1] != COARSE_DIM:
+        raise RetrieveError(f"corpus coarse vectors must have shape (N, {COARSE_DIM})")
+    if len(chunk_ids) != corpus_vectors_32.shape[0]:
+        raise RetrieveError("chunk id count does not match 32-d vector count")
+    vectors = [chunk.vector_32 for chunk in question_chunks if chunk.vector_32 is not None]
+    if len(vectors) != len(question_chunks) or not vectors:
+        raise RetrieveError("question chunks are missing 32-d projected vectors")
+    question_32 = np.vstack(vectors)
+    kept: list[tuple[int, float]] = []
+    for chunk_id, vector in zip(chunk_ids, corpus_vectors_32):
+        score = max_cosine_against_questions(vector, question_32)
+        if cosine_meets_threshold(score, threshold):
+            kept.append((int(chunk_id), score))
+    return kept
+
+
 def filter_manifold_candidates(
     question_chunks: Sequence[QuestionChunk],
     chunk_ids: Sequence[int],
     corpus_vectors_256: np.ndarray,
     threshold: float = MANIFOLD_COSINE_MIN,
 ) -> list[tuple[int, float]]:
-    """Keep corpus chunks whose 256-d cosine to the question is > ``threshold``.
+    """Keep corpus chunks whose 256-d cosine to the question is ``>= threshold``.
 
-    Comparison is cosine similarity on the 256-d manifold. The threshold is
-    strict: a score of exactly 0.45 is discarded. When the question has
-    several chunks, the corpus chunk's score is the best cosine against any
-    of those question chunks.
+    Comparison is cosine similarity on the 256-d manifold (inclusive boundary,
+    matching MariaDB ``VEC_DISTANCE_COSINE <= 1 - threshold``). When the
+    question has several chunks, the corpus chunk's score is the best cosine
+    against any of those question chunks.
     """
     if corpus_vectors_256.ndim != 2 or corpus_vectors_256.shape[1] != MANIFOLD_DIM:
         raise RetrieveError(f"corpus manifold vectors must have shape (N, {MANIFOLD_DIM})")
@@ -469,9 +901,90 @@ def filter_manifold_candidates(
     kept: list[tuple[int, float]] = []
     for chunk_id, vector in zip(chunk_ids, corpus_vectors_256):
         score = max_cosine_against_questions(vector, question_256)
-        if score > threshold:
+        if cosine_meets_threshold(score, threshold):
             kept.append((int(chunk_id), score))
     return kept
+
+
+def _rank_candidates_full(
+    conn,
+    *,
+    corpus_id: int,
+    question: str,
+    question_chunks: Sequence[QuestionChunk],
+    corpus_chunk_count: int,
+    candidates_256: Sequence[tuple[int, float]],
+    by_id: dict[int, tuple[int, str, dict | None]],
+    retrieval_path: str,
+    manifold_threshold: float,
+    coarse_candidate_count: int | None = None,
+    coarse_threshold: float | None = None,
+    similarity_32_by_id: dict[int, float] | None = None,
+    fallback_reason: str | None = None,
+) -> RetrieveResult:
+    """Score surviving 256-d candidates on their full vectors and apply dropoff."""
+    if not candidates_256:
+        return RetrieveResult(
+            corpus_id=corpus_id,
+            question=question,
+            question_chunks=tuple(question_chunks),
+            corpus_chunk_count=corpus_chunk_count,
+            candidate_count=0,
+            keep_count=0,
+            hits=(),
+            retrieval_path=retrieval_path,
+            coarse_candidate_count=coarse_candidate_count,
+            coarse_threshold=coarse_threshold,
+            manifold_threshold=manifold_threshold,
+            fallback_reason=fallback_reason,
+        )
+
+    candidate_ids = [chunk_id for chunk_id, _score in candidates_256]
+    question_dim = int(question_chunks[0].vector_1500.shape[0])
+    vectors_1500 = load_chunk_vectors_1500(
+        conn, candidate_ids, expected_dim=question_dim
+    )
+    question_1500 = np.vstack([chunk.vector_1500 for chunk in question_chunks])
+    scored: list[RetrievedChunk] = []
+    similarity_256 = {chunk_id: score for chunk_id, score in candidates_256}
+    for chunk_id in candidate_ids:
+        document_id, body, metadata = by_id[chunk_id]
+        score_1500 = max_cosine_against_questions(
+            vectors_1500[chunk_id], question_1500
+        )
+        scored.append(
+            RetrievedChunk(
+                chunk_id=chunk_id,
+                document_id=document_id,
+                body=body,
+                metadata=metadata,
+                similarity_256=similarity_256[chunk_id],
+                similarity_1500=score_1500,
+                similarity_32=(
+                    similarity_32_by_id.get(chunk_id)
+                    if similarity_32_by_id is not None
+                    else None
+                ),
+            )
+        )
+    # Highest full-vector cosine first. Chunk id breaks ties so order is stable.
+    scored.sort(key=lambda hit: (-hit.similarity_1500, hit.chunk_id))
+    keep = keep_count_from_dropoff([hit.similarity_1500 for hit in scored])
+    hits = tuple(scored[:keep])
+    return RetrieveResult(
+        corpus_id=corpus_id,
+        question=question,
+        question_chunks=tuple(question_chunks),
+        corpus_chunk_count=corpus_chunk_count,
+        candidate_count=len(candidates_256),
+        keep_count=keep,
+        hits=hits,
+        retrieval_path=retrieval_path,
+        coarse_candidate_count=coarse_candidate_count,
+        coarse_threshold=coarse_threshold,
+        manifold_threshold=manifold_threshold,
+        fallback_reason=fallback_reason,
+    )
 
 
 def retrieve(
@@ -483,19 +996,52 @@ def retrieve(
     max_tokens: int = DEFAULT_MAX_TOKENS,
     overlap_tokens: int | None = None,
     overlap_ratio: float = DEFAULT_OVERLAP_RATIO,
-    manifold_threshold: float = MANIFOLD_COSINE_MIN,
+    manifold_threshold: float | None = None,
+    tiered_chunk_threshold: int | None = None,
+    coarse_threshold: float | None = None,
+    tiered_manifold_threshold: float | None = None,
     embed_fn=None,
     encoder_file: Path | None = None,
+    stepdown_encoder_file: Path | None = None,
 ) -> RetrieveResult:
     """Retrieve ranked passages for ``question`` from corpus ``corpus_id``.
 
-    The five steps in the module docstring run in order. Database access is
-    read-only. The collection encoder is loaded from
-    ``services/python/var/encoders/{corpus_id}.npz`` unless ``encoder_root``
-    or ``CORPUSFIT_ENCODER_DIR`` overrides that directory.
+    Uses a tiered cosine cascade based on the corpus's fitted chunk count:
+
+    - ``chunk_count > tiered_chunk_threshold`` (default 10,000):
+      32-d (cosine >= 0.25) -> 256-d (cosine >= 0.75) -> full-vector ranking.
+      Falls back gracefully to 256-d (cosine >= 0.45) -> full-vector ranking
+      with a warning if ``{corpus_id}.32.npz`` or ``chunks.vector_32`` is missing.
+    - ``chunk_count <= tiered_chunk_threshold`` (default 10,000):
+      skips 32-d; 256-d (cosine >= 0.45) -> full-vector ranking.
+
+    Database access is read-only. Collection encoders are loaded from
+    ``services/python/var/encoders/{corpus_id}.npz`` (and ``{corpus_id}.32.npz``)
+    unless ``encoder_root`` or ``CORPUSFIT_ENCODER_DIR`` overrides that directory.
     """
     if not isinstance(corpus_id, int) or isinstance(corpus_id, bool) or corpus_id < 1:
         raise RetrieveError("corpus_id must be a positive integer")
+
+    resolved_manifold_threshold = (
+        float(manifold_threshold)
+        if manifold_threshold is not None
+        else default_manifold_cosine_min()
+    )
+    resolved_tiered_chunk_threshold = (
+        int(tiered_chunk_threshold)
+        if tiered_chunk_threshold is not None
+        else default_tiered_chunk_threshold()
+    )
+    resolved_coarse_threshold = (
+        float(coarse_threshold)
+        if coarse_threshold is not None
+        else default_coarse_cosine_min()
+    )
+    resolved_tiered_manifold_threshold = (
+        float(tiered_manifold_threshold)
+        if tiered_manifold_threshold is not None
+        else default_tiered_manifold_cosine_min()
+    )
 
     cleaned = normalize_question(question)
     markdown_chunks = chunk_question(
@@ -508,6 +1054,11 @@ def retrieve(
     resolved_encoder = (
         Path(encoder_file) if encoder_file is not None else encoder_path(root, str(corpus_id))
     )
+    resolved_stepdown_encoder = (
+        Path(stepdown_encoder_file)
+        if stepdown_encoder_file is not None
+        else stepdown_encoder_path(root, str(corpus_id), COARSE_DIM)
+    )
     question_chunks = embed_and_project_question(
         markdown_chunks, resolved_encoder, embed_fn=embed_fn
     )
@@ -515,6 +1066,123 @@ def retrieve(
     owns_connection = connection is None
     conn = connection or connect()
     try:
+        total_256, total_32, has_vector_32_col = count_corpus_chunks(conn, corpus_id)
+        if total_256 == 0:
+            raise RetrieveError(
+                f"corpus {corpus_id} has no chunks with vector_256; "
+                "train the collection encoder before retrieval"
+            )
+
+        if total_256 > resolved_tiered_chunk_threshold:
+            fallback_reason: str | None = None
+            if not resolved_stepdown_encoder.is_file():
+                fallback_reason = (
+                    f"corpus {corpus_id} has {total_256} chunks "
+                    f"(> {resolved_tiered_chunk_threshold}) but stepdown encoder "
+                    f"{resolved_stepdown_encoder.name} was not found; falling back to "
+                    f"256-d retrieval (>= {resolved_manifold_threshold:.2f})"
+                )
+            elif not has_vector_32_col:
+                fallback_reason = (
+                    f"corpus {corpus_id} has {total_256} chunks "
+                    f"(> {resolved_tiered_chunk_threshold}) but chunks.vector_32 column is "
+                    f"absent; falling back to 256-d retrieval (>= {resolved_manifold_threshold:.2f})"
+                )
+            elif total_32 == 0:
+                fallback_reason = (
+                    f"corpus {corpus_id} has {total_256} chunks "
+                    f"(> {resolved_tiered_chunk_threshold}) but no chunks have populated "
+                    f"vector_32; falling back to 256-d retrieval (>= {resolved_manifold_threshold:.2f})"
+                )
+            elif total_32 < total_256:
+                fallback_reason = (
+                    f"corpus {corpus_id} has {total_256} chunks "
+                    f"(> {resolved_tiered_chunk_threshold}) but only {total_32} have "
+                    f"populated vector_32; falling back to 256-d retrieval "
+                    f"(>= {resolved_manifold_threshold:.2f})"
+                )
+
+            if fallback_reason is None:
+                try:
+                    question_chunks_32 = project_question_to_32(
+                        question_chunks, resolved_stepdown_encoder
+                    )
+                except RetrieveError as exc:
+                    fallback_reason = (
+                        f"corpus {corpus_id} has {total_256} chunks "
+                        f"(> {resolved_tiered_chunk_threshold}) but stepdown encoder "
+                        f"{resolved_stepdown_encoder.name} failed ({exc}); falling back to "
+                        f"256-d retrieval (>= {resolved_manifold_threshold:.2f})"
+                    )
+                else:
+                    coarse_candidates = filter_corpus_vector_32_sql(
+                        conn,
+                        corpus_id,
+                        question_chunks_32,
+                        threshold=resolved_coarse_threshold,
+                    )
+                    coarse_ids = [cid for cid, _score in coarse_candidates]
+                    similarity_32_by_id = {cid: score for cid, score in coarse_candidates}
+                    if not coarse_ids:
+                        return RetrieveResult(
+                            corpus_id=corpus_id,
+                            question=cleaned,
+                            question_chunks=tuple(question_chunks_32),
+                            corpus_chunk_count=total_256,
+                            candidate_count=0,
+                            keep_count=0,
+                            hits=(),
+                            retrieval_path="32d->256d->full",
+                            coarse_candidate_count=0,
+                            coarse_threshold=resolved_coarse_threshold,
+                            manifold_threshold=resolved_tiered_manifold_threshold,
+                            fallback_reason=None,
+                        )
+                    candidates_256, by_id = filter_candidates_vector_256_sql(
+                        conn,
+                        coarse_ids,
+                        question_chunks_32,
+                        threshold=resolved_tiered_manifold_threshold,
+                    )
+                    return _rank_candidates_full(
+                        conn,
+                        corpus_id=corpus_id,
+                        question=cleaned,
+                        question_chunks=question_chunks_32,
+                        corpus_chunk_count=total_256,
+                        candidates_256=candidates_256,
+                        by_id=by_id,
+                        retrieval_path="32d->256d->full",
+                        manifold_threshold=resolved_tiered_manifold_threshold,
+                        coarse_candidate_count=len(coarse_candidates),
+                        coarse_threshold=resolved_coarse_threshold,
+                        similarity_32_by_id=similarity_32_by_id,
+                        fallback_reason=None,
+                    )
+
+            LOGGER.warning("%s", fallback_reason)
+            candidates_256, by_id = filter_corpus_vector_256_sql(
+                conn,
+                corpus_id,
+                question_chunks,
+                threshold=resolved_manifold_threshold,
+            )
+            return _rank_candidates_full(
+                conn,
+                corpus_id=corpus_id,
+                question=cleaned,
+                question_chunks=question_chunks,
+                corpus_chunk_count=total_256,
+                candidates_256=candidates_256,
+                by_id=by_id,
+                retrieval_path="256d->full (fallback)",
+                manifold_threshold=resolved_manifold_threshold,
+                coarse_candidate_count=None,
+                coarse_threshold=None,
+                fallback_reason=fallback_reason,
+            )
+
+        # chunk_count <= tiered_chunk_threshold: skip 32-d, use 256-d (>= 0.45) -> full.
         (
             chunk_ids,
             document_ids,
@@ -528,59 +1196,25 @@ def retrieve(
                 chunk_ids, document_ids, bodies, metadata_rows
             )
         }
-        candidates = filter_manifold_candidates(
+        candidates_256 = filter_manifold_candidates(
             question_chunks,
             chunk_ids,
             corpus_256,
-            threshold=manifold_threshold,
+            threshold=resolved_manifold_threshold,
         )
-        if not candidates:
-            return RetrieveResult(
-                corpus_id=corpus_id,
-                question=cleaned,
-                question_chunks=tuple(question_chunks),
-                corpus_chunk_count=len(chunk_ids),
-                candidate_count=0,
-                keep_count=0,
-                hits=(),
-            )
-
-        candidate_ids = [chunk_id for chunk_id, _score in candidates]
-        question_dim = int(question_chunks[0].vector_1500.shape[0])
-        vectors_1500 = load_chunk_vectors_1500(
-            conn, candidate_ids, expected_dim=question_dim
-        )
-        question_1500 = np.vstack([chunk.vector_1500 for chunk in question_chunks])
-        scored: list[RetrievedChunk] = []
-        similarity_256 = {chunk_id: score for chunk_id, score in candidates}
-        for chunk_id in candidate_ids:
-            document_id, body, metadata = by_id[chunk_id]
-            score_1500 = max_cosine_against_questions(
-                vectors_1500[chunk_id], question_1500
-            )
-            scored.append(
-                RetrievedChunk(
-                    chunk_id=chunk_id,
-                    document_id=document_id,
-                    body=body,
-                    metadata=metadata,
-                    similarity_256=similarity_256[chunk_id],
-                    similarity_1500=score_1500,
-                )
-            )
-        # Highest 1500-d cosine first. Chunk id breaks ties so the order is
-        # stable across runs.
-        scored.sort(key=lambda hit: (-hit.similarity_1500, hit.chunk_id))
-        keep = keep_count_from_dropoff([hit.similarity_1500 for hit in scored])
-        hits = tuple(scored[:keep])
-        return RetrieveResult(
+        return _rank_candidates_full(
+            conn,
             corpus_id=corpus_id,
             question=cleaned,
-            question_chunks=tuple(question_chunks),
+            question_chunks=question_chunks,
             corpus_chunk_count=len(chunk_ids),
-            candidate_count=len(candidates),
-            keep_count=keep,
-            hits=hits,
+            candidates_256=candidates_256,
+            by_id=by_id,
+            retrieval_path="256d->full",
+            manifold_threshold=resolved_manifold_threshold,
+            coarse_candidate_count=None,
+            coarse_threshold=None,
+            fallback_reason=None,
         )
     finally:
         if owns_connection:
@@ -588,24 +1222,45 @@ def retrieve(
 
 
 def result_to_dict(result: RetrieveResult) -> dict:
-    """JSON-serialisable view of a retrieval result for the CLI."""
+    """JSON-serialisable view of a retrieval result for the CLI and HTTP API."""
     embedding_dim = (
         int(result.question_chunks[0].vector_1500.shape[0])
         if result.question_chunks
         else EMBEDDING_DIM
     )
+    retrieval_path = getattr(result, "retrieval_path", "256d->full")
+    if not isinstance(retrieval_path, str):
+        retrieval_path = "256d->full"
+    coarse_candidate_count = getattr(result, "coarse_candidate_count", None)
+    if not isinstance(coarse_candidate_count, int) or isinstance(coarse_candidate_count, bool):
+        coarse_candidate_count = None
+    coarse_threshold = getattr(result, "coarse_threshold", None)
+    if not isinstance(coarse_threshold, (int, float)) or isinstance(coarse_threshold, bool):
+        coarse_threshold = None
+    manifold_threshold = getattr(result, "manifold_threshold", MANIFOLD_COSINE_MIN)
+    if not isinstance(manifold_threshold, (int, float)) or isinstance(manifold_threshold, bool):
+        manifold_threshold = MANIFOLD_COSINE_MIN
+    fallback_reason = getattr(result, "fallback_reason", None)
+    if not isinstance(fallback_reason, str):
+        fallback_reason = None
     return {
         "corpus_id": result.corpus_id,
         "question": result.question,
         "embedding_dim": embedding_dim,
         "question_chunk_count": len(result.question_chunks),
         "corpus_chunk_count": result.corpus_chunk_count,
+        "retrieval_path": retrieval_path,
+        "coarse_candidate_count": coarse_candidate_count,
+        "coarse_threshold": coarse_threshold,
+        "manifold_threshold": float(manifold_threshold),
+        "fallback_reason": fallback_reason,
         "candidate_count": result.candidate_count,
         "keep_count": result.keep_count,
         "hits": [
             {
                 "chunk_id": hit.chunk_id,
                 "document_id": hit.document_id,
+                "similarity_32": getattr(hit, "similarity_32", None),
                 "similarity_256": hit.similarity_256,
                 "similarity_1500": hit.similarity_1500,
                 "metadata": hit.metadata,
@@ -620,9 +1275,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m corpusfit.retrieve",
         description=(
-            "Chunk a question, embed it with local Qwen, project it with the "
-            "corpus autoencoder, filter 256-d neighbors above cosine 0.45, "
-            "and re-rank those chunks on their 1500-d vectors."
+            "Tiered cosine retrieval cascade: chunk and embed a question, "
+            "project through the corpus encoder(s), filter via 32-d (>= 0.25) "
+            "-> 256-d (>= 0.75) for >10,000-chunk corpora or 256-d (>= 0.45) "
+            "for <=10,000-chunk corpora, and re-rank on full vectors."
         ),
     )
     parser.add_argument(
@@ -684,18 +1340,32 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.json:
         print(json.dumps(result_to_dict(result), ensure_ascii=False, indent=2))
         return 0
+    if result.fallback_reason:
+        print(f"warning: {result.fallback_reason}", file=sys.stderr)
+    stage_summary = (
+        f"candidates_32={result.coarse_candidate_count} "
+        f"candidates_256={result.candidate_count}"
+        if result.coarse_candidate_count is not None
+        else f"candidates={result.candidate_count}"
+    )
     print(
-        f"corpus_id={result.corpus_id} question_chunks={len(result.question_chunks)} "
+        f"corpus_id={result.corpus_id} path={result.retrieval_path} "
+        f"question_chunks={len(result.question_chunks)} "
         f"corpus_chunks={result.corpus_chunk_count} "
-        f"candidates={result.candidate_count} keep={result.keep_count}"
+        f"{stage_summary} keep={result.keep_count}"
     )
     for rank, hit in enumerate(result.hits, start=1):
         preview = " ".join(hit.body.split())
         if len(preview) > 120:
             preview = preview[:117] + "..."
+        sim32_prefix = (
+            f"sim32={hit.similarity_32:.4f} "
+            if hit.similarity_32 is not None
+            else ""
+        )
         print(
             f"{rank}. chunk_id={hit.chunk_id} "
-            f"sim256={hit.similarity_256:.4f} sim1500={hit.similarity_1500:.4f} "
+            f"{sim32_prefix}sim256={hit.similarity_256:.4f} sim1500={hit.similarity_1500:.4f} "
             f"{preview}"
         )
     return 0

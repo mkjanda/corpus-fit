@@ -31,6 +31,7 @@ from corpusfit.ingest import (
     corpus_document_count,
     corpus_session_id,
     corpus_stored_page_count,
+    ensure_chunks_vector_32,
     ensure_chunks_vector_full,
     ensure_connection,
     ensure_document_page_count,
@@ -379,6 +380,7 @@ def build_collection(
     conn = connect()
     ensure_document_page_count(conn)
     ensure_chunks_vector_full(conn)
+    ensure_chunks_vector_32(conn)
     corpus_id: int | None = None
     chunk_count = 0
     try:
@@ -482,13 +484,22 @@ def build_collection(
             epoch = event.get("epoch")
             epochs = event.get("epochs")
             stage = event.get("stage") or "train"
-            percent = 92 if stage == "project" else 55
-            if isinstance(epoch, int) and isinstance(epochs, int) and epochs:
-                percent = 55 + int(35 * epoch / epochs)
+            if stage == "train_32":
+                percent = 88
+                if isinstance(epoch, int) and isinstance(epochs, int) and epochs:
+                    percent = 88 + int(8 * epoch / epochs)
+            elif stage == "project_32":
+                percent = 98
+            elif stage == "project":
+                percent = 87
+            else:
+                percent = 55
+                if isinstance(epoch, int) and isinstance(epochs, int) and epochs:
+                    percent = 55 + int(30 * epoch / epochs)
             _emit(
                 on_progress,
                 type="progress" if epoch else "log",
-                stage=stage,
+                stage="project" if stage == "project_32" else ("train" if stage == "train_32" else stage),
                 level="info" if epoch else "debug",
                 percent=percent,
                 message=str(event.get("message") or "Training…"),
@@ -503,6 +514,7 @@ def build_collection(
             corpus_id,
             connection=conn,
             on_progress=on_fit,
+            include_vector_32=True,
         )
         fit_ms = int((time.perf_counter() - fit_started) * 1000)
         elapsed_ms = int((time.perf_counter() - started) * 1000)
@@ -579,6 +591,7 @@ def increment_collection(
     try:
         ensure_document_page_count(conn)
         ensure_chunks_vector_full(conn)
+        ensure_chunks_vector_32(conn)
         owner = corpus_session_id(conn, corpus_id)
         if owner != session_id:
             raise IngestError("this collection does not belong to the current session")
@@ -720,13 +733,22 @@ def increment_collection(
             epoch = event.get("epoch")
             epochs = event.get("epochs")
             stage = event.get("stage") or "train"
-            percent = 92 if stage == "project" else 55
-            if isinstance(epoch, int) and isinstance(epochs, int) and epochs:
-                percent = 55 + int(35 * epoch / epochs)
+            if stage == "train_32":
+                percent = 88
+                if isinstance(epoch, int) and isinstance(epochs, int) and epochs:
+                    percent = 88 + int(8 * epoch / epochs)
+            elif stage == "project_32":
+                percent = 98
+            elif stage == "project":
+                percent = 87
+            else:
+                percent = 55
+                if isinstance(epoch, int) and isinstance(epochs, int) and epochs:
+                    percent = 55 + int(30 * epoch / epochs)
             _emit(
                 on_progress,
                 type="progress" if epoch else "log",
-                stage=stage,
+                stage="project" if stage == "project_32" else ("train" if stage == "train_32" else stage),
                 level="info" if epoch else "debug",
                 percent=percent,
                 message=str(event.get("message") or "Training…"),
@@ -741,6 +763,7 @@ def increment_collection(
             corpus_id,
             connection=conn,
             on_progress=on_fit,
+            include_vector_32=True,
         )
         fit_ms = int((time.perf_counter() - fit_started) * 1000)
         elapsed_ms = int((time.perf_counter() - started) * 1000)
@@ -837,15 +860,35 @@ def ask_collection(
     payload.update(rewrite)
     elapsed_ms = int((time.perf_counter() - started) * 1000)
     payload["elapsed_ms"] = elapsed_ms
+    if payload.get("fallback_reason"):
+        _emit(
+            on_progress,
+            type="log",
+            stage="retrieve",
+            level="warn",
+            message=str(payload["fallback_reason"]),
+        )
+    stage_detail = (
+        f"32-d candidates={payload['coarse_candidate_count']} "
+        f"(>= {payload['coarse_threshold']:.2f}) -> "
+        f"256-d candidates={payload['candidate_count']} "
+        f"(>= {payload['manifold_threshold']:.2f})"
+        if payload.get("coarse_candidate_count") is not None
+        else (
+            f"256-d candidates={payload['candidate_count']} "
+            f"(>= {payload['manifold_threshold']:.2f})"
+        )
+    )
     _emit(
         on_progress,
         type="log",
         stage="retrieve",
         level="debug",
         message=(
+            f"path={payload['retrieval_path']} "
             f"Question chunks={payload['question_chunk_count']} "
             f"corpus chunks={payload['corpus_chunk_count']} "
-            f"256-d candidates={payload['candidate_count']} "
+            f"{stage_detail} "
             f"kept={payload['keep_count']} in {elapsed_ms} ms."
         ),
     )

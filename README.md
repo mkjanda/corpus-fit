@@ -176,14 +176,25 @@ python -m corpusfit.ingest path\to\document.md
 
 CLI ingest starts a new corpus for each document. Chunking splits cleaned Markdown into offline token windows with 25% overlap (`--document-type narrative` [default] for 128 tokens / 32 overlap, `--document-type web_page` for 256 tokens / 64 overlap, `--document-type analytical` for 512 tokens / 128 overlap). `chunks.metadata` stores each chunk's `index`, `offset` (`start_char`), `end_char`, and `token_count` relative to the cleaned Markdown. The training page appends later documents to the same `corpus_id`.
 
-Train a collection autoencoder on `chunks.vector_1500`, project the rows onto the 256-d manifold, and write `chunks.vector_256`:
+Train collection autoencoders and populate `chunks.vector_256` and/or the staged `256 → 128 → 64 → 32` stepdown `chunks.vector_32`:
 
 ```
-python -m corpusfit.fit
+# Backfill chunks.vector_32 directly from existing chunks.vector_256 (does not modify vector_256)
+python -m corpusfit.fit --stage 32
+python -m corpusfit.fit --corpus-id 1 --stage 32
+
+# Verify whether saved {corpus_id}.npz matches stored chunks.vector_256 (read-only)
+python -m corpusfit.fit --corpus-id 1 --verify-256
+
+# Recalculate chunks.vector_256 only (default when --stage is omitted)
+python -m corpusfit.fit --stage 256
 python -m corpusfit.fit --corpus-id 1
+
+# Recalculate chunks.vector_256 and then chunks.vector_32
+python -m corpusfit.fit --corpus-id 1 --stage both
 ```
 
-The network is 1500 → 1024 → 512 → 256 and is trained with reconstruction loss. The encoder is saved under `services/python/var/encoders`; the decoder is discarded after training. A training checkpoint is kept beside the encoder so a later incremental run can continue from the same weights. Each corpus is fitted on its own embeddings only. After an incremental train, if the encoder changed, every chunk in that corpus is re-projected to 256-d.
+The 256-d network (`D → ... → 256`, e.g. `1500 → 1024 → 512 → 256` or `1024 → 768 → 512 → 256`) and the staged 32-d stepdown (`256 → 128 → 64 → 32`, with internal L2-normalization of `vector_256` inputs and a signed linear 32-d bottleneck) are trained with reconstruction loss. Encoders and checkpoints are saved under `services/python/var/encoders` (`{corpus_id}.npz` / `{corpus_id}.train.npz` and `{corpus_id}.32.npz` / `{corpus_id}.32.train.npz`). Each corpus is fitted on its own embeddings only. New web builds and incremental trains automatically populate both `vector_256` and `vector_32`.
 
 Retrieve passages for a question against one fitted corpus:
 
@@ -191,7 +202,19 @@ Retrieve passages for a question against one fitted corpus:
 python -m corpusfit.retrieve --corpus-id 1 --question "What is a piston?"
 ```
 
-The question is chunked with the same rules as documents, embedded with local Qwen, and projected with that corpus encoder. Corpus chunks whose 256-d cosine similarity is greater than 0.45 are re-ranked on their 1500-d vectors. The top 5 to 8 hits are kept, and the cutoff is the steepest consecutive similarity drop in that window. The retrieve CLI prints those passages. The web ask path then rewrites the answer from the question and those passages when local Qwen chat is available.
+The question is chunked with the same rules as documents, embedded with the active provider (Voyage AI or local Qwen), and projected through `{corpus_id}.npz` (and `{corpus_id}.32.npz` when the tiered 32-d cascade activates). Live retrieval uses a tiered cosine cascade keyed on the corpus's fitted chunk count (`TIERED_CHUNK_THRESHOLD = 10,000`, overridable via `CORPUSFIT_TIERED_CHUNK_THRESHOLD`):
+
+- **Corpora with `> 10,000` chunks**:
+  1. **32-d stage** (`chunks.vector_32`): filter candidates with cosine similarity `>= 0.25` (MariaDB `VEC_DISTANCE_COSINE <= 0.75`, overridable via `CORPUSFIT_COARSE_COSINE_MIN`).
+  2. **256-d stage** (`chunks.vector_256`): evaluate those survivors and keep candidates with cosine similarity `>= 0.75` (`VEC_DISTANCE_COSINE <= 0.25`, overridable via `CORPUSFIT_TIERED_MANIFOLD_COSINE_MIN`).
+  3. **Full-vector stage** (`chunks.vector_full` or legacy `chunks.vector_1500`): score and rank passing candidates by full-vector cosine similarity, then keep 5 to 8 hits via the steepest consecutive dropoff.
+  - If a `> 10,000`-chunk corpus does not yet have `{corpus_id}.32.npz` or fully populated `chunks.vector_32`, retrieval logs a warning and falls back gracefully to the 256-d (`>= 0.45`) → full-vector path.
+- **Corpora with `<= 10,000` chunks**:
+  1. Skip the 32-d stage.
+  2. **256-d stage** (`chunks.vector_256`): filter candidates with cosine similarity `>= 0.45` (`VEC_DISTANCE_COSINE <= 0.55`, overridable via `CORPUSFIT_MANIFOLD_COSINE_MIN`).
+  3. **Full-vector stage** (`chunks.vector_full` or legacy `chunks.vector_1500`): score and rank passing candidates and apply the 5-to-8 dropoff cutoff.
+
+The retrieve CLI prints those passages and stage counts. The web ask path surfaces the active retrieval path, per-stage candidate counts, and any fallback notice in the Developer Log, and rewrites the answer with local Qwen chat when available.
 
 Score retrieval with synthetic known-item questions built from stored chunks:
 
