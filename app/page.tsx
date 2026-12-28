@@ -1068,7 +1068,7 @@ export default function HomePage() {
           : "0.45";
       const stageSummary =
         typeof retrieval.coarseCandidates === "number"
-          ? `32-d (>= ${(retrieval.coarseThreshold ?? 0.25).toFixed(2)}): ${retrieval.coarseCandidates} -> 256-d (>= ${manifoldMin}): ${retrieval.candidates ?? "?"} of ${retrieval.corpusChunks ?? "?"} corpus chunks`
+          ? `32-d (>= ${(retrieval.coarseThreshold ?? 0.9).toFixed(2)}): ${retrieval.coarseCandidates} -> 256-d (>= ${manifoldMin}): ${retrieval.candidates ?? "?"} of ${retrieval.corpusChunks ?? "?"} corpus chunks`
           : `256-d (>= ${manifoldMin}): ${retrieval.candidates ?? "?"} of ${retrieval.corpusChunks ?? "?"} corpus chunks`;
       append(
         "info",

@@ -14,7 +14,7 @@ cascade for this collection:
      populated ``chunks.vector_32`` are present):
      a. Project the question's 256-d vectors to 32-d via ``{corpus_id}.32.npz``.
      b. **32-d stage** (``chunks.vector_32``): filter candidates with cosine
-        similarity ``>= 0.25`` (MariaDB ``VEC_DISTANCE_COSINE <= 0.75``).
+        similarity ``>= 0.90`` (MariaDB ``VEC_DISTANCE_COSINE <= 0.10``).
      c. **256-d stage** (``chunks.vector_256``): evaluate those passing
         candidates and keep those with cosine similarity ``>= 0.75``
         (MariaDB ``VEC_DISTANCE_COSINE <= 0.25``).
@@ -101,7 +101,7 @@ def embed_texts(texts: Sequence[str]) -> list[list[float]]:
 TIERED_CHUNK_THRESHOLD = 10_000
 
 # 3-stage cascade cosine thresholds (used when corpus chunk_count > 10,000).
-COARSE_COSINE_MIN = 0.25           # 32-d stage: cosine >= 0.25 (VEC_DISTANCE_COSINE <= 0.75)
+COARSE_COSINE_MIN = 0.90           # 32-d stage: cosine >= 0.90 (VEC_DISTANCE_COSINE <= 0.10)
 TIERED_MANIFOLD_COSINE_MIN = 0.75  # 256-d stage: cosine >= 0.75 (VEC_DISTANCE_COSINE <= 0.25)
 
 # 2-stage manifold cosine threshold (used when corpus chunk_count <= 10,000 or fallback).
@@ -1099,7 +1099,7 @@ def retrieve(
     Uses a tiered cosine cascade based on the corpus's fitted chunk count:
 
     - ``chunk_count > tiered_chunk_threshold`` (default 10,000):
-      32-d (cosine >= 0.25) -> 256-d (cosine >= 0.75) -> full-vector ranking.
+      32-d (cosine >= 0.90) -> 256-d (cosine >= 0.75) -> full-vector ranking.
       Falls back gracefully to 256-d (cosine >= 0.45) -> full-vector ranking
       with a warning if ``{corpus_id}.32.npz`` or ``chunks.vector_32`` is missing.
     - ``chunk_count <= tiered_chunk_threshold`` (default 10,000):
@@ -1378,7 +1378,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="python -m corpusfit.retrieve",
         description=(
             "Tiered cosine retrieval cascade: chunk and embed a question, "
-            "project through the corpus encoder(s), filter via 32-d (>= 0.25) "
+            "project through the corpus encoder(s), filter via 32-d (>= 0.90) "
             "-> 256-d (>= 0.75) for >10,000-chunk corpora or 256-d (>= 0.45) "
             "for <=10,000-chunk corpora, and re-rank on full vectors."
         ),

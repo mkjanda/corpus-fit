@@ -32,7 +32,7 @@ export function formatPassageAnswer(
 ): string {
   if (hits.length === 0) {
     if (options?.retrievalPath === "32d->256d->full") {
-      const coarse = (options.coarseThreshold ?? 0.25).toFixed(2);
+      const coarse = (options.coarseThreshold ?? 0.9).toFixed(2);
       const manifold = (options.manifoldThreshold ?? 0.75).toFixed(2);
       return `No passages in this collection passed the tiered retrieval cascade (32-d cosine >= ${coarse}, 256-d cosine >= ${manifold}).`;
     }

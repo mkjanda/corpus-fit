@@ -60,14 +60,14 @@ class BritannicaQueryAndAuthTests(unittest.TestCase):
                     document_id=1,
                     body="A barometer measures atmospheric pressure.",
                     metadata={"title": "Barometer"},
-                    similarity_32=0.61,
+                    similarity_32=0.93,
                     similarity_256=0.84,
                     similarity_1500=0.91,
                 ),
             ),
             retrieval_path="32d->256d->full",
             coarse_candidate_count=40,
-            coarse_threshold=0.25,
+            coarse_threshold=0.90,
             manifold_threshold=0.75,
         )
         events: list[dict] = []
