@@ -4,6 +4,10 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Higher 32-d retrieval threshold
+
+- Raised the default `COARSE_COSINE_MIN` in `services/python/corpusfit/retrieve.py` from `0.25` to `0.90` (MariaDB `VEC_DISTANCE_COSINE <= 0.10`). `TIERED_MANIFOLD_COSINE_MIN` remains `0.75`. On 32 Britannica questions, this setting cut average retrieval time from 4.01 s to 3.36 s and returned the same passages as the previous default. The fallback 32-d threshold shown in `lib/ask-answer.ts` and `app/page.tsx` now matches.
+
 ### Batched full-vector retrieval scoring
 
 - `_rank_candidates_full` (`services/python/corpusfit/retrieve.py`) now scores every candidate with one batched float64 matrix multiply (`batched_max_cosine_against_questions`) on the CPU, replacing one cosine computation per candidate. Each candidate keeps its best cosine against any question chunk, and the leading candidates are rescored with the scalar cosine so ranking, ties, and dropoff match the per-candidate result. The 32-d and 256-d filters and their thresholds are unchanged.

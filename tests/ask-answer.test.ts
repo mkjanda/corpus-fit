@@ -65,28 +65,36 @@ describe("ask answer formatting", () => {
   });
 
   it("includes 32-d score and tiered empty-cascade message when tiered retrieval ran", () => {
-    const tieredHits = [{ ...hits[0]!, similarity_32: 0.612 }];
+    const tieredHits = [{ ...hits[0]!, similarity_32: 0.912 }];
     const answer = formatAskAnswer({
       question: "What is a piston?",
       hits: tieredHits,
       stub: false,
       embeddingDim: 1024,
       retrievalPath: "32d->256d->full",
-      coarseThreshold: 0.25,
+      coarseThreshold: 0.9,
       manifoldThreshold: 0.75,
       rewrittenAnswer: null,
       rewriteFallback: "local Ollama is not reachable",
     });
-    assert.match(answer, /\[1024-d 0\.912 · 256-d 0\.801 · 32-d 0\.612\]/);
+    assert.match(answer, /\[1024-d 0\.912 · 256-d 0\.801 · 32-d 0\.912\]/);
 
     const empty = formatAskAnswer({
       question: "What is a piston?",
       hits: [],
       stub: false,
       retrievalPath: "32d->256d->full",
-      coarseThreshold: 0.25,
+      coarseThreshold: 0.9,
       manifoldThreshold: 0.75,
     });
-    assert.match(empty, /32-d cosine >= 0\.25, 256-d cosine >= 0\.75/);
+    assert.match(empty, /32-d cosine >= 0\.90, 256-d cosine >= 0\.75/);
+
+    const emptyWithDefaults = formatAskAnswer({
+      question: "What is a piston?",
+      hits: [],
+      stub: false,
+      retrievalPath: "32d->256d->full",
+    });
+    assert.match(emptyWithDefaults, /32-d cosine >= 0\.90, 256-d cosine >= 0\.75/);
   });
 });

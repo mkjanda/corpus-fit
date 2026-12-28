@@ -284,10 +284,10 @@ class ManifoldFilterTests(unittest.TestCase):
             _unit(MANIFOLD_DIM, 0),
             vector_32=_unit(COARSE_DIM, 0) * 3.7,
         )
-        self.assertEqual(COARSE_COSINE_MIN, 0.25)
-        below = _vec_with_cosine(COARSE_DIM, 0.2499, scale=2.5)
-        boundary = _vec_with_cosine(COARSE_DIM, 0.25, scale=4.2)
-        above = _vec_with_cosine(COARSE_DIM, 0.2501, scale=0.3)
+        self.assertEqual(COARSE_COSINE_MIN, 0.90)
+        below = _vec_with_cosine(COARSE_DIM, 0.8999, scale=2.5)
+        boundary = _vec_with_cosine(COARSE_DIM, 0.90, scale=4.2)
+        above = _vec_with_cosine(COARSE_DIM, 0.9001, scale=0.3)
         negative = -_unit(COARSE_DIM, 0) * 2.0
         kept = filter_coarse_candidates(
             [question],
@@ -299,6 +299,7 @@ class ManifoldFilterTests(unittest.TestCase):
 
     def test_cosine_similarity_from_mariadb_distance(self) -> None:
         self.assertAlmostEqual(cosine_similarity_from_distance(0.0), 1.0)
+        self.assertAlmostEqual(cosine_similarity_from_distance(0.10), 0.90)
         self.assertAlmostEqual(cosine_similarity_from_distance(0.25), 0.75)
         self.assertAlmostEqual(cosine_similarity_from_distance(0.55), 0.45)
         self.assertAlmostEqual(cosine_similarity_from_distance(0.75), 0.25)
@@ -651,15 +652,15 @@ def _save_test_encoders(
 
 class TieredRetrievalCascadeTests(unittest.TestCase):
     def _build_boundary_rows(self, corpus_id: int, *, full_dim: int = EMBEDDING_DIM, use_vector_full: bool = False) -> list[dict]:
-        """Build synthetic rows exercising exact 0.25, 0.45, and 0.75 cosine boundaries."""
+        """Build synthetic rows exercising exact 0.90, 0.45, and 0.75 cosine boundaries."""
         specs = [
             # (id, cos32, cos256, cos_full, scale32, scale256)
-            (1, 0.2499, 0.99, 0.99, 2.0, 3.0),   # Fails 32-d (< 0.25) on >10k; passes 256-d on <=10k
-            (2, 0.2500, 0.7499, 0.98, 4.5, 1.5), # Passes 32-d (== 0.25), fails 256-d (< 0.75) on >10k; passes <=10k
-            (3, 0.2500, 0.7500, 0.85, 3.2, 2.2), # Exact 0.25 & 0.75 boundary -> PASSES >10k!
-            (4, 0.2501, 0.7501, 0.95, 0.7, 5.1), # Just above both boundaries, highest full score -> rank #1 on >10k!
+            (1, 0.8999, 0.99, 0.99, 2.0, 3.0),   # Fails 32-d (< 0.90) on >10k; passes 256-d on <=10k
+            (2, 0.9000, 0.7499, 0.98, 4.5, 1.5), # Passes 32-d (== 0.90), fails 256-d (< 0.75) on >10k; passes <=10k
+            (3, 0.9000, 0.7500, 0.85, 3.2, 2.2), # Exact 0.90 & 0.75 boundary -> PASSES >10k!
+            (4, 0.9001, 0.7501, 0.95, 0.7, 5.1), # Just above both boundaries, highest full score -> rank #1 on >10k!
             (5, 0.9200, 0.9100, 0.90, 1.8, 2.7), # Strong match on all stages -> rank #2 on >10k
-            (6, 0.8000, 0.6000, 0.97, 2.1, 1.9), # Passes 32-d & <=10k 256-d (>=0.45), fails >10k 256-d (<0.75)
+            (6, 0.9500, 0.6000, 0.97, 2.1, 1.9), # Passes 32-d & <=10k 256-d (>=0.45), fails >10k 256-d (<0.75)
             (7, 0.1000, 0.4500, 0.82, 1.0, 4.0), # Exact 0.45 boundary -> passes <=10k, fails >10k
             (8, 0.1000, 0.4499, 0.99, 1.0, 4.0), # Just below 0.45 -> fails both paths
         ]
@@ -682,7 +683,7 @@ class TieredRetrievalCascadeTests(unittest.TestCase):
 
     def test_default_constants_match_tiered_specification(self) -> None:
         self.assertEqual(TIERED_CHUNK_THRESHOLD, 10_000)
-        self.assertEqual(COARSE_COSINE_MIN, 0.25)
+        self.assertEqual(COARSE_COSINE_MIN, 0.90)
         self.assertEqual(TIERED_MANIFOLD_COSINE_MIN, 0.75)
         self.assertEqual(MANIFOLD_COSINE_MIN, 0.45)
 
@@ -716,9 +717,9 @@ class TieredRetrievalCascadeTests(unittest.TestCase):
 
         self.assertEqual(result.retrieval_path, "32d->256d->full")
         self.assertEqual(result.corpus_chunk_count, 10_001)
-        self.assertEqual(result.coarse_threshold, 0.25)
+        self.assertEqual(result.coarse_threshold, 0.90)
         self.assertEqual(result.manifold_threshold, 0.75)
-        # 32-d >= 0.25 passes chunks {2, 3, 4, 5, 6} (rejects 1 at 0.2499, 7, 8).
+        # 32-d >= 0.90 passes chunks {2, 3, 4, 5, 6} (rejects 1 at 0.8999, 7, 8).
         self.assertEqual(result.coarse_candidate_count, 5)
         # 256-d >= 0.75 on those 5 passes {3, 4, 5} (rejects 2 at 0.7499 and 6 at 0.60).
         self.assertEqual(result.candidate_count, 3)
@@ -726,7 +727,7 @@ class TieredRetrievalCascadeTests(unittest.TestCase):
         # Full-vector ranking: 4 (0.95) > 5 (0.90) > 3 (0.85).
         self.assertEqual([h.chunk_id for h in result.hits], [4, 5, 3])
         self.assertIsNone(result.fallback_reason)
-        self.assertAlmostEqual(result.hits[2].similarity_32, 0.25, places=4)
+        self.assertAlmostEqual(result.hits[2].similarity_32, 0.90, places=4)
         self.assertAlmostEqual(result.hits[2].similarity_256, 0.75, places=4)
         # Verify SQL stages ran in order: COUNT -> vector_32 VEC_DISTANCE_COSINE -> vector_256 IN (...) -> full.
         sqls = [sql for sql, _params in conn.executed_sql]
@@ -742,10 +743,10 @@ class TieredRetrievalCascadeTests(unittest.TestCase):
         payload = result_to_dict(result)
         self.assertEqual(payload["retrieval_path"], "32d->256d->full")
         self.assertEqual(payload["coarse_candidate_count"], 5)
-        self.assertEqual(payload["coarse_threshold"], 0.25)
+        self.assertEqual(payload["coarse_threshold"], 0.90)
         self.assertEqual(payload["manifold_threshold"], 0.75)
         self.assertIsNone(payload["fallback_reason"])
-        self.assertAlmostEqual(payload["hits"][0]["similarity_32"], 0.2501, places=4)
+        self.assertAlmostEqual(payload["hits"][0]["similarity_32"], 0.9001, places=4)
 
     def test_at_exact_10000_chunks_skips_32d_and_uses_256d_045(self) -> None:
         rows = self._build_boundary_rows(corpus_id=43)
