@@ -3,11 +3,14 @@ import {
   BRITANNICA_CORPUS_ID,
   BRITANNICA_CORPUS_LABEL,
 } from "@/lib/corpus-sources";
-import { listCorporaForSession } from "@/lib/db";
+import { listCorporaForSession, pruneExpiredSessionCorpora } from "@/lib/db";
 import { readSessionId } from "@/lib/session";
 
 export async function GET() {
   const sessionId = await readSessionId();
+  if (sessionId) {
+    await pruneExpiredSessionCorpora().catch(() => []);
+  }
   const userCollections = sessionId
     ? await listCorporaForSession(sessionId).catch(() => [])
     : [];

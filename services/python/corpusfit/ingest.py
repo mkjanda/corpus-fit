@@ -13,6 +13,7 @@ from collections.abc import Iterable
 from itertools import islice
 import json
 import logging
+import os
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,6 +54,9 @@ from corpusfit.voyage_embed import embed_texts as voyage_embed_texts
 logger = logging.getLogger(__name__)
 
 _SERVICE_ROOT = Path(__file__).resolve().parents[1]
+_DEFAULT_ENCODER_DIR = _SERVICE_ROOT / "var" / "encoders"
+SESSION_CORPUS_TTL_DAYS = 14
+SESSION_CORPUS_MAX_AGE_HOURS = 24.0 * SESSION_CORPUS_TTL_DAYS
 _MARKDOWN_SUFFIXES = {".md", ".markdown", ".txt", ".text", ".tab"}
 _TEXT_CONVERT_SUFFIXES = {".txt", ".text", ".tab"}
 _CONVERT_SUFFIXES = {".docx", ".pdf", ".txt", ".text", ".md", ".tab"}
@@ -682,7 +686,65 @@ def _cleanup_empty_document(
         _safe_rollback(conn)
 
 
-def delete_session_corpus(conn, corpus_id: int, *, session_id: str) -> bool:
+def encoder_root() -> Path:
+    """Return the directory that stores collection encoder ``.npz`` files."""
+    raw = os.environ.get("CORPUSFIT_ENCODER_DIR", "").strip()
+    if raw:
+        return Path(raw)
+    return _DEFAULT_ENCODER_DIR
+
+
+def delete_encoder_artifacts(corpus_id: int, encoder_dir: Path | None = None) -> None:
+    """Remove saved encoder files for a user corpus. Corpus #1 is never touched."""
+    if is_protected_corpus_id(corpus_id):
+        return
+    root = Path(encoder_dir) if encoder_dir is not None else encoder_root()
+    stem = str(int(corpus_id))
+    for name in (f"{stem}.npz", f"{stem}.train.npz", f"{stem}.32.npz", f"{stem}.32.train.npz"):
+        path = root / name
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            logger.warning("could not delete encoder artifact %s", path)
+
+
+def touch_corpus_last_access(
+    conn,
+    corpus_id: int,
+    *,
+    session_id: str | None = None,
+) -> bool:
+    """Refresh ``corpus.last_access`` for a user corpus. Corpus #1 is never updated."""
+    if is_protected_corpus_id(corpus_id):
+        return False
+    mark = _param(conn)
+    with conn.cursor() as cursor:
+        if session_id:
+            cursor.execute(
+                f"UPDATE corpus SET last_access = NOW() WHERE id = {mark} "
+                f"AND session_id = {mark} AND id != {BRITANNICA_CORPUS_ID}",
+                (corpus_id, session_id),
+            )
+        else:
+            cursor.execute(
+                f"UPDATE corpus SET last_access = NOW() WHERE id = {mark} "
+                f"AND id != {BRITANNICA_CORPUS_ID}",
+                (corpus_id,),
+            )
+        updated = int(getattr(cursor, "rowcount", 0) or 0)
+    conn.commit()
+    return updated > 0
+
+
+def delete_session_corpus(
+    conn,
+    corpus_id: int,
+    *,
+    session_id: str,
+    encoder_dir: Path | None = None,
+) -> bool:
     """Delete one user-owned session corpus while unconditionally protecting corpus #1."""
     assert_mutable_corpus_id(corpus_id, action="deleted")
     if not session_id:
@@ -696,27 +758,135 @@ def delete_session_corpus(conn, corpus_id: int, *, session_id: str) -> bool:
         )
         deleted = int(getattr(cursor, "rowcount", 0) or 0)
     conn.commit()
+    if deleted:
+        delete_encoder_artifacts(corpus_id, encoder_dir=encoder_dir)
     return deleted > 0
 
 
-def prune_expired_session_corpora(conn, *, max_age_hours: float = 24.0 * 7) -> int:
-    """Delete expired user session corpora without ever touching protected or preset corpora."""
+def prune_expired_session_corpora(
+    conn,
+    *,
+    max_age_hours: float = SESSION_CORPUS_MAX_AGE_HOURS,
+    encoder_dir: Path | None = None,
+) -> int:
+    """Delete non-Britannica corpora whose last_access is more than two weeks old.
+
+    Expiry uses ``corpus.last_access``, not creation time. Rows with a NULL
+    ``last_access`` are kept. Corpus #1 is never deleted.
+    """
     if not isinstance(max_age_hours, (int, float)) or isinstance(max_age_hours, bool) or max_age_hours <= 0:
         raise ValueError("max_age_hours must be positive")
     max_age_seconds = max(1, int(round(float(max_age_hours) * 3600)))
     mark = _param(conn)
     with conn.cursor() as cursor:
         cursor.execute(
-            "DELETE FROM corpus "
-            "WHERE session_id IS NOT NULL "
-            "AND session_id != '' "
-            f"AND id != {BRITANNICA_CORPUS_ID} "
+            "SELECT id FROM corpus "
+            f"WHERE id != {BRITANNICA_CORPUS_ID} "
+            "AND last_access IS NOT NULL "
             f"AND last_access < DATE_SUB(NOW(), INTERVAL {mark} SECOND)",
             (max_age_seconds,),
         )
+        expired_ids = [
+            int(row[0])
+            for row in cursor.fetchall()
+            if row and row[0] is not None and not is_protected_corpus_id(int(row[0]))
+        ]
+        if not expired_ids:
+            conn.commit()
+            return 0
+        placeholders = ", ".join(mark for _ in expired_ids)
+        cursor.execute(
+            f"DELETE FROM corpus WHERE id IN ({placeholders}) "
+            f"AND id != {BRITANNICA_CORPUS_ID}",
+            tuple(expired_ids),
+        )
         pruned = int(getattr(cursor, "rowcount", 0) or 0)
     conn.commit()
+    for corpus_id in expired_ids:
+        delete_encoder_artifacts(corpus_id, encoder_dir=encoder_dir)
     return pruned
+
+
+def _corpus_is_trained(conn, corpus_id: int, encoder_dir: Path | None = None) -> bool:
+    root = Path(encoder_dir) if encoder_dir is not None else encoder_root()
+    if (root / f"{int(corpus_id)}.npz").is_file():
+        return True
+    mark = _param(conn)
+    with conn.cursor() as cursor:
+        cursor.execute(
+            "SELECT COUNT(*) FROM chunks "
+            "INNER JOIN documents ON documents.id = chunks.document_id "
+            f"WHERE documents.corpus_id = {mark} AND chunks.vector_256 IS NOT NULL",
+            (corpus_id,),
+        )
+        row = cursor.fetchone()
+    return int(row[0] if row else 0) > 0
+
+
+def load_session_corpus(
+    conn,
+    session_id: str,
+    *,
+    encoder_dir: Path | None = None,
+    touch: bool = True,
+) -> dict | None:
+    """Load the latest non-expired corpus owned by ``session_id``.
+
+    Prunes idle corpora first. Never returns or mutates corpus #1, never
+    creates a new corpus, and never loads another session's collection.
+    """
+    if not session_id:
+        return None
+    prune_expired_session_corpora(conn, encoder_dir=encoder_dir)
+    mark = _param(conn)
+    with conn.cursor() as cursor:
+        cursor.execute(
+            "SELECT id, session_id, last_access FROM corpus "
+            f"WHERE session_id = {mark} AND id != {BRITANNICA_CORPUS_ID} "
+            "ORDER BY last_access DESC, id DESC",
+            (session_id,),
+        )
+        row = cursor.fetchone()
+    if not row:
+        return None
+    corpus_id = int(row[0])
+    owner = None if row[1] is None else str(row[1])
+    if owner != session_id or is_protected_corpus_id(corpus_id):
+        return None
+
+    ensure_document_page_count(conn)
+    with conn.cursor() as cursor:
+        cursor.execute(
+            "SELECT id, filename, page_count FROM documents "
+            f"WHERE corpus_id = {mark} ORDER BY id ASC",
+            (corpus_id,),
+        )
+        document_rows = cursor.fetchall()
+    documents = []
+    page_count = 0
+    for document_id, filename, stored_pages in document_rows:
+        pages = int(stored_pages or 0)
+        documents.append(
+            {
+                "id": int(document_id),
+                "filename": str(filename),
+                "page_count": pages,
+            }
+        )
+        page_count += max(0, pages)
+
+    trained = _corpus_is_trained(conn, corpus_id, encoder_dir=encoder_dir)
+    if touch:
+        touch_corpus_last_access(conn, corpus_id, session_id=session_id)
+    return {
+        "corpus_id": corpus_id,
+        "documents": documents,
+        "page_count": page_count,
+        "document_count": len(documents),
+        "trained": trained,
+        "ready_to_train": bool(documents) and not trained,
+        "ready_to_ask": trained,
+    }
 
 
 def _insert_document(

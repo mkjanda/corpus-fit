@@ -14,6 +14,8 @@ The intended default collection is the 1911 Encyclopædia Britannica. That encod
 - Two-stage retrieval: 256-dimensional manifold search followed by full-dimension re-ranking (`1024-d` with Voyage `voyage-4-large` by default, or `1500-d` with local Qwen)
 - On-screen developer log with selectable verbosity (`error`, `warn`, `info`, `debug`) and color-coded levels
 - Session identity via a long-lived httpOnly cookie
+- Reloading the training page with that cookie restores the session’s saved collection from MariaDB
+- User collections expire two weeks after last access and are then deleted; The Encyclopedia Britannica (1911) (`corpus_id = 1`) never expires
 - 20 questions per day per session
 - 200 pages of uploaded documents per collection, including documents already trained
 
@@ -74,7 +76,9 @@ The interface includes a developer log that records uploads, webpage crawls (eng
 
 ## Identity and limits
 
-No accounts. A long random token is stored in an httpOnly cookie on first use and identifies the browser session. Collections belong to that session. Search engines are discouraged; the instance is linked only from the author’s résumé, LinkedIn, and GitHub profile.
+No accounts. A long random token is stored in an httpOnly cookie (`corpusfit_session`) on first use and identifies the browser session. Collections belong to that session. A later `GET` that includes the cookie loads that session’s corpus from MariaDB and restores documents, page counts, training readiness, and ask readiness. Reloading the page does not create a new empty corpus. One session cannot load another session’s corpus. Britannica remains the read-only preset query source (`corpus_id = 1`) and is never treated as the user’s session collection.
+
+User collections expire two weeks after `corpus.last_access`, not two weeks after the corpus was created. Asking a question, training, or restoring the collection refreshes `last_access`. A non-Britannica corpus is deleted only when `last_access` is more than 14 days old. Expired corpora and their documents, chunks, and encoder files are deleted. Corpus `#1` never expires and is never deleted, pruned, claimed, overwritten, or reassigned by session cleanup. Search engines are discouraged; the instance is linked only from the author’s résumé, LinkedIn, and GitHub profile.
 
 ## Status
 
@@ -124,7 +128,7 @@ The web app listens on http://localhost:3000.
 npm test
 ```
 
-The unit tests cover the 200-page estimate, the combined collection page cap, Britannica preset routing and unauthorized corpus ID rejection, corpus `#1` read-only protection, supported upload extensions (including `.tab`), the 20-question daily cap, log verbosity filtering, `/api/crawl` validation and proxying, and ask-answer formatting for a successful rewrite and a passage fallback. They do not need MariaDB.
+The unit tests cover the 200-page estimate, the combined collection page cap, Britannica preset routing and unauthorized corpus ID rejection, corpus `#1` read-only protection, session-cookie restore of a saved collection, session isolation, supported upload extensions (including `.tab`), the 20-question daily cap, log verbosity filtering, `/api/crawl` validation and proxying, and ask-answer formatting for a successful rewrite and a passage fallback. Restore-route tests do not need MariaDB. Python expiry tests use MariaDB when it is reachable.
 
 Python tests (from `services/python`):
 
