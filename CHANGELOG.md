@@ -4,6 +4,13 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Session-cookie corpus restore and two-week expiry
+
+- When a browser `GET /api/session` includes the existing `corpusfit_session` cookie, CorpusFit loads that session’s corpus from MariaDB and restores documents, page counts, training readiness, and ask readiness (`lib/session-corpus.ts`, `app/api/session/route.ts`, `app/page.tsx`). Reloading the page reuses the saved collection and does not create a new empty corpus.
+- `GET /collections/session` on the Python service performs the same session-scoped load. Missing or unknown cookies never return another session’s corpus, and corpus `#1` is never restored as a user collection.
+- User corpora expire two weeks after `corpus.last_access`, not two weeks after creation (`SESSION_CORPUS_TTL_DAYS = 14`). Restore, ask, train, and incremental train refresh `last_access` for the owning session. A non-Britannica corpus is deleted only when `last_access` is more than 14 days old. Expired corpora and their documents, chunks, and encoder artifacts are deleted. Corpus `#1` (The Encyclopedia Britannica of 1911) never expires and is never pruned, claimed, overwritten, or reassigned.
+- Existing prune default in `prune_expired_session_corpora` is now 14 days and still excludes `id = 1`. Cleanup also removes `{corpus_id}.npz` encoder files for deleted user corpora.
+
 ### Encyclopedia Britannica (1911) query source, corpus `#1` protection, and 200-page upload limit
 
 - Added a **Source** radio toggle (**My documents** vs **The Encyclopedia Britannica (1911)**, `corpus #1`) in `03 Ask a question` (`app/page.tsx`, `app/globals.css`) so users can immediately query corpus `#1` without uploading or training documents first, with active source badges in the Answer header and explicit source logging in the Developer Log.

@@ -78,7 +78,40 @@ type PendingFile = {
   trained: boolean;
   documentType: DocumentType;
   sourceUrl?: string;
+  restored?: boolean;
 };
+
+type SessionRestoreResponse = {
+  ok?: boolean;
+  hasSession?: boolean;
+  corpus?: {
+    corpusId: number;
+    documents: Array<{ id: number; filename: string; pageCount: number }>;
+    pageCount: number;
+    documentCount: number;
+    trained: boolean;
+    readyToTrain: boolean;
+    readyToAsk: boolean;
+  } | null;
+};
+
+function restoredDocumentToPending(doc: {
+  id: number;
+  filename: string;
+  pageCount: number;
+}): PendingFile {
+  const file = new File([], doc.filename);
+  return {
+    id: `restored-${doc.id}`,
+    file,
+    pages: doc.pageCount,
+    method: "character-estimate",
+    detail: `${doc.pageCount} page${doc.pageCount === 1 ? "" : "s"} restored from the saved collection.`,
+    trained: true,
+    documentType: DEFAULT_DOCUMENT_TYPE,
+    restored: true,
+  };
+}
 
 type Quota = {
   date: string;
@@ -248,6 +281,43 @@ export default function HomePage() {
     append("debug", "session", "Opening CorpusFit and requesting a session cookie.");
     fetch("/api/session", { method: "POST" })
       .then(() => append("debug", "session", "Session cookie is ready."))
+      .then(() => fetch("/api/session"))
+      .then((res) => res.json())
+      .then((data: SessionRestoreResponse) => {
+        const corpus = data.corpus;
+        if (!corpus || !Array.isArray(corpus.documents) || corpus.documents.length === 0) {
+          append("debug", "session", "No saved collection was found for this session.");
+          return;
+        }
+        const restored = corpus.documents.map(restoredDocumentToPending);
+        if (!corpus.trained) {
+          for (const item of restored) {
+            item.trained = false;
+          }
+        }
+        setFiles((prev) => (prev.length === 0 ? restored : prev));
+        if (corpus.trained) {
+          setTrainedCorpusId(corpus.corpusId);
+          setCollectionDirty(false);
+          setProgress(100);
+          setProgressMessage(
+            `Collection ${corpus.corpusId} restored (${corpus.documentCount} document${
+              corpus.documentCount === 1 ? "" : "s"
+            }, ${corpus.pageCount} page${corpus.pageCount === 1 ? "" : "s"}).`,
+          );
+        }
+        append(
+          "info",
+          "session",
+          corpus.readyToAsk
+            ? `Restored collection ${corpus.corpusId} with ${corpus.documentCount} document${
+                corpus.documentCount === 1 ? "" : "s"
+              } (${corpus.pageCount} pages). Ready to ask.`
+            : `Restored collection ${corpus.corpusId} with ${corpus.documentCount} document${
+                corpus.documentCount === 1 ? "" : "s"
+              } (${corpus.pageCount} pages). Training is not finished yet.`,
+        );
+      })
       .catch(() => append("warn", "session", "Session request failed."));
     fetch("/api/health")
       .then((res) => res.json())
@@ -1296,8 +1366,10 @@ export default function HomePage() {
                               </strong>
                               <span>
                                 {item.pages} page{item.pages === 1 ? "" : "s"} ·{" "}
-                                {item.method === "pdf-pages" ? "counted" : "estimated"} ·{" "}
-                                {(item.file.size / 1024).toFixed(1)} KB
+                                {item.method === "pdf-pages" ? "counted" : "estimated"}
+                                {item.restored
+                                  ? " · restored"
+                                  : ` · ${(item.file.size / 1024).toFixed(1)} KB`}
                                 {item.sourceUrl ? " · web" : ""}
                                 {item.trained ? " · trained" : trainedCorpusId ? " · new" : ""}
                               </span>

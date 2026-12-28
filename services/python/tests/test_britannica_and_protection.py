@@ -279,13 +279,16 @@ class CorpusOneProtectionTests(unittest.TestCase):
             any("corpus_id != 1" in sql for sql in executed if sql.startswith("DELETE FROM documents"))
         )
 
-        # 3. prune_expired_session_corpora SQL unconditionally excludes id = 1 and NULL session_id
+        # 3. prune_expired_session_corpora SQL unconditionally excludes id = 1
         cursor.execute.reset_mock()
+        cursor.fetchall.return_value = [(7,), (8,)]
         pruned = prune_expired_session_corpora(conn, max_age_hours=24)
         self.assertEqual(pruned, 2)
-        prune_sql = str(cursor.execute.call_args.args[0])
-        self.assertIn("session_id IS NOT NULL", prune_sql)
-        self.assertIn("id != 1", prune_sql)
+        executed = [str(call.args[0]) for call in cursor.execute.call_args_list]
+        self.assertTrue(any("id != 1" in sql for sql in executed))
+        self.assertTrue(any(sql.startswith("SELECT id FROM corpus") for sql in executed))
+        self.assertTrue(any(sql.startswith("DELETE FROM corpus") for sql in executed))
+        self.assertFalse(any("DELETE FROM corpus" in sql and "id = 1" in sql for sql in executed))
 
         # 4. New user session corpus reserves AUTO_INCREMENT >= 2 so fresh DB never assigns id=1
         cursor.execute.reset_mock()

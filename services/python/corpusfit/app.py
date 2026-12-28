@@ -44,6 +44,7 @@ from corpusfit.ingest import (
     ProtectedCorpusError,
     connect,
     is_protected_corpus_id,
+    load_session_corpus,
 )
 from corpusfit.pages import PAGE_LIMIT, PageLimitError
 from corpusfit.pipeline import (
@@ -335,6 +336,23 @@ def _parse_document_types_form(
         return parse_document_types_values(raw_values, file_count)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/collections/session")
+def collections_session(session_id: str = "") -> dict:
+    """Return the corpus owned by ``session_id``, pruning expired collections first."""
+    cleaned = (session_id or "").strip()
+    if not cleaned:
+        return {"ok": True, "has_session": False, "corpus": None}
+    try:
+        conn = connect()
+    except IngestError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    try:
+        corpus = load_session_corpus(conn, cleaned, encoder_dir=ENCODER_DIR)
+    finally:
+        conn.close()
+    return {"ok": True, "has_session": True, "corpus": corpus}
 
 
 @app.post("/collections/build")

@@ -41,6 +41,7 @@ from corpusfit.ingest import (
     corpus_document_count,
     corpus_session_id,
     corpus_stored_page_count,
+    touch_corpus_last_access,
     ensure_chunks_vector_32,
     ensure_chunks_vector_full,
     ensure_connection,
@@ -879,6 +880,7 @@ def ask_collection(
                 raise UnauthorizedCorpusError(
                     "this collection does not belong to the current session"
                 )
+            touch_corpus_last_access(conn, corpus_id, session_id=session_id)
         finally:
             conn.close()
         resolved_corpus_id = corpus_id

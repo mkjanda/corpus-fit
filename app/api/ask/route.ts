@@ -6,6 +6,7 @@ import {
   resolveAskTarget,
 } from "@/lib/corpus-sources";
 import { canAskQuestion } from "@/lib/limits";
+import { touchCorpusAccess } from "@/lib/db";
 import { pythonFetch } from "@/lib/python-service";
 import { consumeQuestion, readQuota } from "@/lib/quota-store";
 import { CORPUS_COOKIE } from "@/lib/session-cookies";
@@ -132,6 +133,9 @@ export async function POST(request: Request) {
       );
     }
 
+    if (target.corpusSource === "user") {
+      await touchCorpusAccess(target.corpusId, sessionId).catch(() => false);
+    }
     const nextQuota = await consumeQuestion(sessionId);
     const hits = payload.hits || [];
     const rewriteUsed = Boolean(payload.rewrite_used && payload.rewritten_answer);
