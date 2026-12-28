@@ -1,5 +1,6 @@
 import { cookies } from "next/headers";
 import { randomBytes } from "crypto";
+import { basePath } from "@/lib/base-path";
 
 export const SESSION_COOKIE = "corpusfit_session";
 
@@ -59,7 +60,7 @@ export function sessionCookieOptions() {
     httpOnly: true,
     sameSite: "lax" as const,
     secure: process.env.NODE_ENV === "production",
-    path: "/",
+    path: basePath() || "/",
     maxAge: COOKIE_MAX_AGE_SECONDS,
   };
 }

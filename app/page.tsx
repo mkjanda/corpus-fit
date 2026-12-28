@@ -3,6 +3,7 @@
 import { DragEvent, FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import DeveloperLog from "@/app/components/DeveloperLog";
 import EmbeddingProgressBar from "@/app/components/EmbeddingProgressBar";
+import { withBasePath } from "@/lib/base-path";
 import {
   FILE_INPUT_ACCEPT,
   PAGE_LIMIT,
@@ -279,9 +280,9 @@ export default function HomePage() {
       setQuota(stored);
     }
     append("debug", "session", "Opening CorpusFit and requesting a session cookie.");
-    fetch("/api/session", { method: "POST" })
+    fetch(withBasePath("/api/session"), { method: "POST" })
       .then(() => append("debug", "session", "Session cookie is ready."))
-      .then(() => fetch("/api/session"))
+      .then(() => fetch(withBasePath("/api/session")))
       .then((res) => res.json())
       .then((data: SessionRestoreResponse) => {
         const corpus = data.corpus;
@@ -319,7 +320,7 @@ export default function HomePage() {
         );
       })
       .catch(() => append("warn", "session", "Session request failed."));
-    fetch("/api/health")
+    fetch(withBasePath("/api/health"))
       .then((res) => res.json())
       .then((data: Health) => {
         setHealth(data);
@@ -388,7 +389,7 @@ export default function HomePage() {
         });
         append("error", "health", "Health check failed.");
       });
-    fetch("/api/quota")
+    fetch(withBasePath("/api/quota"))
       .then((res) => res.json())
       .then((data: Quota) => {
         setQuota(data);
@@ -436,7 +437,7 @@ export default function HomePage() {
         form.append("files", item.file, item.file.name);
       }
       const started = performance.now();
-      const response = await fetch("/api/pages", { method: "POST", body: form });
+      const response = await fetch(withBasePath("/api/pages"), { method: "POST", body: form });
       const payload = await response.json();
       const elapsed = Math.round(performance.now() - started);
       if (!response.ok) {
@@ -573,7 +574,7 @@ export default function HomePage() {
     );
 
     try {
-      const response = await fetch("/api/crawl", {
+      const response = await fetch(withBasePath("/api/crawl"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -742,7 +743,7 @@ export default function HomePage() {
         form.append("files", item.file, item.file.name);
         form.append("document_types", item.documentType);
       }
-      const response = await fetch("/api/train", { method: "POST", body: form });
+      const response = await fetch(withBasePath("/api/train"), { method: "POST", body: form });
       const contentType = response.headers.get("content-type") || "";
       if (!response.ok || !contentType.includes("ndjson")) {
         const payload = await response.json().catch(() => ({}));
@@ -804,7 +805,7 @@ export default function HomePage() {
           if (event.type === "done" && event.corpus_id) {
             embeddingProgressStore.flush();
             finished = true;
-            await fetch("/api/collection", {
+            await fetch(withBasePath("/api/collection"), {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ corpusId: event.corpus_id }),
@@ -885,7 +886,7 @@ export default function HomePage() {
         form.append("files", item.file, item.file.name);
         form.append("document_types", item.documentType);
       }
-      const response = await fetch("/api/train/increment", { method: "POST", body: form });
+      const response = await fetch(withBasePath("/api/train/increment"), { method: "POST", body: form });
       const contentType = response.headers.get("content-type") || "";
       if (!response.ok || !contentType.includes("ndjson")) {
         const payload = await response.json().catch(() => ({}));
@@ -947,7 +948,7 @@ export default function HomePage() {
           if (event.type === "done" && event.corpus_id) {
             embeddingProgressStore.flush();
             finished = true;
-            await fetch("/api/collection", {
+            await fetch(withBasePath("/api/collection"), {
               method: "POST",
               headers: { "Content-Type": "application/json" },
               body: JSON.stringify({ corpusId: event.corpus_id }),
@@ -1020,7 +1021,7 @@ export default function HomePage() {
     append("info", "ask", `Question submitted against ${targetLabel}.`);
     const started = performance.now();
     try {
-      const response = await fetch("/api/ask", {
+      const response = await fetch(withBasePath("/api/ask"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
