@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Sequence
 
+from corpusfit import EMBEDDING_DIM, MANIFOLD_DIM
+from corpusfit.autoencoder import hidden_dims_for_input
 from corpusfit.chunk import (
     DEFAULT_DOCUMENT_TYPE,
     document_type_label,
@@ -21,6 +23,7 @@ from corpusfit.chunk import (
     normalize_document_type,
 )
 from corpusfit.device import select_device
+from corpusfit.embed import active_embedding_info
 from corpusfit.fit import FitError, encoder_dir, fine_tune_corpus, fit_corpus
 from corpusfit.ingest import (
     IngestError,
@@ -28,6 +31,7 @@ from corpusfit.ingest import (
     corpus_document_count,
     corpus_session_id,
     corpus_stored_page_count,
+    ensure_chunks_vector_full,
     ensure_connection,
     ensure_document_page_count,
     ingest_markdown,
@@ -58,6 +62,65 @@ class BuildResult:
     reconstruction_loss: float
     stub_embeddings: bool
     elapsed_ms: int
+    embedding_provider: str = "stub"
+    embedding_model: str = "stub"
+    embedding_dim: int = EMBEDDING_DIM
+
+
+def _voyage_project_suffix(voyage: object) -> str:
+    if not isinstance(voyage, dict):
+        return ""
+    name = voyage.get("project_name")
+    project_id = voyage.get("project_id")
+    if name and project_id:
+        return f" · project {name} ({project_id})"
+    if name:
+        return f" · project {name}"
+    if project_id:
+        return f" · project {project_id}"
+    return ""
+
+
+def _emit_embed_provider_status(
+    on_progress: ProgressFn | None,
+    embed_info: dict[str, object],
+    *,
+    subject: str,
+) -> None:
+    provider = str(embed_info.get("provider") or "stub")
+    model = str(embed_info.get("model") or "stub")
+    dim = int(embed_info.get("dim") or EMBEDDING_DIM)
+    if provider == "voyage":
+        suffix = _voyage_project_suffix(embed_info.get("voyage"))
+        _emit(
+            on_progress,
+            type="log",
+            stage="embed",
+            level="info",
+            message=(
+                f"Voyage AI embeddings active ({model}, {dim}-d{suffix}). "
+                f"{subject} will use Voyage."
+            ),
+        )
+    elif provider == "qwen":
+        _emit(
+            on_progress,
+            type="log",
+            stage="embed",
+            level="info",
+            message=f"Local Qwen is reachable. {subject} will use the real model.",
+        )
+    else:
+        _emit(
+            on_progress,
+            type="log",
+            stage="embed",
+            level="warn",
+            message=(
+                "Local Qwen is not reachable at 127.0.0.1:11434. "
+                f"{subject} will use deterministic stub embeddings."
+            ),
+        )
 
 
 def _emit(on_progress: ProgressFn | None, **event) -> None:
@@ -306,29 +369,16 @@ def build_collection(
         message=f"Page check passed: {total_pages} of 50 pages.",
     )
 
-    stub_used = not qwen_reachable()
-    if stub_used:
-        _emit(
-            on_progress,
-            type="log",
-            stage="embed",
-            level="warn",
-            message=(
-                "Local Qwen is not reachable at 127.0.0.1:11434. "
-                "Training will use deterministic stub embeddings."
-            ),
-        )
-    else:
-        _emit(
-            on_progress,
-            type="log",
-            stage="embed",
-            level="info",
-            message="Local Qwen is reachable. Chunk embeddings will use the real model.",
-        )
+    embed_info = active_embedding_info(qwen_is_reachable=qwen_reachable)
+    stub_used = bool(embed_info["stub"])
+    embed_dim = int(embed_info["dim"])
+    embed_provider = str(embed_info["provider"])
+    embed_model = str(embed_info["model"])
+    _emit_embed_provider_status(on_progress, embed_info, subject="Chunk embeddings")
 
     conn = connect()
     ensure_document_page_count(conn)
+    ensure_chunks_vector_full(conn)
     corpus_id: int | None = None
     chunk_count = 0
     try:
@@ -412,6 +462,10 @@ def build_collection(
         if chunk_count == 0:
             raise IngestError("uploaded documents produced no chunks to train on")
 
+        arch_label = "-".join(
+            str(width)
+            for width in (embed_dim, *hidden_dims_for_input(embed_dim), MANIFOLD_DIM)
+        )
         _emit(
             on_progress,
             type="progress",
@@ -419,7 +473,7 @@ def build_collection(
             level="info",
             percent=55,
             message=(
-                f"Training the 1500-1024-512-256 autoencoder on {chunk_count} chunks "
+                f"Training the {arch_label} autoencoder on {chunk_count} chunks "
                 f"using {select_device().name}."
             ),
         )
@@ -471,6 +525,9 @@ def build_collection(
             reconstruction_loss=fit_result.reconstruction_loss,
             stub_embeddings=stub_used,
             elapsed_ms=elapsed_ms,
+            embedding_provider=embed_provider,
+            embedding_model=embed_model,
+            embedding_dim=embed_dim,
         )
     finally:
         conn.close()
@@ -521,6 +578,7 @@ def increment_collection(
     conn = connect()
     try:
         ensure_document_page_count(conn)
+        ensure_chunks_vector_full(conn)
         owner = corpus_session_id(conn, corpus_id)
         if owner != session_id:
             raise IngestError("this collection does not belong to the current session")
@@ -554,26 +612,14 @@ def increment_collection(
             ),
         )
 
-        stub_used = not qwen_reachable()
-        if stub_used:
-            _emit(
-                on_progress,
-                type="log",
-                stage="embed",
-                level="warn",
-                message=(
-                    "Local Qwen is not reachable at 127.0.0.1:11434. "
-                    "Incremental training will use deterministic stub embeddings."
-                ),
-            )
-        else:
-            _emit(
-                on_progress,
-                type="log",
-                stage="embed",
-                level="info",
-                message="Local Qwen is reachable. New chunk embeddings will use the real model.",
-            )
+        embed_info = active_embedding_info(qwen_is_reachable=qwen_reachable)
+        stub_used = bool(embed_info["stub"])
+        embed_dim = int(embed_info["dim"])
+        embed_provider = str(embed_info["provider"])
+        embed_model = str(embed_info["model"])
+        _emit_embed_provider_status(
+            on_progress, embed_info, subject="New chunk embeddings"
+        )
 
         new_chunks = 0
         per_file_estimates = [
@@ -724,6 +770,9 @@ def increment_collection(
             reconstruction_loss=fit_result.reconstruction_loss,
             stub_embeddings=stub_used,
             elapsed_ms=elapsed_ms,
+            embedding_provider=embed_provider,
+            embedding_model=embed_model,
+            embedding_dim=embed_dim,
         )
     finally:
         conn.close()
@@ -748,7 +797,10 @@ def ask_collection(
     finally:
         conn.close()
 
-    stub_used = not qwen_reachable()
+    embed_info = active_embedding_info(qwen_is_reachable=qwen_reachable)
+    stub_used = bool(embed_info["stub"])
+    embed_provider = str(embed_info["provider"])
+    embed_model = str(embed_info["model"])
     _emit(
         on_progress,
         type="log",
@@ -756,7 +808,11 @@ def ask_collection(
         level="info",
         message=f"Retrieving against collection {corpus_id}.",
     )
-    if stub_used:
+    if embed_provider == "voyage":
+        _emit_embed_provider_status(
+            on_progress, embed_info, subject="Question embedding"
+        )
+    elif stub_used:
         _emit(
             on_progress,
             type="log",
@@ -769,12 +825,14 @@ def ask_collection(
         )
 
     def embed_fn(texts: Sequence[str]) -> list[list[float]]:
-        vectors, _stub = pipeline_embed_texts(texts)
+        vectors, _stub = pipeline_embed_texts(texts, input_type="query")
         return vectors
 
     result = retrieve(question, corpus_id, embed_fn=embed_fn)
     payload = result_to_dict(result)
     payload["stub_embeddings"] = stub_used
+    payload["embedding_provider"] = embed_provider
+    payload["embedding_model"] = embed_model
     rewrite = rewrite_from_passages(question, payload.get("hits") or [])
     payload.update(rewrite)
     elapsed_ms = int((time.perf_counter() - started) * 1000)

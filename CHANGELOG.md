@@ -4,6 +4,17 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Voyage AI (`voyage-4-large`) embeddings with variable-dimension pipeline support
+
+- Added `services/python/corpusfit/voyage_embed.py` implementing Voyage AI's `POST https://api.voyageai.com/v1/embeddings` REST API using Python stdlib (`urllib.request`, zero extra dependencies):
+  - Defaults to Voyage AI's active Voyage-large model `voyage-4-large` (`output_dimension=1024`, supporting Matryoshka dimensions `256`, `512`, `1024`, and `2048` via `VOYAGE_OUTPUT_DIMENSION` and model overrides via `VOYAGE_EMBED_MODEL`).
+  - Reads `VOYAGE_API_KEY`, `VOYAGE_PROJECT_ID`, `VOYAGE_PROJECT_NAME`, `VOYAGE_EMBED_MODEL`, `VOYAGE_OUTPUT_DIMENSION`, `VOYAGE_EMBED_BATCH_SIZE`, `VOYAGE_EMBED_TIMEOUT_SECONDS`, and `VOYAGE_EMBED_MAX_RETRIES` from process env -> repo-root `.env.local` -> `.env`, authenticating with `Authorization: Bearer <VOYAGE_API_KEY>` (never sending unsupported project headers and never logging or returning the API key).
+  - Sends `input_type="document"` for corpus chunk embeddings and `input_type="query"` for question retrieval.
+  - Enforces both Voyage's item-count cap (up to `1,000`, default batch size `128`) and conservative per-model token budgets (`80%` of `120K` for `voyage-4-large` / `voyage-3-large`, `320K` for `voyage-4`, `1M` for `voyage-4-lite`), with recursive batch bisection on token-limit 400s and exponential backoff + `Retry-After` retries on HTTP `429` and transient `5xx`/network errors, preserving the per-chunk streaming progress bar and incremental MariaDB commits.
+- Updated `embed.py`, `ingest.py`, `pipeline.py`, `retrieve.py`, and `app.py` to automatically select Voyage AI when `VOYAGE_API_KEY` is configured (overridable via `CORPUSFIT_EMBED_PROVIDER=auto|voyage|qwen|stub`) while keeping local Qwen (`qwen3:14b`) for chat rewrites and local Qwen embeddings + deterministic stubs as fallbacks when Voyage is not configured.
+- Added a dimension-agnostic `chunks.vector_full MEDIUMBLOB` column to `db_schema/schema.sql` (auto-added on existing MariaDB databases via `ALTER TABLE chunks ADD COLUMN IF NOT EXISTS vector_full MEDIUMBLOB` alongside `chunks.vector_1500`) storing compact `CFV1` float32 embeddings for non-1500-d models, and updated `autoencoder.py`, `project.py`, `fit.py`, and `retrieve.py` to infer and validate full embedding dimensions dynamically (`1024 → 768 → 512 → 256` for Voyage `1024-d`, `2048 → 1024 → 512 → 256` for `2048-d`, `1500 → 1024 → 512 → 256` for Qwen/stub `1500-d`) while keeping existing 1500-d corpora readable.
+- Updated `/health` (`app.py`, `app/api/health/route.ts`), `/api/ask` (`lib/ask-answer.ts`), and `app/page.tsx` to display active Voyage status (model, dimension, project metadata), distinguish local Qwen chat availability from embedding fallback (no false stub-embedding warnings when Voyage is active), and show actual embedding dimensions instead of hardcoded `1500-d`.
+
 ### Narrative, Web Page, and Analytical document-type presets
 
 - Replaced the per-document `Fiction`/`Nonfiction` (plus unspecified) radios with three explicit presets across the frontend (`lib/document-types.ts`, `app/page.tsx`, `app/globals.css`), Next.js API routes (`/api/train`, `/api/train/increment`), and Python backend (`chunk.py`, `ingest.py`, `pipeline.py`, `retrieve.py`, `app.py`):

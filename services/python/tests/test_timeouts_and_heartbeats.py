@@ -281,10 +281,11 @@ class QwenTimeoutTests(unittest.TestCase):
 class PerChunkEmbeddingProgressTests(unittest.TestCase):
     def test_stub_embed_texts_reports_each_chunk(self) -> None:
         ticks: list[tuple[int, int]] = []
-        matrix, stub = stub_embed_texts(
-            ["a", "b", "c", "d"],
-            on_chunk=lambda done, total: ticks.append((done, total)),
-        )
+        with patch("corpusfit.embed.voyage_configured", return_value=False):
+            matrix, stub = stub_embed_texts(
+                ["a", "b", "c", "d"],
+                on_chunk=lambda done, total: ticks.append((done, total)),
+            )
         self.assertTrue(stub)
         self.assertEqual(matrix.shape, (4, EMBEDDING_DIM))
         self.assertEqual(ticks, [(1, 4), (2, 4), (3, 4), (4, 4)])
@@ -334,6 +335,7 @@ class PerChunkEmbeddingProgressTests(unittest.TestCase):
             with (
                 patch("corpusfit.pipeline.connect", return_value=conn),
                 patch("corpusfit.pipeline.ensure_document_page_count"),
+                patch("corpusfit.embed.voyage_configured", return_value=False),
                 patch("corpusfit.pipeline.qwen_reachable", return_value=False),
                 patch("corpusfit.ingest.qwen_reachable", return_value=False),
                 patch("corpusfit.pipeline.fit_corpus") as fit_mock,
@@ -399,6 +401,7 @@ class PerChunkEmbeddingProgressTests(unittest.TestCase):
                 patch("corpusfit.convert.convert_file", side_effect=counting_convert),
                 patch("corpusfit.pipeline.connect", return_value=conn),
                 patch("corpusfit.pipeline.ensure_document_page_count"),
+                patch("corpusfit.embed.voyage_configured", return_value=False),
                 patch("corpusfit.pipeline.qwen_reachable", return_value=False),
                 patch("corpusfit.ingest.qwen_reachable", return_value=False),
                 patch("corpusfit.pipeline.fit_corpus") as fit_mock,
@@ -465,6 +468,7 @@ class PerChunkEmbeddingProgressTests(unittest.TestCase):
                 patch("corpusfit.pipeline.corpus_stored_page_count", return_value=1),
                 patch("corpusfit.pipeline.corpus_document_count", return_value=1),
                 patch("corpusfit.pipeline.ensure_document_page_count"),
+                patch("corpusfit.embed.voyage_configured", return_value=False),
                 patch("corpusfit.pipeline.qwen_reachable", return_value=False),
                 patch("corpusfit.ingest.qwen_reachable", return_value=False),
                 patch("corpusfit.pipeline.fine_tune_corpus") as ft_mock,

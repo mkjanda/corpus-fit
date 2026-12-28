@@ -19,6 +19,9 @@ from pathlib import Path
 from typing import Callable, Sequence
 from urllib.parse import unquote, urlparse
 
+import numpy as np
+
+from corpusfit import EMBEDDING_DIM
 from corpusfit.chunk import (
     DEFAULT_DOCUMENT_TYPE,
     DEFAULT_MAX_TOKENS,
@@ -27,6 +30,12 @@ from corpusfit.chunk import (
     iter_chunks,
     normalize_document_type,
 )
+from corpusfit.embed import (
+    active_embed_batch_size,
+    active_embed_texts,
+    resolve_embedding_provider,
+    stub_embed_texts,
+)
 from corpusfit.envfile import env_setting
 from corpusfit.qwen_embed import (
     EmbeddingError,
@@ -34,6 +43,7 @@ from corpusfit.qwen_embed import (
     embed_texts,
     qwen_reachable,
 )
+from corpusfit.voyage_embed import embed_texts as voyage_embed_texts
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +53,7 @@ _TEXT_CONVERT_SUFFIXES = {".txt", ".text", ".tab"}
 _CONVERT_SUFFIXES = {".docx", ".pdf", ".txt", ".text", ".md", ".tab"}
 _DEFAULT_DATABASE_URL = "mysql://corpusfit:password@127.0.0.1:3306/corpus_fit"
 _ALLOWED_DB_HOSTS = {"127.0.0.1", "localhost"}
+VECTOR_BLOB_MAGIC = b"CFV1"
 
 # MariaDB MEDIUMTEXT caps at 16 MiB - 1 and default max_allowed_packet is 16 MiB.
 # Keep documents.markdown safely below both while full text lives in chunks.body.
@@ -180,10 +191,14 @@ def ingest_markdown(
             document_type=normalized_type,
         )
     )
-    embedder = embed_fn or embed_texts
+    embedder = embed_fn or _default_document_embed
     batch_size = max(
         1,
-        int(persist_batch_size if persist_batch_size is not None else embed_batch_size()),
+        int(
+            persist_batch_size
+            if persist_batch_size is not None
+            else active_embed_batch_size()
+        ),
     )
 
     owns_connection = connection is None
@@ -361,18 +376,33 @@ def database_url() -> str:
     return env_setting("DATABASE_URL", _DEFAULT_DATABASE_URL)
 
 
+def _default_document_embed(texts: Sequence[str]) -> list[list[float]]:
+    return active_embed_texts(texts, input_type="document")
+
+
+def encode_vector_blob(vector: Sequence[float]) -> bytes:
+    """Pack a finite 1-d float vector into a compact dimension-agnostic BLOB."""
+    array = np.ravel(np.asarray(vector, dtype=np.float64))
+    if array.shape[0] < 1:
+        raise IngestError("chunk embedding vector is empty")
+    if not np.all(np.isfinite(array)):
+        raise IngestError("chunk embedding vector contains NaN or infinite values")
+    return VECTOR_BLOB_MAGIC + array.astype("<f4").tobytes()
+
+
 def pipeline_embed_texts(
     texts: Sequence[str],
     *,
+    input_type: str | None = "document",
     on_batch: Callable[[int, int], None] | None = None,
     on_chunk: Callable[[int, int], None] | None = None,
 ) -> tuple[list[list[float]], bool]:
-    """Embed collection chunks with local Qwen, or stub vectors if Qwen is down.
+    """Embed texts with Voyage AI, local Qwen, or deterministic stub vectors.
 
-    The CLI still calls ``qwen_embed.embed_texts`` directly. The web train path
-    uses this helper so a missing local model is logged and the rest of the
-    pipeline can still run for a résumé check. Stub vectors are not Qwen
-    embeddings.
+    When ``VOYAGE_API_KEY`` is configured (and not overridden via
+    ``CORPUSFIT_EMBED_PROVIDER``), uses Voyage AI with ``input_type="document"``
+    for corpus chunks and ``input_type="query"`` for questions. Otherwise falls
+    back to local Qwen when reachable, or deterministic stub vectors.
     """
     if not texts:
         return [], False
@@ -381,14 +411,37 @@ def pipeline_embed_texts(
     cleaned = [
         str(text).replace("\r\n", "\n").replace("\r", "\n").strip() for text in texts
     ]
-    if qwen_reachable():
+    provider = resolve_embedding_provider(qwen_is_reachable=qwen_reachable)
+    if provider == "voyage":
+        return (
+            voyage_embed_texts(
+                cleaned,
+                input_type=input_type,
+                on_batch=on_batch,
+                on_chunk=on_chunk,
+            ),
+            False,
+        )
+    if provider == "qwen":
         return embed_texts(cleaned, on_batch=on_batch, on_chunk=on_chunk), False
-    from corpusfit.embed import embed_texts as stub_embed
-
-    matrix, stub = stub_embed(cleaned, on_chunk=on_chunk)
+    matrix, stub = stub_embed_texts(cleaned, on_chunk=on_chunk)
     if on_batch is not None:
         on_batch(len(cleaned), len(cleaned))
     return matrix.tolist(), stub
+
+
+def ensure_chunks_vector_full(conn) -> None:
+    """Add ``chunks.vector_full`` when an older schema only has ``vector_1500``."""
+    with conn.cursor() as cursor:
+        try:
+            cursor.execute(
+                "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS "
+                "vector_full MEDIUMBLOB"
+            )
+        except Exception:
+            cursor.execute("SHOW COLUMNS FROM chunks LIKE 'vector_full'")
+            if cursor.fetchone() is None:
+                raise
 
 
 def _estimate_pages(markdown: str) -> int:
@@ -470,6 +523,7 @@ def _insert_document_header(
     on_log: Callable[[str], None] | None = None,
 ) -> tuple[int, int, bool]:
     ensure_document_page_count(conn)
+    ensure_chunks_vector_full(conn)
     stored_pages = int(page_count) if page_count is not None else _estimate_pages(markdown)
     stored_markdown, was_truncated = truncate_markdown_for_storage(
         markdown, max_bytes=max_markdown_bytes
@@ -524,16 +578,31 @@ def _insert_chunk_batch(
     mark = _param(conn)
     with conn.cursor() as cursor:
         for chunk, vector in zip(chunks, vectors):
-            cursor.execute(
-                "INSERT INTO chunks (document_id, body, vector_1500, metadata) "
-                f"VALUES ({mark}, {mark}, VEC_FromText({mark}), {mark})",
-                (
-                    document_id,
-                    chunk.body,
-                    json.dumps(list(vector)),
-                    json.dumps(chunk.metadata),
-                ),
-            )
+            values = [float(value) for value in vector]
+            if not values:
+                raise IngestError("chunk embedding vector is empty")
+            if len(values) == EMBEDDING_DIM:
+                cursor.execute(
+                    "INSERT INTO chunks (document_id, body, vector_1500, metadata) "
+                    f"VALUES ({mark}, {mark}, VEC_FromText({mark}), {mark})",
+                    (
+                        document_id,
+                        chunk.body,
+                        json.dumps(values),
+                        json.dumps(chunk.metadata),
+                    ),
+                )
+            else:
+                cursor.execute(
+                    "INSERT INTO chunks (document_id, body, vector_full, metadata) "
+                    f"VALUES ({mark}, {mark}, {mark}, {mark})",
+                    (
+                        document_id,
+                        chunk.body,
+                        encode_vector_blob(values),
+                        json.dumps(chunk.metadata),
+                    ),
+                )
 
 
 def _cleanup_empty_document(

@@ -50,4 +50,17 @@ describe("ask answer formatting", () => {
     assert.match(answer, /cosine must be greater than 0\.45/);
     assert.doesNotMatch(answer, /rewrite was unavailable/);
   });
+
+  it("displays the active Voyage embedding dimension in passage fallback scores", () => {
+    const answer = formatAskAnswer({
+      question: "What is a piston?",
+      hits,
+      stub: false,
+      embeddingDim: 1024,
+      rewrittenAnswer: null,
+      rewriteFallback: "local Ollama is not reachable",
+    });
+    assert.match(answer, /\[1024-d 0\.912 · 256-d 0\.801\]/);
+    assert.doesNotMatch(answer, /1500-d/);
+  });
 });

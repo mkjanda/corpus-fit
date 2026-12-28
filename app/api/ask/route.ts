@@ -77,6 +77,9 @@ export async function POST(request: Request) {
       detail?: string;
       hits?: Hit[];
       stub_embeddings?: boolean;
+      embedding_dim?: number;
+      embedding_provider?: string;
+      embedding_model?: string;
       elapsed_ms?: number;
       question_chunk_count?: number;
       corpus_chunk_count?: number;
@@ -104,12 +107,17 @@ export async function POST(request: Request) {
     const nextQuota = await consumeQuestion(sessionId);
     const hits = payload.hits || [];
     const rewriteUsed = Boolean(payload.rewrite_used && payload.rewritten_answer);
+    const embeddingDim =
+      typeof payload.embedding_dim === "number" && payload.embedding_dim > 0
+        ? payload.embedding_dim
+        : 1500;
     return attachSession(
       NextResponse.json({
         answer: formatAskAnswer({
           question,
           hits,
           stub: Boolean(payload.stub_embeddings),
+          embeddingDim,
           rewrittenAnswer: rewriteUsed ? payload.rewritten_answer : null,
           rewriteFallback: payload.rewrite_fallback,
         }),
@@ -121,6 +129,9 @@ export async function POST(request: Request) {
           candidates: payload.candidate_count,
           kept: payload.keep_count,
           stubEmbeddings: Boolean(payload.stub_embeddings),
+          embeddingDim,
+          embeddingProvider: payload.embedding_provider || null,
+          embeddingModel: payload.embedding_model || null,
           rewriteUsed,
           rewriteModel: payload.rewrite_model || null,
           rewriteFallback: payload.rewrite_fallback || null,

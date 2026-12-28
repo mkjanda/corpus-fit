@@ -486,6 +486,7 @@ class IngestHelperTests(unittest.TestCase):
             with (
                 patch("corpusfit.pipeline.connect", return_value=conn),
                 patch("corpusfit.pipeline.ensure_document_page_count"),
+                patch("corpusfit.embed.voyage_configured", return_value=False),
                 patch("corpusfit.pipeline.qwen_reachable", return_value=False),
                 patch("corpusfit.pipeline.measure_files") as measure,
                 patch("corpusfit.pipeline.load_cleaned_markdown") as load_md,

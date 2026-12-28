@@ -34,6 +34,7 @@ CREATE TABLE chunks (
   document_id BIGINT UNSIGNED NOT NULL,
   body MEDIUMTEXT,
   vector_1500 VECTOR(1500),
+  vector_full MEDIUMBLOB,
   vector_256 VECTOR(256),
   metadata JSON,
   PRIMARY KEY (id),
