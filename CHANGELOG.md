@@ -4,6 +4,10 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Optional base path
+
+- Added `NEXT_PUBLIC_BASE_PATH` to serve CorpusFit under a sub-path such as `/corpusfit`. `next.config.ts` uses it as `basePath`, `withBasePath` in `lib/base-path.ts` prefixes the page's `/api` requests, and session cookies are scoped to it. When unset, the app stays at `/`.
+
 ### Higher 32-d retrieval threshold
 
 - Raised the default `COARSE_COSINE_MIN` in `services/python/corpusfit/retrieve.py` from `0.25` to `0.90` (MariaDB `VEC_DISTANCE_COSINE <= 0.10`). `TIERED_MANIFOLD_COSINE_MIN` remains `0.75`. On 32 Britannica questions, this setting cut average retrieval time from 4.01 s to 3.36 s and returned the same passages as the previous default. The fallback 32-d threshold shown in `lib/ask-answer.ts` and `app/page.tsx` now matches.

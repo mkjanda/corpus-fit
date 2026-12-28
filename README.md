@@ -90,6 +90,7 @@ Britannica encoder weights, the Britannica index, and model credentials are not 
 
 Copy `.env.example` to `.env.local` and fill in local values. Do not commit secrets. Credentials and local service URLs belong in `.env.local`:
 
+- `NEXT_PUBLIC_BASE_PATH`: optional URL prefix for serving the web app under a sub-path such as `/corpusfit`. Leave it unset to serve at `/`. Set it before `npm run build` and keep the same value for `npm start`. The reverse proxy must forward the prefix unchanged. `PYTHON_SERVICE_URL` is unaffected
 - `DATABASE_URL`: MariaDB connection for `corpus_fit`
 - `PYTHON_SERVICE_URL`: Python service URL, default `http://127.0.0.1:8000`
 - `PYTHON_SERVICE_TIMEOUT_MS`: Next.js `undici` headers/body timeout in milliseconds for Python service requests, default `0` (unlimited so long-running embedding and training streams do not hit Node's 5-minute `UND_ERR_BODY_TIMEOUT`)
