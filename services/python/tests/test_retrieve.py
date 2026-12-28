@@ -28,6 +28,8 @@ from corpusfit.retrieve import (  # noqa: E402
     TIERED_MANIFOLD_COSINE_MIN,
     QuestionChunk,
     RetrieveError,
+    _rank_candidates_full,
+    batched_max_cosine_against_questions,
     chunk_question,
     cosine_similarity,
     cosine_similarity_from_distance,
@@ -119,6 +121,144 @@ class CosineTests(unittest.TestCase):
         corpus = _unit(3, 1)
         questions = np.vstack([_unit(3, 0), _unit(3, 1)])
         self.assertAlmostEqual(max_cosine_against_questions(corpus, questions), 1.0)
+
+
+def _per_candidate_scores(corpus: np.ndarray, questions: np.ndarray) -> np.ndarray:
+    return np.array(
+        [max_cosine_against_questions(row, questions) for row in corpus],
+        dtype=np.float64,
+    )
+
+
+class BatchedCosineTests(unittest.TestCase):
+    def _assert_matches_per_candidate(
+        self, corpus: np.ndarray, questions: np.ndarray
+    ) -> np.ndarray:
+        batched = batched_max_cosine_against_questions(corpus, questions)
+        expected = _per_candidate_scores(corpus, questions)
+        self.assertEqual(batched.shape, (corpus.shape[0],))
+        np.testing.assert_allclose(batched, expected, rtol=0.0, atol=1e-12)
+        return batched
+
+    def test_matches_per_candidate_scores_across_shapes(self) -> None:
+        rng = np.random.default_rng(7)
+        for dim, query_count in ((8, 1), (1024, 1), (1024, 4), (EMBEDDING_DIM, 3)):
+            with self.subTest(dim=dim, query_count=query_count):
+                corpus = rng.standard_normal((64, dim)) * rng.uniform(0.1, 10.0, (64, 1))
+                questions = rng.standard_normal((query_count, dim))
+                self._assert_matches_per_candidate(corpus, questions)
+
+    def test_takes_the_best_question_chunk_for_each_candidate(self) -> None:
+        questions = np.vstack([_unit(4, 0), _unit(4, 1)])
+        corpus = np.vstack(
+            [
+                _vec_with_cosine(4, 0.6),  # 0.6 against the first, 0.8 against the second
+                _unit(4, 1) * 5.0,
+                _unit(4, 0),
+                -_unit(4, 0),
+            ]
+        )
+        batched = self._assert_matches_per_candidate(corpus, questions)
+        np.testing.assert_allclose(batched, [0.8, 1.0, 1.0, 0.0], atol=1e-12)
+
+    def test_handles_negative_zero_and_degenerate_vectors(self) -> None:
+        questions = np.vstack([_unit(3, 0), np.zeros(3), np.full(3, np.nan)])
+        corpus = np.vstack([_unit(3, 0), -_unit(3, 0), np.zeros(3), np.full(3, 1e200)])
+        with np.errstate(over="ignore", invalid="ignore"):
+            batched = self._assert_matches_per_candidate(corpus, questions)
+        np.testing.assert_allclose(batched, [1.0, 0.0, 0.0, 0.0], atol=1e-12)
+        negative = self._assert_matches_per_candidate(-_unit(3, 0)[None, :], _unit(3, 0))
+        self.assertAlmostEqual(negative[0], -1.0)
+
+    def test_empty_candidates_and_invalid_shapes(self) -> None:
+        empty = batched_max_cosine_against_questions(np.empty((0, 4)), _unit(4, 0))
+        self.assertEqual(empty.shape, (0,))
+        with self.assertRaises(RetrieveError):
+            batched_max_cosine_against_questions(np.ones((2, 4)), np.empty((0, 4)))
+        with self.assertRaises(RetrieveError):
+            batched_max_cosine_against_questions(np.ones((2, 4)), np.ones((1, 5)))
+        with self.assertRaises(RetrieveError):
+            batched_max_cosine_against_questions(np.ones(4), np.ones((1, 4)))
+
+    def _rank(self, vectors: dict[int, np.ndarray], questions: list[np.ndarray]):
+        chunks = [_question_chunk(_unit(MANIFOLD_DIM, 0), q) for q in questions]
+        ids = list(vectors)
+        with patch(
+            "corpusfit.retrieve.load_chunk_vectors_1500",
+            return_value=dict(vectors),
+        ):
+            return _rank_candidates_full(
+                None,
+                corpus_id=2,
+                question="question",
+                question_chunks=chunks,
+                corpus_chunk_count=len(ids),
+                candidates_256=[(cid, 0.8) for cid in ids],
+                by_id={cid: (1, f"body {cid}", {"id": cid}) for cid in ids},
+                retrieval_path="32d->256d->full",
+                manifold_threshold=TIERED_MANIFOLD_COSINE_MIN,
+                similarity_32_by_id={cid: 0.9 for cid in ids},
+            )
+
+    def _assert_ranking_matches(
+        self, vectors: dict[int, np.ndarray], questions: list[np.ndarray]
+    ):
+        with patch(
+            "corpusfit.retrieve.max_cosine_against_questions",
+            side_effect=AssertionError("per-candidate scoring was used"),
+        ), patch(
+            "corpusfit.retrieve.batched_max_cosine_against_questions",
+            wraps=batched_max_cosine_against_questions,
+        ) as batched_call:
+            batched = self._rank(vectors, questions)
+        self.assertEqual(batched_call.call_count, 1)
+        self.assertEqual(batched_call.call_args.args[0].shape[0], len(vectors))
+        with patch(
+            "corpusfit.retrieve.batched_max_cosine_against_questions",
+            side_effect=_per_candidate_scores,
+        ):
+            expected = self._rank(vectors, questions)
+        self.assertEqual(batched.candidate_count, expected.candidate_count)
+        self.assertEqual(batched.keep_count, expected.keep_count)
+        self.assertEqual(
+            [hit.chunk_id for hit in batched.hits],
+            [hit.chunk_id for hit in expected.hits],
+        )
+        for got, want in zip(batched.hits, expected.hits):
+            self.assertIsInstance(got.similarity_1500, float)
+            self.assertAlmostEqual(got.similarity_1500, want.similarity_1500, places=12)
+            self.assertEqual(got.similarity_256, want.similarity_256)
+            self.assertEqual(got.similarity_32, want.similarity_32)
+            self.assertEqual(got.body, want.body)
+            self.assertEqual(got.metadata, want.metadata)
+        return batched
+
+    def test_ranking_and_dropoff_match_per_candidate_scoring(self) -> None:
+        rng = np.random.default_rng(11)
+        dim = 1024
+        questions = list(rng.standard_normal((3, dim)))
+        vectors = {}
+        for index in range(200):
+            base = questions[index % 3] * rng.uniform(0.0, 2.0)
+            vectors[1000 - index] = base + rng.standard_normal(dim)
+        self._assert_ranking_matches(vectors, questions)
+
+        cliff = [0.99, 0.97, 0.96, 0.95, 0.94, 0.93, 0.70, 0.68, 0.66, 0.64]
+        cliff_vectors = {
+            50 - index: _vec_with_cosine(16, score) for index, score in enumerate(cliff)
+        }
+        result = self._assert_ranking_matches(cliff_vectors, [_unit(16, 0)])
+        self.assertEqual(result.keep_count, 6)
+
+        few = {cid: cliff_vectors[cid] for cid in (50, 49, 48)}
+        self.assertEqual(self._assert_ranking_matches(few, [_unit(16, 0)]).keep_count, 3)
+
+    def test_tied_scores_keep_chunk_id_order(self) -> None:
+        shared = np.random.default_rng(3).standard_normal(1024)
+        question = np.random.default_rng(4).standard_normal(1024)
+        vectors = {cid: shared.copy() for cid in (9, 3, 7, 1, 5, 2, 8, 4, 6)}
+        result = self._assert_ranking_matches(vectors, [question])
+        self.assertEqual([hit.chunk_id for hit in result.hits], list(range(1, 9)))
 
 
 class ManifoldFilterTests(unittest.TestCase):
