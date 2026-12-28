@@ -19,7 +19,7 @@ The intended default collection is the 1911 Encyclopædia Britannica. That encod
 - 20 questions per day per session
 - 200 pages of uploaded documents per collection, including documents already trained
 
-When `VOYAGE_API_KEY` is configured (in the environment or repo-root `.env.local`), CorpusFit embeds corpus chunks (`input_type="document"`) and search questions (`input_type="query"`) with Voyage AI's `voyage-4-large` model (`1024-d` by default, configurable via `VOYAGE_EMBED_MODEL` and `VOYAGE_OUTPUT_DIMENSION`). When `VOYAGE_API_KEY` is unset (or `CORPUSFIT_EMBED_PROVIDER=qwen`), embeddings use local Qwen (`QWEN_EMBED_MODEL`, default `qwen3-embedding:latest`, `1500-d`), with deterministic stub vectors if Ollama is down. After retrieval, the ask path still rewrites the answer with local Qwen chat (`QWEN_CHAT_MODEL`, default `qwen3:14b`) when Ollama is reachable. The chat model is not used for embeddings. Retrieved passages stay available under the answer. If Ollama or the chat model is unavailable, the answer falls back to the re-ranked passages and says so. **The Encyclopedia Britannica (1911)** (`corpus_id = 1`) is selectable as a read-only query source when populated in MariaDB with its encoder (`1.npz`), and is unconditionally protected from user overwrites, appends, deletions, and session pruning. Highlighted answer spans and optional display name or PIN are not implemented on this branch.
+When `VOYAGE_API_KEY` is configured (in the environment or repo-root `.env.local`), CorpusFit embeds corpus chunks (`input_type="document"`) and search questions (`input_type="query"`) with Voyage AI's `voyage-4-large` model (`1024-d` by default, configurable via `VOYAGE_EMBED_MODEL` and `VOYAGE_OUTPUT_DIMENSION`). When `VOYAGE_API_KEY` is unset (or `CORPUSFIT_EMBED_PROVIDER=qwen`), embeddings use local Qwen (`QWEN_EMBED_MODEL`, default `qwen3-embedding:latest`, `1500-d`), with deterministic stub vectors if Ollama is down. After retrieval, the ask path writes the answer with Claude when `CLAUDE_API_KEY` is configured (default `claude-sonnet-5-6`), and otherwise with local Qwen chat (`QWEN_CHAT_MODEL`, default `qwen3:14b`) when Ollama is reachable. Both use the same prompt. The chat model is not used for embeddings. Retrieved passages stay available under the answer. If the answer model is unavailable, the answer falls back to the re-ranked passages and says so. **The Encyclopedia Britannica (1911)** (`corpus_id = 1`) is selectable as a read-only query source when populated in MariaDB with its encoder (`1.npz`), and is unconditionally protected from user overwrites, appends, deletions, and session pruning. Highlighted answer spans and optional display name or PIN are not implemented on this branch.
 
 ## Architecture
 
@@ -36,7 +36,7 @@ question → embed → project → 256-d nearest neighbors
                               ↓
                     top passages
                               ↓
-                    local Qwen chat rewrite
+                    Claude or local Qwen chat rewrite
                     (fallback: show passages)
 ```
 
@@ -46,9 +46,9 @@ Reduced vectors (`chunks.vector_256`) and original full embeddings (`chunks.vect
 
 ## Training page
 
-The home page is the training and question interface. It shows live status for the Python service, local Qwen, MariaDB, and the daily question count. On laptop and desktop widths (960px and wider), upload and training sit in the left column (2/5 width, 40%) and asking and answers sit in the right column (3/5 width, 60%). On narrower phone screens, those sections stay in a single-column stack.
+The home page is the training and question interface. It shows live status for the Python service, Claude (when configured), local Qwen, MariaDB, and the daily question count. On laptop and desktop widths (960px and wider), upload and training sit in the left column (2/5 width, 40%) and asking and answers sit in the right column (3/5 width, 60%). On narrower phone screens, those sections stay in a single-column stack.
 
-Upload PDF, Word, Markdown, text, or `.tab` files with the file button or drag-and-drop area—or enter an `http://`/`https://` webpage URL to extract readable Markdown and optionally crawl same-domain links (enabled by default with a configurable max-pages cap). Crawled pages stage as `.md` documents with `# Title` and `Source:` headers, support per-document **Narrative** (default, 128-token chunks), **Web Page** (256-token chunks), or **Analytical** (512-token chunks, all with 25% overlap) radios, can be removed before training, and count toward the same 200-page limit. Progress messages stream while the run converts, embeds, trains, and projects. After a successful train, ask questions against your collection—or switch the **Source** selector in `03 Ask a question` to **The Encyclopedia Britannica (1911)** (`corpus #1`) to ask immediately without uploading or training documents. The answer panel shows the active source badge, the local Qwen rewrite when chat is available, and lists the retrieved passages inside a bounded scrollable container so long answers stay readable without pushing the developer log out of view.
+Upload PDF, Word, Markdown, text, or `.tab` files with the file button or drag-and-drop area—or enter an `http://`/`https://` webpage URL to extract readable Markdown and optionally crawl same-domain links (enabled by default with a configurable max-pages cap). Crawled pages stage as `.md` documents with `# Title` and `Source:` headers, support per-document **Narrative** (default, 128-token chunks), **Web Page** (256-token chunks), or **Analytical** (512-token chunks, all with 25% overlap) radios, can be removed before training, and count toward the same 200-page limit. Progress messages stream while the run converts, embeds, trains, and projects. After a successful train, ask questions against your collection—or switch the **Source** selector in `03 Ask a question` to **The Encyclopedia Britannica (1911)** (`corpus #1`) to ask immediately without uploading or training documents. When Claude is configured, the **Model** selector in `03 Ask a question` picks the Claude model for the next question. The answer panel shows the active source badge, the model that wrote the answer, the rewritten answer when chat is available, and lists the retrieved passages inside a bounded scrollable container so long answers stay readable without pushing the developer log out of view.
 
 PDF page counts are read from the file. Word, Markdown, plain text, and `.tab` files do not carry a reliable printed page count, so those files are estimated at 3,000 characters per page. The page and the train endpoints both enforce a 200-page collection limit. That limit covers the whole collection, including documents that were already trained.
 
@@ -72,7 +72,8 @@ The interface includes a developer log that records uploads, webpage crawls (eng
 - Python service for page counts, ingest, training, projection, and retrieval. Linux `pip install torch` installs a CUDA-capable wheel. Windows `pip install torch` installs a CPU-only wheel, so a Windows NVIDIA GPU needs the CUDA Torch index. A usable CUDA GPU is used for autoencoder training, projection, and the in-process 256-d retrieval filter; otherwise those steps stay on CPU. Full-vector retrieval scoring always runs as one batched CPU matrix multiply
 - MariaDB for corpus, document, and chunk rows, including full-dimension embeddings (`chunks.vector_full` / `chunks.vector_1500`) and `256-d` manifold vectors (`chunks.vector_256`)
 - Voyage AI (`https://api.voyageai.com/v1/embeddings`) when `VOYAGE_API_KEY` is configured: defaults to `voyage-4-large` (`1024-d`, Matryoshka `256`/`512`/`1024`/`2048`), sending `input_type="document"` for corpus chunks and `input_type="query"` for questions, with token- and item-bounded batching plus retry/backoff on HTTP 429/5xx
-- Local Qwen at `http://127.0.0.1:11434`: answer rewrite with `QWEN_CHAT_MODEL` (default `qwen3:14b`) and fallback embeddings with `QWEN_EMBED_MODEL` (default `qwen3-embedding:latest`, `1500-d`) when Voyage is not configured. Chat and local Qwen embeddings stay on that local Ollama host and port. If neither Voyage nor local Qwen is available, the web train and ask paths use deterministic stub vectors and say so. If chat is unreachable, ask falls back to the retrieved passages
+- Claude (`https://api.anthropic.com/v1/messages`) when `CLAUDE_API_KEY` is configured: writes the answer from the retrieved passages. Supported models are `claude-sonnet-5-6` (default), `claude-opus-5-6`, `claude-haiku-5-5`, and `claude-fable-5-2`
+- Local Qwen at `http://127.0.0.1:11434`: answer rewrite with `QWEN_CHAT_MODEL` (default `qwen3:14b`) when Claude is not configured and fallback embeddings with `QWEN_EMBED_MODEL` (default `qwen3-embedding:latest`, `1500-d`) when Voyage is not configured. Chat and local Qwen embeddings stay on that local Ollama host and port. If neither Voyage nor local Qwen is available, the web train and ask paths use deterministic stub vectors and say so. If chat is unreachable, ask falls back to the retrieved passages
 
 ## Identity and limits
 
@@ -82,7 +83,7 @@ User collections expire two weeks after `corpus.last_access`, not two weeks afte
 
 ## Status
 
-Résumé project. User-collection training, incremental training, webpage URL extraction and same-domain crawling, retrieval, local Qwen answer rewrite, the training page, and the synthetic known-item evaluator are implemented on this branch. The Britannica encoder and index and third-party language-model answers are not included.
+Résumé project. User-collection training, incremental training, webpage URL extraction and same-domain crawling, retrieval, Claude and local Qwen answer rewrite, the training page, and the synthetic known-item evaluator are implemented on this branch. The Britannica encoder and index are not included.
 
 ## Setup
 
@@ -105,14 +106,18 @@ Copy `.env.example` to `.env.local` and fill in local values. Do not commit secr
 - `VOYAGE_EMBED_TIMEOUT_SECONDS`: per-request Voyage HTTP timeout in seconds, default `120` (`0` disables)
 - `VOYAGE_EMBED_MAX_RETRIES`: max retries with exponential backoff / `Retry-After` on HTTP 429 or transient 5xx/network errors, default `6`
 - `EMBEDDING_API_URL` and `EMBEDDING_API_KEY`: unused legacy placeholders
-- `LLM_API_URL` and `LLM_API_KEY`: unused; the rewrite uses local Ollama instead of a third-party language-model API
+- `CLAUDE_API_KEY`: Claude API key for answer generation (sent only as `Authorization: Bearer <key>` to `https://api.anthropic.com/v1/messages`; never logged or returned by `/health`). When unset, answers use local Qwen chat
+- `CLAUDE_MODEL`: default Claude model, `claude-sonnet-5-6` when unset. Allowed values are `claude-sonnet-5-6`, `claude-opus-5-6`, `claude-haiku-5-5`, and `claude-fable-5-2`. The UI **Model** selector overrides it for each question, and the server rejects any other model
+- `CLAUDE_WORKSPACE_ID`: optional Claude workspace ID, required only for an organization-scoped API key
+- `CLAUDE_TIMEOUT_SECONDS`: per-request Claude timeout in seconds, default `300` (`0` disables)
+- `LLM_API_URL` and `LLM_API_KEY`: unused legacy placeholders
 - `QWEN_EMBED_MODEL`: local fallback embedding model, default `qwen3-embedding:latest`
-- `QWEN_CHAT_MODEL`: local chat model for the answer rewrite, default `qwen3:14b`
+- `QWEN_CHAT_MODEL`: local chat model for the answer rewrite when `CLAUDE_API_KEY` is unset, default `qwen3:14b`
 - `QWEN_EMBED_TIMEOUT_SECONDS`: per-batch Ollama embedding request timeout in seconds, default `600` (`0` disables)
 - `QWEN_EMBED_BATCH_SIZE`: chunks sent per Ollama `/v1/embeddings` request, default `8` (`1` for strict single-chunk requests)
 - `QWEN_CHAT_TIMEOUT_SECONDS`: Ollama chat rewrite request timeout in seconds, default `600` (`0` disables)
 
-The Python service reads these settings from the process environment, then from repo-root `.env.local`, then from `.env`. A process environment value wins over the file. Local Qwen stays on `http://127.0.0.1:11434` (CorpusFit refuses any non-local host or non-11434 port for Qwen). Voyage requests go only to `https://api.voyageai.com/v1/embeddings`.
+The Python service reads these settings from the process environment, then from repo-root `.env.local`, then from `.env`. A process environment value wins over the file. Local Qwen stays on `http://127.0.0.1:11434` (CorpusFit refuses any non-local host or non-11434 port for Qwen). Voyage requests go only to `https://api.voyageai.com/v1/embeddings`, and Claude requests go only to `https://api.anthropic.com/v1/messages`.
 
 Apply `db_schema/schema.sql` to MariaDB 11.7 or later when initializing a fresh database. Existing databases created from an earlier schema are migrated automatically on first ingest via `ALTER TABLE documents ADD COLUMN IF NOT EXISTS page_count ...` and `ALTER TABLE chunks ADD COLUMN IF NOT EXISTS vector_full MEDIUMBLOB` (instant metadata-only DDL in MariaDB InnoDB), or you can run `ALTER TABLE chunks ADD COLUMN IF NOT EXISTS vector_full MEDIUMBLOB;` manually.
 
@@ -169,7 +174,7 @@ python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda
 
 A Windows GPU install should print a `+cu132` version. If the NVIDIA driver is older than CUDA 13.2, use the matching index from the PyTorch install selector instead of `cu132`.
 
-The service listens on http://127.0.0.1:8000 and exposes `/health`, `/embed`, `/train`, `/project`, `/pages`, `/crawl`, `/collections/build`, `/collections/increment`, `/ask`, and `/retrieve`. `/health` reports the selected compute device and the configured chat model. Until a third-party embedding model is configured, `/embed` returns deterministic stub vectors for local pipeline checks. The web train path calls local Qwen embeddings when that service is reachable. After retrieval, the web ask path rewrites the answer with the local chat model when Ollama lists that model. Local Qwen stays on Ollama at `http://127.0.0.1:11434`; CorpusFit does not reimplement those embeddings or the chat model. If that process already uses the GPU, autoencoder training, projection, and in-process matrix work still use CUDA when Torch can allocate on it.
+The service listens on http://127.0.0.1:8000 and exposes `/health`, `/embed`, `/train`, `/project`, `/pages`, `/crawl`, `/collections/build`, `/collections/increment`, `/ask`, and `/retrieve`. `/health` reports the selected compute device, the configured chat model, and Claude status. Until a third-party embedding model is configured, `/embed` returns deterministic stub vectors for local pipeline checks. The web train path calls local Qwen embeddings when that service is reachable. After retrieval, the web ask path rewrites the answer with Claude when configured, or with the local chat model when Ollama lists that model. Local Qwen stays on Ollama at `http://127.0.0.1:11434`; CorpusFit does not reimplement those embeddings or the chat model. If that process already uses the GPU, autoencoder training, projection, and in-process matrix work still use CUDA when Torch can allocate on it.
 
 Device selection probes Torch CUDA first, then CuPy if that library is already installed. If no GPU is present, or Torch cannot use a CUDA runtime, the service logs the choice and uses NumPy on CPU. A GPU is not required. `CORPUSFIT_DEVICE=cpu` keeps the CPU path even when a GPU is visible.
 
@@ -229,7 +234,7 @@ The question is chunked with the same rules as documents, embedded with the acti
 
 Both paths score all full-vector candidates in one batched matrix multiply on the CPU, keeping each candidate's best cosine against any question chunk.
 
-The retrieve CLI prints those passages and stage counts. The web ask path surfaces the active retrieval path, per-stage candidate counts, and any fallback notice in the Developer Log, and rewrites the answer with local Qwen chat when available.
+The retrieve CLI prints those passages and stage counts. The web ask path surfaces the active retrieval path, per-stage candidate counts, and any fallback notice in the Developer Log, and rewrites the answer with Claude or local Qwen chat when available.
 
 Score retrieval with synthetic known-item questions built from stored chunks:
 

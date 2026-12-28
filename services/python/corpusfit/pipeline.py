@@ -60,6 +60,12 @@ from corpusfit.pages import (
     measure_files,
 )
 from corpusfit.project import encoder_path
+from corpusfit.claude_chat import (
+    claude_configured,
+    resolve_claude_model,
+    rewrite_with_claude,
+    validate_claude_model,
+)
 from corpusfit.qwen_chat import rewrite_from_passages
 from corpusfit.qwen_embed import qwen_reachable
 from corpusfit.retrieve import (
@@ -827,8 +833,12 @@ def ask_collection(
     session_id: str = "",
     corpus_source: str = CORPUS_SOURCE_USER,
     on_progress: ProgressFn | None = None,
+    claude_model: str | None = None,
 ) -> dict:
-    """Retrieve passages and rewrite the answer with local Qwen chat when available.
+    """Retrieve passages and rewrite the answer with Claude or local Qwen chat.
+
+    Claude answers when ``CLAUDE_API_KEY`` is set; otherwise local Qwen chat
+    is used. ``claude_model`` optionally overrides ``CLAUDE_MODEL``.
 
     Supports querying either the caller's own session corpus (``corpus_source="user"``)
     or the read-only Encyclopedia Britannica (1911) preset (``corpus_source="britannica"``,
@@ -886,6 +896,13 @@ def ask_collection(
         resolved_corpus_id = corpus_id
         corpus_label = f"Collection {resolved_corpus_id}"
 
+    use_claude = claude_configured()
+    selected_claude_model: str | None = None
+    if use_claude:
+        selected_claude_model = resolve_claude_model(claude_model)
+    elif claude_model:
+        validate_claude_model(claude_model)
+
     embed_info = active_embedding_info(qwen_is_reachable=qwen_reachable)
     stub_used = bool(embed_info["stub"])
     embed_provider = str(embed_info["provider"])
@@ -928,8 +945,13 @@ def ask_collection(
     payload["stub_embeddings"] = stub_used
     payload["embedding_provider"] = embed_provider
     payload["embedding_model"] = embed_model
-    rewrite = rewrite_from_passages(question, payload.get("hits") or [])
+    hits = payload.get("hits") or []
+    if selected_claude_model is not None:
+        rewrite = rewrite_with_claude(question, hits, model=selected_claude_model)
+    else:
+        rewrite = rewrite_from_passages(question, hits)
     payload.update(rewrite)
+    payload["rewrite_provider"] = "claude" if use_claude else "qwen"
     elapsed_ms = int((time.perf_counter() - started) * 1000)
     payload["elapsed_ms"] = elapsed_ms
     if payload.get("fallback_reason"):
@@ -970,7 +992,11 @@ def ask_collection(
             type="log",
             stage="rewrite",
             level="info",
-            message=f"Answer rewritten with local chat model {rewrite['rewrite_model']}.",
+            message=(
+                f"Answer written with Claude model {rewrite['rewrite_model']}."
+                if use_claude
+                else f"Answer rewritten with local chat model {rewrite['rewrite_model']}."
+            ),
         )
     elif rewrite["rewrite_fallback"]:
         _emit(
@@ -979,7 +1005,7 @@ def ask_collection(
             stage="rewrite",
             level="warn",
             message=(
-                "Local Qwen rewrite was unavailable "
+                f"{'Claude answer' if use_claude else 'Local Qwen rewrite'} was unavailable "
                 f"({rewrite['rewrite_fallback']}). Showing retrieved passages."
             ),
         )

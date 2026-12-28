@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { toClaudeHealth, type ClaudeHealth } from "@/lib/claude-models";
 import { pingDatabase } from "@/lib/db";
 import { pythonFetch } from "@/lib/python-service";
 
@@ -28,6 +29,7 @@ type PythonHealthResponse = {
   };
   qwen_reachable?: boolean;
   qwen_chat_model?: string;
+  claude?: { configured?: boolean; model?: string | null; error?: string | null };
   database?: { reachable?: boolean; detail?: string };
 };
 
@@ -41,6 +43,9 @@ export async function GET() {
     voyage: VoyageHealth;
     qwenReachable: boolean;
     qwenChatModel: string | null;
+    claude: ClaudeHealth;
+    chatProvider: "claude" | "qwen";
+    chatModel: string | null;
     database: { reachable: boolean; detail: string };
   } = {
     reachable: false,
@@ -57,6 +62,9 @@ export async function GET() {
     },
     qwenReachable: false,
     qwenChatModel: null,
+    claude: toClaudeHealth(),
+    chatProvider: "qwen",
+    chatModel: null,
     database: { reachable: false, detail: "python service unreachable" },
   };
   try {
@@ -88,6 +96,8 @@ export async function GET() {
           : embeddingProvider === "qwen"
             ? "qwen3-embedding:latest"
             : "stub");
+      const claude = toClaudeHealth(payload.claude);
+      const qwenChatModel = payload.qwen_chat_model || null;
       python = {
         reachable: true,
         detail: "ok",
@@ -105,7 +115,10 @@ export async function GET() {
           projectId: payload.voyage?.project_id || null,
         },
         qwenReachable,
-        qwenChatModel: payload.qwen_chat_model || null,
+        qwenChatModel,
+        claude,
+        chatProvider: claude.configured ? "claude" : "qwen",
+        chatModel: claude.configured ? claude.model : qwenChatModel,
         database: {
           reachable: Boolean(payload.database?.reachable),
           detail: payload.database?.detail || "unknown",

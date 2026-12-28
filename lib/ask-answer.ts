@@ -17,6 +17,7 @@ export type AskAnswerInput = {
   retrievalPath?: string;
   rewrittenAnswer?: string | null;
   rewriteFallback?: string | null;
+  rewriteProvider?: "claude" | "qwen";
 };
 
 export function formatPassageAnswer(
@@ -78,8 +79,9 @@ export function formatAskAnswer(input: AskAnswerInput): string {
     thresholdOptions,
   );
   const reason = (input.rewriteFallback || "").trim();
+  const writer = input.rewriteProvider === "claude" ? "Claude answer" : "Local Qwen rewrite";
   const fallback = reason
-    ? `Local Qwen rewrite was unavailable (${reason}), so the answer is the re-ranked passage set.`
-    : "Local Qwen rewrite was unavailable, so the answer is the re-ranked passage set.";
+    ? `${writer} was unavailable (${reason}), so the answer is the re-ranked passage set.`
+    : `${writer} was unavailable, so the answer is the re-ranked passage set.`;
   return `${passages}\n\n${fallback}`;
 }

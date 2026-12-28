@@ -39,6 +39,13 @@ import {
   chunkWindowSummary,
   type DocumentType,
 } from "@/lib/document-types";
+import {
+  claudeModelLabel,
+  isClaudeModel,
+  toClaudeHealth,
+  type ClaudeHealth,
+  type ClaudeModelId,
+} from "@/lib/claude-models";
 import type { LogEntry, LogLevel } from "@/lib/log";
 import {
   createEmbeddingProgressStore,
@@ -65,6 +72,7 @@ type Health = {
     };
     qwenReachable: boolean;
     qwenChatModel: string | null;
+    claude: ClaudeHealth;
     database: { reachable: boolean; detail: string };
   };
   database: { reachable: boolean; detail: string };
@@ -213,6 +221,8 @@ export default function HomePage() {
   const [collectionDirty, setCollectionDirty] = useState(false);
   const [corpusSource, setCorpusSource] = useState<CorpusSource>("user");
   const [answeredSourceLabel, setAnsweredSourceLabel] = useState<string | null>(null);
+  const [claudeOverride, setClaudeOverride] = useState<ClaudeModelId | null>(null);
+  const [answeredModel, setAnsweredModel] = useState<string | null>(null);
   const [question, setQuestion] = useState("");
   const [asking, setAsking] = useState(false);
   const [answer, setAnswer] = useState("");
@@ -342,13 +352,15 @@ export default function HomePage() {
             "health",
             `Voyage AI embeddings active: ${data.python.embeddingModel} (${data.python.embeddingDim}-d${projectLabel}).`,
           );
-          append(
-            data.python.qwenReachable ? "info" : "warn",
-            "health",
-            data.python.qwenReachable
-              ? `Local Qwen chat is reachable (${data.python.qwenChatModel || "qwen3:14b"}).`
-              : "Local Qwen chat is not reachable; retrieval still uses Voyage embeddings and answers will show retrieved passages.",
-          );
+          if (!data.python.claude?.configured) {
+            append(
+              data.python.qwenReachable ? "info" : "warn",
+              "health",
+              data.python.qwenReachable
+                ? `Local Qwen chat is reachable (${data.python.qwenChatModel || "qwen3:14b"}).`
+                : "Local Qwen chat is not reachable; retrieval still uses Voyage embeddings and answers will show retrieved passages.",
+            );
+          }
         } else {
           append(
             data.python.qwenReachable ? "info" : "warn",
@@ -356,6 +368,14 @@ export default function HomePage() {
             data.python.qwenReachable
               ? "Local Qwen is reachable."
               : "Local Qwen is not reachable; stub embeddings will be used if you train.",
+          );
+        }
+        if (data.python.reachable && data.python.claude?.configured) {
+          append(
+            data.python.claude.error ? "error" : "info",
+            "health",
+            data.python.claude.error ||
+              `Claude answers active: ${data.python.claude.model}.`,
           );
         }
         append(
@@ -383,6 +403,7 @@ export default function HomePage() {
             },
             qwenReachable: false,
             qwenChatModel: null,
+            claude: toClaudeHealth(),
             database: { reachable: false, detail: "health check failed" },
           },
           database: { reachable: false, detail: "health check failed" },
@@ -1018,6 +1039,7 @@ export default function HomePage() {
     setAnswer("");
     setHits([]);
     setAnsweredSourceLabel(null);
+    setAnsweredModel(null);
     append("info", "ask", `Question submitted against ${targetLabel}.`);
     const started = performance.now();
     try {
@@ -1028,6 +1050,7 @@ export default function HomePage() {
           question,
           corpusSource: activeSource,
           corpusId: targetCorpusId,
+          ...(claudeActive && selectedClaudeModel ? { claudeModel: selectedClaudeModel } : {}),
         }),
       });
       const payload = await response.json();
@@ -1054,6 +1077,10 @@ export default function HomePage() {
           : payload.corpusLabel || `Collection ${trainedCorpusId}`,
       );
       const retrieval = payload.retrieval || {};
+      const usedClaude = retrieval.rewriteProvider === "claude";
+      setAnsweredModel(
+        retrieval.rewriteUsed && retrieval.rewriteModel ? String(retrieval.rewriteModel) : null,
+      );
       const retrievedDim =
         typeof retrieval.embeddingDim === "number" && retrieval.embeddingDim > 0
           ? retrieval.embeddingDim
@@ -1091,9 +1118,11 @@ export default function HomePage() {
         "info",
         "ask",
         retrieval.rewriteUsed
-          ? `Answer rewritten with local chat model ${retrieval.rewriteModel || "qwen3:14b"}.`
+          ? usedClaude
+            ? `Answer written with Claude model ${retrieval.rewriteModel}.`
+            : `Answer rewritten with local chat model ${retrieval.rewriteModel || "qwen3:14b"}.`
           : retrieval.rewriteFallback
-            ? `Local Qwen rewrite was unavailable (${retrieval.rewriteFallback}). Showing retrieved passages.`
+            ? `${usedClaude ? "Claude answer" : "Local Qwen rewrite"} was unavailable (${retrieval.rewriteFallback}). Showing retrieved passages.`
             : "Answer ready from re-ranked passages.",
       );
     } catch (error) {
@@ -1116,6 +1145,9 @@ export default function HomePage() {
   ]
     .filter(Boolean)
     .join(" ");
+  const claudeHealth = health?.python.claude;
+  const claudeActive = Boolean(health?.python.reachable && claudeHealth?.configured);
+  const selectedClaudeModel = claudeOverride ?? claudeHealth?.model ?? null;
   const qwenStatusText = health
     ? voyageActive
       ? health.python.qwenReachable
@@ -1175,29 +1207,48 @@ export default function HomePage() {
               </span>
             ) : null}
 
-            <span
-              className="status-pill"
-              title={
-                health
-                  ? voyageActive
-                    ? health.python.qwenReachable
-                      ? `Local Qwen chat is reachable (${health.python.qwenChatModel || "qwen3:14b"})`
-                      : "Local Qwen chat not reachable · Voyage retrieval stays active, answers show retrieved passages"
-                    : health.python.qwenReachable
-                      ? "Local Qwen is reachable"
-                      : "Local Qwen not reachable · stub embeddings"
-                  : "Checking local Qwen"
-              }
-            >
+            {claudeActive && claudeHealth ? (
               <span
-                className={`status-dot ${
-                  health ? (health.python.qwenReachable ? "ok" : "warn") : "pending"
-                }`}
-                aria-hidden="true"
-              />
-              <strong>Qwen</strong>
-              <span>{qwenStatusText}</span>
-            </span>
+                className="status-pill"
+                title={
+                  claudeHealth.error ||
+                  `Claude answers configured · default ${claudeHealth.model}`
+                }
+              >
+                <span
+                  className={`status-dot ${claudeHealth.error ? "error" : "ok"}`}
+                  aria-hidden="true"
+                />
+                <strong>Claude</strong>
+                <span>{claudeHealth.model || "invalid model"}</span>
+              </span>
+            ) : null}
+
+            {voyageActive && claudeActive ? null : (
+              <span
+                className="status-pill"
+                title={
+                  health
+                    ? voyageActive
+                      ? health.python.qwenReachable
+                        ? `Local Qwen chat is reachable (${health.python.qwenChatModel || "qwen3:14b"})`
+                        : "Local Qwen chat not reachable · Voyage retrieval stays active, answers show retrieved passages"
+                      : health.python.qwenReachable
+                        ? "Local Qwen is reachable"
+                        : "Local Qwen not reachable · stub embeddings"
+                    : "Checking local Qwen"
+                }
+              >
+                <span
+                  className={`status-dot ${
+                    health ? (health.python.qwenReachable ? "ok" : "warn") : "pending"
+                  }`}
+                  aria-hidden="true"
+                />
+                <strong>Qwen</strong>
+                <span>{qwenStatusText}</span>
+              </span>
+            )}
 
             <span
               className="status-pill"
@@ -1523,11 +1574,13 @@ export default function HomePage() {
                   </div>
                   <span className="panel-meta">
                     {questionsLeft} of {QUESTION_DAILY_LIMIT} left ·{" "}
-                    {health && !health.python.qwenReachable
-                      ? voyageActive
-                        ? "passages only"
-                        : "stub passages"
-                      : "Qwen rewrite"}
+                    {claudeActive
+                      ? "Claude answer"
+                      : health && !health.python.qwenReachable
+                        ? voyageActive
+                          ? "passages only"
+                          : "stub passages"
+                        : "Qwen rewrite"}
                   </span>
                 </div>
                 <div
@@ -1579,7 +1632,50 @@ export default function HomePage() {
                     ready immediately without uploading or training documents.
                   </p>
                 ) : null}
-                {health && !health.python.qwenReachable ? (
+                {claudeActive && claudeHealth ? (
+                  <div className="query-source-bar claude-model-bar">
+                    <label htmlFor="claude-model" className="query-source-label">
+                      Model
+                    </label>
+                    <select
+                      id="claude-model"
+                      className="claude-model-select"
+                      value={selectedClaudeModel ?? ""}
+                      disabled={asking}
+                      onChange={(event) => {
+                        const next = event.target.value;
+                        if (isClaudeModel(next)) {
+                          setClaudeOverride(next);
+                          append("info", "ask", `Claude model switched to ${next}.`);
+                        }
+                      }}
+                    >
+                      {selectedClaudeModel ? null : (
+                        <option value="" disabled>
+                          Choose a Claude model
+                        </option>
+                      )}
+                      {claudeHealth.models.map((model) => (
+                        <option key={model.id} value={model.id}>
+                          {model.label} ({model.id})
+                          {model.id === claudeHealth.model ? " · default" : ""}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                ) : null}
+                {claudeActive && claudeHealth?.error && !selectedClaudeModel ? (
+                  <p className="banner error" role="alert">
+                    {claudeHealth.error}
+                  </p>
+                ) : null}
+                {claudeActive && health && !health.python.qwenReachable && !voyageActive ? (
+                  <p className="hint">
+                    Local Qwen is down; retrieval uses stub embeddings and Claude writes the
+                    answer.
+                  </p>
+                ) : null}
+                {health && !claudeActive && !health.python.qwenReachable ? (
                   <p className="hint">
                     {voyageActive
                       ? `Local Qwen chat is down; retrieval uses Voyage (${health.python.embeddingModel}) embeddings and falls back to retrieved passages.`
@@ -1638,6 +1734,14 @@ export default function HomePage() {
                     ) : isBritannica ? (
                       <span className="pill-badge">
                         Britannica 1911 · corpus #{BRITANNICA_CORPUS_ID}
+                      </span>
+                    ) : null}
+                    {answer && answeredModel ? (
+                      <span
+                        className="pill-badge answer-model-badge"
+                        title={`Answered by ${claudeModelLabel(answeredModel)}`}
+                      >
+                        Answered by {answeredModel}
                       </span>
                     ) : null}
                     {answer && hits.length > 0 ? (
