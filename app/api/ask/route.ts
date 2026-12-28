@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { formatAskAnswer, type AskHit } from "@/lib/ask-answer";
+import { ClaudeModelError, parseClaudeModel } from "@/lib/claude-models";
 import {
   AskTargetError,
   resolveAskTarget,
@@ -31,6 +32,8 @@ export async function POST(request: Request) {
     corpus_id?: unknown;
     corpusSource?: unknown;
     corpus_source?: unknown;
+    claudeModel?: unknown;
+    claude_model?: unknown;
   };
   const question = (body.question || "").trim();
   const cookieStore = await cookies();
@@ -68,6 +71,16 @@ export async function POST(request: Request) {
     );
   }
 
+  let claudeModel;
+  try {
+    claudeModel = parseClaudeModel(body.claudeModel ?? body.claude_model);
+  } catch (error) {
+    if (error instanceof ClaudeModelError) {
+      return attachSession(NextResponse.json({ error: error.message }, { status: 400 }));
+    }
+    throw error;
+  }
+
   const quota = await readQuota(sessionId);
   if (!canAskQuestion(quota.used)) {
     return attachSession(
@@ -90,6 +103,7 @@ export async function POST(request: Request) {
         corpus_id: target.corpusId,
         corpus_source: target.corpusSource,
         session_id: sessionId,
+        ...(claudeModel ? { claude_model: claudeModel } : {}),
       }),
     });
     const payload = (await response.json().catch(() => ({}))) as {
@@ -115,6 +129,7 @@ export async function POST(request: Request) {
       rewritten_answer?: string | null;
       rewrite_used?: boolean;
       rewrite_model?: string | null;
+      rewrite_provider?: string;
       rewrite_fallback?: string | null;
     };
     if (!response.ok) {
@@ -139,6 +154,7 @@ export async function POST(request: Request) {
     const nextQuota = await consumeQuestion(sessionId);
     const hits = payload.hits || [];
     const rewriteUsed = Boolean(payload.rewrite_used && payload.rewritten_answer);
+    const rewriteProvider = payload.rewrite_provider === "claude" ? "claude" : "qwen";
     const embeddingDim =
       typeof payload.embedding_dim === "number" && payload.embedding_dim > 0
         ? payload.embedding_dim
@@ -155,6 +171,7 @@ export async function POST(request: Request) {
           retrievalPath: payload.retrieval_path,
           rewrittenAnswer: rewriteUsed ? payload.rewritten_answer : null,
           rewriteFallback: payload.rewrite_fallback,
+          rewriteProvider,
         }),
         hits,
         quota: nextQuota,
@@ -179,6 +196,7 @@ export async function POST(request: Request) {
           embeddingProvider: payload.embedding_provider || null,
           embeddingModel: payload.embedding_model || null,
           rewriteUsed,
+          rewriteProvider,
           rewriteModel: payload.rewrite_model || null,
           rewriteFallback: payload.rewrite_fallback || null,
           elapsedMs: payload.elapsed_ms ?? Date.now() - embedStarted,

@@ -26,6 +26,7 @@ from corpusfit import (
 )
 from corpusfit.autoencoder import Autoencoder
 from corpusfit.chunk import parse_document_types_values
+from corpusfit.claude_chat import ClaudeModelError, claude_info, validate_claude_model
 from corpusfit.crawl import (
     CrawlError,
     DEFAULT_MAX_DEPTH,
@@ -138,6 +139,7 @@ class AskRequest(BaseModel):
     corpus_id: int | None = None
     session_id: str = ""
     corpus_source: Literal["user", "britannica"] = CORPUS_SOURCE_USER
+    claude_model: str | None = None
 
 
 class CrawlRequest(BaseModel):
@@ -212,6 +214,7 @@ def health() -> dict:
     database = _database_status()
     qwen_up = qwen_reachable()
     embed_info = active_embedding_info(qwen_is_reachable=qwen_up)
+    claude = claude_info()
     return {
         "ok": True,
         "embedding_dim": embed_info["dim"],
@@ -222,6 +225,9 @@ def health() -> dict:
         "encoder_dir": str(ENCODER_DIR),
         "qwen_reachable": qwen_up,
         "qwen_chat_model": chat_model(),
+        "claude": claude,
+        "chat_provider": "claude" if claude["configured"] else "qwen",
+        "chat_model": claude["model"] if claude["configured"] else chat_model(),
         "database": database,
         "compute": selected_device_info(),
     }
@@ -534,17 +540,25 @@ async def collections_increment(
 @app.post("/retrieve")
 @app.post("/ask")
 def retrieve_http(payload: AskRequest) -> dict:
-    """Retrieve ranked passages and, when local Qwen chat is available, rewrite the answer."""
+    """Retrieve ranked passages and rewrite the answer with Claude or local Qwen chat."""
     question = payload.question.strip()
     if not question:
         raise HTTPException(status_code=400, detail="A question is required.")
     try:
+        model_kwargs = (
+            {"claude_model": validate_claude_model(payload.claude_model)}
+            if payload.claude_model
+            else {}
+        )
         return ask_collection(
             question,
             payload.corpus_id,
             session_id=payload.session_id,
             corpus_source=payload.corpus_source,
+            **model_kwargs,
         )
+    except ClaudeModelError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except UnauthorizedCorpusError as exc:
         raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ProtectedCorpusError as exc:

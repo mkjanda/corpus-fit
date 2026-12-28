@@ -578,6 +578,7 @@ class ProviderSelectionAndDimensionPipelineTests(unittest.TestCase):
             patch("corpusfit.ingest.corpus_session_id", return_value="sess-v"),
             patch("corpusfit.pipeline.pipeline_embed_texts", side_effect=fake_pipeline_embed),
             patch("corpusfit.pipeline.retrieve", side_effect=fake_retrieve),
+            patch("corpusfit.pipeline.claude_configured", return_value=False),
             patch(
                 "corpusfit.pipeline.rewrite_from_passages",
                 return_value={

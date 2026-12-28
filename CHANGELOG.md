@@ -4,6 +4,12 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Claude answer generation
+
+- Added `services/python/corpusfit/claude_chat.py`. When `CLAUDE_API_KEY` is set in the process environment or repo-root `.env.local`, the ask path sends the existing answer prompt to Claude's Messages API. Local Qwen chat remains the provider when the key is absent. The key is never logged or returned.
+- `CLAUDE_MODEL` sets the default Claude model (`claude-sonnet-5-6` when unset). A **Model** selector in `03 Ask a question` overrides it per question. Next.js and the Python service only accept `claude-sonnet-5-6`, `claude-opus-5-6`, `claude-haiku-5-5`, and `claude-fable-5-2`.
+- The answer panel shows which model wrote the answer, and `/health` and `/api/health` report Claude status and the active chat provider.
+
 ### Optional base path
 
 - Added `NEXT_PUBLIC_BASE_PATH` to serve CorpusFit under a sub-path such as `/corpusfit`. `next.config.ts` uses it as `basePath`, `withBasePath` in `lib/base-path.ts` prefixes the page's `/api` requests, and session cookies are scoped to it. When unset, the app stays at `/`.

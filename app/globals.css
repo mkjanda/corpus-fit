@@ -909,6 +909,20 @@ button:disabled {
   color: var(--accent-text);
 }
 
+.claude-model-select {
+  flex: 1 1 16rem;
+  width: auto;
+  min-width: 0;
+  max-width: 30rem;
+  padding: 0.38rem 0.7rem;
+  font-size: 0.95rem;
+}
+
+.answer-model-badge {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
 .answer-badges {
   display: flex;
   flex-wrap: wrap;

@@ -78,6 +78,7 @@ class BritannicaQueryAndAuthTests(unittest.TestCase):
             ),
             patch("corpusfit.embed.voyage_configured", return_value=False),
             patch("corpusfit.pipeline.qwen_reachable", return_value=False),
+            patch("corpusfit.pipeline.claude_configured", return_value=False),
             patch("corpusfit.pipeline.retrieve", return_value=fake_result) as retrieve_mock,
             patch(
                 "corpusfit.pipeline.rewrite_from_passages",
