@@ -196,7 +196,15 @@ python -m corpusfit.fit --corpus-id 1
 
 # Recalculate chunks.vector_256 and then chunks.vector_32
 python -m corpusfit.fit --corpus-id 1 --stage both
+
+# Re-embed stored chunks.body with the current provider (Voyage voyage-4-large / 1024-d)
+# into chunks.vector_full CFV1 float32 blobs. Resume-safe: skips rows that already
+# have vector_full. Does not delete the corpus, change chunk text, or overwrite
+# vector_1500 / vector_256 / vector_32. Allowed for corpus id 1.
+python -m corpusfit.fit --corpus-id 1 --reembed
 ```
+
+`--reembed` requires `--corpus-id` and cannot be combined with `--stage` or `--verify-256`. It uses the active provider's paid-rate batch size (Voyage default 128) and retries HTTP 429. If `chunks.vector_full` is missing, the command fails with a clear error instead of writing 1024-d values into `vector_1500`. After a successful re-embed, retrain with `--stage both` so `{corpus_id}.npz` matches the new 1024-d width.
 
 The 256-d network (`D → ... → 256`, e.g. `1500 → 1024 → 512 → 256` or `1024 → 768 → 512 → 256`) and the staged 32-d stepdown (`256 → 128 → 64 → 32`, with internal L2-normalization of `vector_256` inputs and a signed linear 32-d bottleneck) are trained with reconstruction loss. Encoders and checkpoints are saved under `services/python/var/encoders` (`{corpus_id}.npz` / `{corpus_id}.train.npz` and `{corpus_id}.32.npz` / `{corpus_id}.32.train.npz`). Each corpus is fitted on its own embeddings only. New web builds and incremental trains automatically populate both `vector_256` and `vector_32`.
 

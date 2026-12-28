@@ -24,6 +24,7 @@ CLI, from ``services/python``::
     python -m corpusfit.fit --corpus-id 1 --stage 32
     python -m corpusfit.fit --corpus-id 1 --verify-256
     python -m corpusfit.fit --corpus-id 1 --stage both
+    python -m corpusfit.fit --corpus-id 1 --reembed
 """
 
 from __future__ import annotations
@@ -1505,7 +1506,8 @@ def build_parser() -> argparse.ArgumentParser:
         prog="python -m corpusfit.fit",
         description=(
             "Train per-corpus bottleneck autoencoders and write chunks.vector_256 "
-            "and/or staged 256->32 chunks.vector_32."
+            "and/or staged 256->32 chunks.vector_32. Pass --reembed to rewrite "
+            "stored chunk bodies as current-provider chunks.vector_full blobs."
         ),
     )
     parser.add_argument(
@@ -1534,6 +1536,26 @@ def build_parser() -> argparse.ArgumentParser:
             "Sample stored chunks.vector_256 and check whether {corpus_id}.npz on "
             "disk reproduces it. When passed without --stage, runs read-only "
             "verification without training."
+        ),
+    )
+    parser.add_argument(
+        "--reembed",
+        action="store_true",
+        help=(
+            "Re-embed existing chunks.body rows with the current provider and "
+            "write chunks.vector_full CFV1 float32 blobs. Skips rows that already "
+            "have vector_full. Requires --corpus-id. Does not delete the corpus, "
+            "change chunk text, or overwrite vector_1500 / vector_256 / vector_32. "
+            "Allowed for corpus id 1. Cannot be combined with --stage or --verify-256."
+        ),
+    )
+    parser.add_argument(
+        "--reembed-batch-size",
+        type=int,
+        default=None,
+        help=(
+            "Chunks per re-embed read/embed page. Default: the active provider "
+            "batch size (Voyage paid-rate default 128)."
         ),
     )
     parser.add_argument(
@@ -1566,6 +1588,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     if str(_SERVICE_ROOT) not in sys.path:
         sys.path.insert(0, str(_SERVICE_ROOT))
     try:
+        if args.reembed:
+            if args.stage is not None or args.verify_256:
+                raise ValueError(
+                    "--reembed cannot be combined with --stage or --verify-256"
+                )
+            if not args.corpus_ids:
+                raise ValueError("--reembed requires --corpus-id")
+            from corpusfit.reembed import reembed_collections
+
+            def _on_reembed_progress(event: dict) -> None:
+                print(event.get("message") or event, flush=True)
+
+            reembed_results = reembed_collections(
+                args.corpus_ids,
+                page_size=args.reembed_batch_size,
+                on_progress=_on_reembed_progress,
+            )
+            for item in reembed_results:
+                dim_part = (
+                    f" dim={item.embedding_dim}"
+                    if item.embedding_dim is not None
+                    else ""
+                )
+                print(
+                    f"reembed corpus_id={item.corpus_id} written={item.written} "
+                    f"skipped={item.skipped} remaining={item.remaining} "
+                    f"total={item.total} provider={item.provider} "
+                    f"model={item.model}{dim_part}"
+                )
+            return 0 if all(item.remaining == 0 for item in reembed_results) else 3
+
         if args.verify_256:
             verify_results = verify_collections_256(
                 args.corpus_ids,

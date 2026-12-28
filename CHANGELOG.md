@@ -4,6 +4,13 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Voyage re-embed CLI for stored chunk bodies
+
+- Added `python -m corpusfit.fit --corpus-id <id> --reembed` (`services/python/corpusfit/reembed.py`, `fit.py`) to read existing `chunks.body` rows, embed them with the current provider (Voyage `voyage-4-large` / 1024-d when configured), and write `chunks.vector_full` as `CFV1` float32 blobs.
+- Resume-safe: skips rows that already have `vector_full`. Does not delete the corpus, change chunk text, or overwrite `vector_1500`, `vector_256`, or `vector_32`. Allowed for corpus id 1 even though UI ingest protects that collection.
+- Uses the active provider's paid-rate batch size (Voyage default 128) and relies on Voyage HTTP 429 retries rather than hard-coding the unpaid 3 RPM pace.
+- Fails with a clear error when `chunks.vector_full` is missing instead of writing 1024-d values into `vector_1500`.
+
 ### Session-cookie corpus restore and two-week expiry
 
 - When a browser `GET /api/session` includes the existing `corpusfit_session` cookie, CorpusFit loads that session’s corpus from MariaDB and restores documents, page counts, training readiness, and ask readiness (`lib/session-corpus.ts`, `app/api/session/route.ts`, `app/page.tsx`). Reloading the page reuses the saved collection and does not create a new empty corpus.
