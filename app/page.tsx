@@ -1,6 +1,7 @@
 "use client";
 
 import { DragEvent, FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import AnswerMarkdown from "@/app/components/AnswerMarkdown";
 import DeveloperLog from "@/app/components/DeveloperLog";
 import EmbeddingProgressBar from "@/app/components/EmbeddingProgressBar";
 import { withBasePath } from "@/lib/base-path";
@@ -251,6 +252,7 @@ export default function HomePage() {
   const [question, setQuestion] = useState("");
   const [asking, setAsking] = useState(false);
   const [answer, setAnswer] = useState("");
+  const [answerIsMarkdown, setAnswerIsMarkdown] = useState(false);
   const [hits, setHits] = useState<Hit[]>([]);
   const [hitEmbeddingDim, setHitEmbeddingDim] = useState<number | null>(null);
   const [askError, setAskError] = useState("");
@@ -1215,6 +1217,8 @@ export default function HomePage() {
         return;
       }
       setAnswer(payload.answer || "");
+      // Passage fallbacks stay plain text so raw chunks are not reformatted.
+      setAnswerIsMarkdown(Boolean(payload.retrieval?.rewriteUsed && payload.hits?.length));
       setHits(payload.hits || []);
       setAnsweredSourceLabel(
         activeSource === "britannica"
@@ -1911,7 +1915,11 @@ export default function HomePage() {
                     tabIndex={0}
                     aria-label="Answer and cited passages"
                   >
-                    <p className="answer">{answer}</p>
+                    {answerIsMarkdown ? (
+                      <AnswerMarkdown source={answer} />
+                    ) : (
+                      <p className="answer">{answer}</p>
+                    )}
                     {hits.length > 0 ? (
                       <div className="hits-section">
                         <p className="hits-heading">Retrieved passages</p>

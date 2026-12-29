@@ -1006,6 +1006,162 @@ button:disabled {
   overflow-wrap: anywhere;
 }
 
+.answer-markdown {
+  white-space: normal;
+}
+
+.answer-markdown > :first-child {
+  margin-top: 0;
+}
+
+.answer-markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.answer-markdown p,
+.answer-markdown ul,
+.answer-markdown ol,
+.answer-markdown blockquote,
+.answer-markdown pre,
+.answer-table {
+  margin: 0 0 0.8em;
+}
+
+.answer-markdown h3,
+.answer-markdown h4,
+.answer-markdown h5,
+.answer-markdown h6 {
+  margin: 1.1em 0 0.45em;
+  font-family: var(--font-display-stack);
+  font-weight: 500;
+  line-height: 1.3;
+  color: var(--fg);
+}
+
+.answer-markdown h3 {
+  font-size: 1.3rem;
+}
+
+.answer-markdown h4 {
+  font-size: 1.2rem;
+}
+
+.answer-markdown h5,
+.answer-markdown h6 {
+  font-size: 1.1rem;
+}
+
+.answer-markdown strong {
+  font-weight: 650;
+  color: var(--paper);
+}
+
+.answer-markdown ul,
+.answer-markdown ol {
+  padding-left: 1.4em;
+}
+
+.answer-markdown li + li {
+  margin-top: 0.3em;
+}
+
+.answer-markdown li::marker {
+  color: var(--accent-text);
+}
+
+.answer-markdown li > ul,
+.answer-markdown li > ol,
+.answer-markdown li > p {
+  margin: 0.3em 0;
+}
+
+.answer-markdown .contains-task-list {
+  padding-left: 0.4em;
+  list-style: none;
+}
+
+.answer-markdown input[type="checkbox"] {
+  margin: 0 0.45em 0 0;
+  accent-color: var(--accent);
+}
+
+.answer-markdown a {
+  color: var(--accent-text);
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}
+
+.answer-markdown a:hover,
+.answer-markdown a:focus-visible {
+  color: var(--ok);
+}
+
+.answer-markdown blockquote {
+  padding: 0.1em 0 0.1em 0.9em;
+  border-left: 2px solid var(--border-strong);
+  color: #cdd5d0;
+}
+
+.answer-markdown blockquote > :last-child {
+  margin-bottom: 0;
+}
+
+.answer-markdown code {
+  padding: 0.1em 0.35em;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg-subtle);
+  font-family: var(--font-mono-stack);
+  font-size: 0.84em;
+}
+
+.answer-markdown pre {
+  padding: 0.75rem 0.9rem;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-elevated);
+  line-height: 1.5;
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+.answer-markdown pre code {
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+.answer-markdown hr {
+  margin: 1em 0;
+  border: 0;
+  border-top: 1px solid var(--border-strong);
+}
+
+.answer-table {
+  overflow-x: auto;
+}
+
+.answer-markdown table {
+  border-collapse: collapse;
+  font-family: var(--font-sans-stack);
+  font-size: 1rem;
+  line-height: 1.45;
+  overflow-wrap: normal;
+}
+
+.answer-markdown th,
+.answer-markdown td {
+  padding: 0.4rem 0.7rem;
+  border: 1px solid var(--border-strong);
+  text-align: left;
+}
+
+.answer-markdown th {
+  background: var(--bg-subtle);
+  font-weight: 600;
+}
+
 .hits-section {
   margin-top: 1.2rem;
   padding-top: 1rem;
