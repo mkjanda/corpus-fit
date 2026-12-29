@@ -18,6 +18,7 @@ export type VoyageHealth = {
 
 type PythonHealthResponse = {
   embedding_dim?: number;
+  pca_chunk_threshold?: number;
   embedding_provider?: EmbeddingProvider;
   embedding_model?: string;
   voyage?: {
@@ -47,6 +48,7 @@ export async function GET() {
     chatProvider: "claude" | "qwen";
     chatModel: string | null;
     database: { reachable: boolean; detail: string };
+    pcaChunkThreshold?: number;
   } = {
     reachable: false,
     detail: "unreachable",
@@ -115,6 +117,9 @@ export async function GET() {
           projectId: payload.voyage?.project_id || null,
         },
         qwenReachable,
+        ...(typeof payload.pca_chunk_threshold === "number"
+          ? { pcaChunkThreshold: payload.pca_chunk_threshold }
+          : {}),
         qwenChatModel,
         claude,
         chatProvider: claude.configured ? "claude" : "qwen",

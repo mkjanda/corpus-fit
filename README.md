@@ -2,7 +2,7 @@
 
 Per-collection embedding compression for document question-answering.
 
-CorpusFit lets a user upload a document collection, train a collection-specific autoencoder, and ask questions against those pages. Each collection is embedded, then fitted with its own bottleneck autoencoder that projects the original high-dimensional embeddings onto a lower-dimensional non-linear manifold. Retrieval uses the reduced vectors for speed and re-ranks with the original embeddings for precision.
+CorpusFit lets a user upload a document collection, fit a collection-specific PCA-256 projection, and ask questions against those pages. Large collections use the reduced vectors for speed and re-rank with the original embeddings for precision. Small collections search the original embeddings directly.
 
 The intended default collection is the 1911 Encyclopædia Britannica. That encoder and index are not shipped in this repository. User collections are trained independently and never mixed with Britannica or with another session.
 
@@ -10,8 +10,8 @@ The intended default collection is the 1911 Encyclopædia Britannica. That encod
 
 - Training page at `/`: upload documents or fetch/crawl webpages, train a collection, ask questions against your own documents or **The Encyclopedia Britannica (1911)** (`corpus_id = 1`, ready immediately with no upload required), and read a rewritten answer plus the retrieved passages
 - User collections from PDF, Word (`.docx`), Markdown, plain text, tab-delimited (`.tab`) files, and fetched/crawled webpages (Playwright headless Chromium DOM extraction with HTML fallback, same-domain BFS link crawling, and SSRF protection)
-- Incremental addition to a trained user collection fine-tunes that collection only
-- Two-stage retrieval: 256-dimensional manifold search followed by full-dimension re-ranking (`1024-d` with Voyage `voyage-4-large` by default, or `1500-d` with local Qwen)
+- Incremental addition to a trained user collection refits that collection's PCA-256 projection only
+- Size-aware retrieval: exact full-dimension search up to 10,000 chunks, and the top 200 PCA-256 candidates followed by full-dimension re-ranking above that (`1024-d` with Voyage `voyage-4-large` by default, or `1500-d` with local Qwen)
 - On-screen developer log with selectable verbosity (`error`, `warn`, `info`, `debug`) and color-coded levels
 - Session identity via a long-lived httpOnly cookie
 - Reloading the training page with that cookie restores the session’s saved collection from MariaDB
@@ -26,13 +26,14 @@ When `VOYAGE_API_KEY` is configured (in the environment or repo-root `.env.local
 ```
 documents → clean → chunk → embed (Voyage 1024-d / Qwen 1500-d)
                               ↓
-                    train collection autoencoder
+                    fit collection PCA-256 projection
                               ↓
                     project → store 256-d vectors
                               ↓
-question → embed → project → 256-d nearest neighbors
+question → embed → project → top 200 PCA-256 neighbors (over 10,000 chunks)
                               ↓
-                    re-rank with full-dimension cosine
+                    rank with full-dimension cosine
+                    (10,000 chunks or fewer: search all of them)
                               ↓
                     top passages
                               ↓
@@ -40,9 +41,9 @@ question → embed → project → 256-d nearest neighbors
                     (fallback: show passages)
 ```
 
-The autoencoder is a small feed-forward bottleneck network (`1024 → 768 → 512 → 256` for default Voyage `1024-d` embeddings, `2048 → 1024 → 512 → 256` for `2048-d`, or `1500 → 1024 → 512 → 256` for local Qwen `1500-d`) trained with reconstruction loss on the collection’s own embeddings. The non-linear bottleneck preserves nearest-neighbor structure more faithfully than a linear projection of the same rank for many document sets. The encoder is retained; the decoder is discarded after training. Every user collection receives its own encoder trained only on its embeddings, and saved `.npz` encoders record their input width automatically.
+Each collection's projection is a mean-centered principal component analysis of its own full embeddings: the corpus mean is subtracted and the result is multiplied by the leading 256 principal directions. A collection with fewer than 257 chunks has at most `chunks - 1` directions, and the remaining 256-d coordinates are zero. The mean and projection are saved in `{corpus_id}.npz`.
 
-Reduced vectors (`chunks.vector_256`) and original full embeddings (`chunks.vector_full` for Voyage / non-1500-d widths, `chunks.vector_1500` for 1500-d Qwen) are both stored. At query time the 256-d index supplies candidates; the original full-dimension vectors re-rank them.
+Reduced vectors (`chunks.vector_256`) and original full embeddings (`chunks.vector_full` for Voyage / non-1500-d widths, `chunks.vector_1500` for 1500-d Qwen) are both stored. Final ranking always uses the full-dimension vectors.
 
 ## Training page
 
@@ -60,26 +61,26 @@ After a collection has been trained, new documents can be added and trained agai
 
 New documents are converted, chunked, and embedded, then stored under the existing `corpus_id`. Documents and chunks that were already in the collection stay.
 
-Incremental training continues from the saved autoencoder weights for that corpus. It fine-tunes on the new chunk vectors plus a replay sample of the existing vectors, then saves the updated encoder. If the encoder changes, every chunk in that corpus is re-projected to 256 dimensions so retrieval stays consistent. Query-time ranking, the 0.45 manifold filter, and the dropoff cutoff are unchanged.
+Incremental training refits the PCA-256 projection on all old and new chunk embeddings for that corpus. If the projection changes, every chunk in that corpus is re-projected to 256 dimensions so retrieval stays consistent. A collection still fitted with a legacy autoencoder is converted to PCA-256.
 
 ## Developer log
 
-The interface includes a developer log that records uploads, webpage crawls (engine used: headless Chromium vs HTML fallback, pages extracted, same-domain links discovered and followed, skipped URLs or budget stops), removals, page-limit checks, training progress, incremental training, retrieval steps, question counts, timings, and errors. Training records the reconstruction loss from comparing the forward-pass input matrix with the decoder reconstruction. A question records the nearest-neighbor 256-d candidate count and each kept hit's 256-d and 1500-d scores. On laptop and desktop widths (`960px` and wider), the log stays open in a bottom dock sized so 8–12 entries remain visible alongside the two-column workspace while long answers and cited passages scroll inside the answer panel. On phone widths (`<= 700px`), the log collapses by default into a compact bottom bar with a live latest-entry preview and expands into a scrollable drawer on demand. Verbosity is selectable (`error`, `warn`, `info`, `debug`). Choosing a level shows that level and every stricter one. Entries are color-coded by level. The log can be cleared.
+The interface includes a developer log that records uploads, webpage crawls (engine used: headless Chromium vs HTML fallback, pages extracted, same-domain links discovered and followed, skipped URLs or budget stops), removals, page-limit checks, training progress, incremental training, retrieval steps, question counts, timings, and errors. Training records the PCA reconstruction loss. A question records the retrieval path, the candidate count, and each kept hit's 256-d and full-vector scores. On laptop and desktop widths (`960px` and wider), the log stays open in a bottom dock sized so 8–12 entries remain visible alongside the two-column workspace while long answers and cited passages scroll inside the answer panel. On phone widths (`<= 700px`), the log collapses by default into a compact bottom bar with a live latest-entry preview and expands into a scrollable drawer on demand. Verbosity is selectable (`error`, `warn`, `info`, `debug`). Choosing a level shows that level and every stricter one. Entries are color-coded by level. The log can be cleared.
 
 ### Training and retrieval statistics
 
 `services/python/corpusfit/metrics.py` records read-only statistics and writes them to the `corpusfit.metrics` logger. The same statistics appear in the developer log and in the `corpusfit.fit` and `corpusfit.retrieve` CLI output.
 
-- **Training** reports the run configuration, per-epoch and final variance explained, the PCA ceiling at the same rank, relative weight change, dead and active ReLU units, how much the projected vectors share one direction, neighbor-preservation recall@10 and @100, and training and projection time. A warning is shown when variance explained is below 80% of PCA's or neighbor recall@100 is below 0.9.
-- **Retrieval** reports each filter's pass fraction, stage timings, 256-d score spread, each kept hit's margin above the 256-d cutoff and its rank in the 256-d ordering, the rank correlation between 256-d and full-vector scores, full-vector score percentiles, the keep cutoff, nonzero 256-d units in the question, and separate retrieval and answer times. A warning is shown when a filter stage returns nothing or a kept hit ranks in the bottom 10% of the 256-d candidates.
+- **Training** reports the PCA configuration, variance explained, the number of fitted and zero-padded components, the components needed for 80% of the variance, how much the projected vectors share one direction, neighbor-preservation recall@10, @100, and @200, and fit and projection time. Incremental fits also report the previous projection's variance explained on the combined corpus, subspace overlap, and mean shift. On collections over 10,000 chunks, a warning is shown when neighbor recall@200 is below 0.9.
+- **Retrieval** reports the search mode, stage timings, full-vector score percentiles, the keep cutoff, and separate retrieval and answer times. The PCA-256 path also reports the candidate fraction, 256-d score spread, each kept hit's margin above the lowest candidate score and its rank in the 256-d ordering, and the rank correlation between 256-d and full-vector scores. A warning is shown when a kept hit ranks in the bottom 10% of the 256-d candidates.
 
 Training statistics use fixed-size samples. They contain only aggregate numbers and configuration, and they do not change training or retrieval results.
 
 ## Stack
 
 - Next.js (React) frontend and API routes
-- Python service for page counts, ingest, training, projection, and retrieval. Linux `pip install torch` installs a CUDA-capable wheel. Windows `pip install torch` installs a CPU-only wheel, so a Windows NVIDIA GPU needs the CUDA Torch index. A usable CUDA GPU is used for autoencoder training, projection, and the in-process 256-d retrieval filter; otherwise those steps stay on CPU. Full-vector retrieval scoring always runs as one batched CPU matrix multiply
-- MariaDB for corpus, document, and chunk rows, including full-dimension embeddings (`chunks.vector_full` / `chunks.vector_1500`) and `256-d` manifold vectors (`chunks.vector_256`)
+- Python service for page counts, ingest, training, projection, and retrieval. Linux `pip install torch` installs a CUDA-capable wheel. Windows `pip install torch` installs a CPU-only wheel, so a Windows NVIDIA GPU needs the CUDA Torch index. PCA fitting and projection run on CPU. A usable CUDA GPU is still used for legacy autoencoder projection and the legacy 256-d retrieval filter. Full-vector retrieval scoring always runs as one batched CPU matrix multiply
+- MariaDB for corpus, document, and chunk rows, including full-dimension embeddings (`chunks.vector_full` / `chunks.vector_1500`) and `256-d` PCA vectors (`chunks.vector_256`)
 - Voyage AI (`https://api.voyageai.com/v1/embeddings`) when `VOYAGE_API_KEY` is configured: defaults to `voyage-4-large` (`1024-d`, Matryoshka `256`/`512`/`1024`/`2048`), sending `input_type="document"` for corpus chunks and `input_type="query"` for questions, with token- and item-bounded batching plus retry/backoff on HTTP 429/5xx
 - Claude (`https://api.anthropic.com/v1/messages`) when `CLAUDE_API_KEY` is configured: writes the answer from the retrieved passages. Supported models are `claude-sonnet-5-6` (default), `claude-opus-5-6`, `claude-haiku-5-5`, and `claude-fable-5-2`
 - Local Qwen at `http://127.0.0.1:11434`: answer rewrite with `QWEN_CHAT_MODEL` (default `qwen3:14b`) when Claude is not configured and fallback embeddings with `QWEN_EMBED_MODEL` (default `qwen3-embedding:latest`, `1500-d`) when Voyage is not configured. Chat and local Qwen embeddings stay on that local Ollama host and port. If neither Voyage nor local Qwen is available, the web train and ask paths use deterministic stub vectors and say so. If chat is unreachable, ask falls back to the retrieved passages
@@ -183,7 +184,7 @@ python -c "import torch; print(torch.__version__, torch.version.cuda, torch.cuda
 
 A Windows GPU install should print a `+cu132` version. If the NVIDIA driver is older than CUDA 13.2, use the matching index from the PyTorch install selector instead of `cu132`.
 
-The service listens on http://127.0.0.1:8000 and exposes `/health`, `/embed`, `/train`, `/project`, `/pages`, `/crawl`, `/collections/build`, `/collections/increment`, `/ask`, and `/retrieve`. `/health` reports the selected compute device, the configured chat model, and Claude status. Until a third-party embedding model is configured, `/embed` returns deterministic stub vectors for local pipeline checks. The web train path calls local Qwen embeddings when that service is reachable. After retrieval, the web ask path rewrites the answer with Claude when configured, or with the local chat model when Ollama lists that model. Local Qwen stays on Ollama at `http://127.0.0.1:11434`; CorpusFit does not reimplement those embeddings or the chat model. If that process already uses the GPU, autoencoder training, projection, and in-process matrix work still use CUDA when Torch can allocate on it.
+The service listens on http://127.0.0.1:8000 and exposes `/health`, `/embed`, `/train`, `/project`, `/pages`, `/crawl`, `/collections/build`, `/collections/increment`, `/ask`, and `/retrieve`. `/health` reports the selected compute device, the configured chat model, and Claude status. Until a third-party embedding model is configured, `/embed` returns deterministic stub vectors for local pipeline checks. The web train path calls local Qwen embeddings when that service is reachable. After retrieval, the web ask path rewrites the answer with Claude when configured, or with the local chat model when Ollama lists that model. Local Qwen stays on Ollama at `http://127.0.0.1:11434`; CorpusFit does not reimplement those embeddings or the chat model. If that process already uses the GPU, legacy autoencoder projection and in-process matrix work still use CUDA when Torch can allocate on it.
 
 Device selection probes Torch CUDA first, then CuPy if that library is already installed. If no GPU is present, or Torch cannot use a CUDA runtime, the service logs the choice and uses NumPy on CPU. A GPU is not required. `CORPUSFIT_DEVICE=cpu` keeps the CPU path even when a GPU is visible.
 
@@ -195,22 +196,14 @@ python -m corpusfit.ingest path\to\document.md
 
 CLI ingest starts a new corpus for each document. Chunking splits cleaned Markdown into offline token windows with 25% overlap (`--document-type narrative` [default] for 128 tokens / 32 overlap, `--document-type web_page` for 256 tokens / 64 overlap, `--document-type analytical` for 512 tokens / 128 overlap). `chunks.metadata` stores each chunk's `index`, `offset` (`start_char`), `end_char`, and `token_count` relative to the cleaned Markdown. The training page appends later documents to the same `corpus_id`.
 
-Train collection autoencoders and populate `chunks.vector_256` and/or the staged `256 → 128 → 64 → 32` stepdown `chunks.vector_32`:
+Fit collection PCA-256 projections and populate `chunks.vector_256`. This also refits collections previously fitted with an autoencoder:
 
 ```
-# Backfill chunks.vector_32 directly from existing chunks.vector_256 (does not modify vector_256)
-python -m corpusfit.fit --stage 32
-python -m corpusfit.fit --corpus-id 1 --stage 32
+# Refit corpus 1 (Britannica)
+python -m corpusfit.fit --corpus-id 1
 
 # Verify whether saved {corpus_id}.npz matches stored chunks.vector_256 (read-only)
 python -m corpusfit.fit --corpus-id 1 --verify-256
-
-# Recalculate chunks.vector_256 only (default when --stage is omitted)
-python -m corpusfit.fit --stage 256
-python -m corpusfit.fit --corpus-id 1
-
-# Recalculate chunks.vector_256 and then chunks.vector_32
-python -m corpusfit.fit --corpus-id 1 --stage both
 
 # Re-embed stored chunks.body with the current provider (Voyage voyage-4-large / 1024-d)
 # into chunks.vector_full CFV1 float32 blobs. Resume-safe: skips rows that already
@@ -219,9 +212,9 @@ python -m corpusfit.fit --corpus-id 1 --stage both
 python -m corpusfit.fit --corpus-id 1 --reembed
 ```
 
-`--reembed` requires `--corpus-id` and cannot be combined with `--stage` or `--verify-256`. It uses the active provider's paid-rate batch size (Voyage default 128) and retries HTTP 429. If `chunks.vector_full` is missing, the command fails with a clear error instead of writing 1024-d values into `vector_1500`. After a successful re-embed, retrain with `--stage both` so `{corpus_id}.npz` matches the new 1024-d width.
+`--reembed` requires `--corpus-id` and cannot be combined with `--stage` or `--verify-256`. It uses the active provider's paid-rate batch size (Voyage default 128) and retries HTTP 429. If `chunks.vector_full` is missing, the command fails with a clear error instead of writing 1024-d values into `vector_1500`. After a successful re-embed, refit with `python -m corpusfit.fit --corpus-id 1` so `{corpus_id}.npz` matches the new 1024-d width.
 
-The 256-d network (`D → ... → 256`, e.g. `1500 → 1024 → 512 → 256` or `1024 → 768 → 512 → 256`) and the staged 32-d stepdown (`256 → 128 → 64 → 32`, with internal L2-normalization of `vector_256` inputs and a signed linear 32-d bottleneck) are trained with reconstruction loss. Encoders and checkpoints are saved under `services/python/var/encoders` (`{corpus_id}.npz` / `{corpus_id}.train.npz` and `{corpus_id}.32.npz` / `{corpus_id}.32.train.npz`). Each corpus is fitted on its own embeddings only. New web builds and incremental trains automatically populate both `vector_256` and `vector_32`.
+Projections are saved under `services/python/var/encoders/{corpus_id}.npz`. Each corpus is fitted on its own embeddings only. The 32-d stage is no longer trained. `--stage both` is accepted and fits only PCA-256, and `--stage 32` is rejected. Refitting removes that corpus's stale `.train.npz` and `.32*.npz` files.
 
 Retrieve passages for a question against one fitted corpus:
 
@@ -229,17 +222,16 @@ Retrieve passages for a question against one fitted corpus:
 python -m corpusfit.retrieve --corpus-id 1 --question "What is a piston?"
 ```
 
-The question is chunked with the same rules as documents, embedded with the active provider (Voyage AI or local Qwen), and projected through `{corpus_id}.npz` (and `{corpus_id}.32.npz` when the tiered 32-d cascade activates). Live retrieval uses a tiered cosine cascade keyed on the corpus's fitted chunk count (`TIERED_CHUNK_THRESHOLD = 10,000`, overridable via `CORPUSFIT_TIERED_CHUNK_THRESHOLD`):
+The question is chunked with the same rules as documents, embedded with the active provider (Voyage AI or local Qwen), and projected through `{corpus_id}.npz`. Live retrieval depends on the corpus's fitted chunk count (`TIERED_CHUNK_THRESHOLD = 10,000`, overridable via `CORPUSFIT_TIERED_CHUNK_THRESHOLD`):
 
-- **Corpora with `> 10,000` chunks**:
-  1. **32-d stage** (`chunks.vector_32`): filter candidates with cosine similarity `>= 0.90` (MariaDB `VEC_DISTANCE_COSINE <= 0.10`, overridable via `CORPUSFIT_COARSE_COSINE_MIN`).
-  2. **256-d stage** (`chunks.vector_256`): evaluate those survivors and keep candidates with cosine similarity `>= 0.75` (`VEC_DISTANCE_COSINE <= 0.25`, overridable via `CORPUSFIT_TIERED_MANIFOLD_COSINE_MIN`).
-  3. **Full-vector stage** (`chunks.vector_full` or legacy `chunks.vector_1500`): score and rank passing candidates by full-vector cosine similarity, then keep 5 to 8 hits via the steepest consecutive dropoff.
-  - If a `> 10,000`-chunk corpus does not yet have `{corpus_id}.32.npz` or fully populated `chunks.vector_32`, retrieval logs a warning and falls back gracefully to the 256-d (`>= 0.45`) → full-vector path.
-- **Corpora with `<= 10,000` chunks**:
-  1. Skip the 32-d stage.
-  2. **256-d stage** (`chunks.vector_256`): filter candidates with cosine similarity `>= 0.45` (`VEC_DISTANCE_COSINE <= 0.55`, overridable via `CORPUSFIT_MANIFOLD_COSINE_MIN`).
-  3. **Full-vector stage** (`chunks.vector_full` or legacy `chunks.vector_1500`): score and rank passing candidates and apply the 5-to-8 dropoff cutoff.
+- **Corpora with `> 10,000` chunks**: take the 200 chunks with the highest PCA-256 cosine in MariaDB, with no cutoff, and re-rank them by full-vector cosine.
+- **Corpora with `<= 10,000` chunks**: score every full vector exactly.
+
+The training panel shows which of these applies. Before training, `/chunk-counts` counts the chunks of each uploaded document at every chunk size, and the estimate follows the selected size. After training, the panel shows the actual chunk count.
+
+Both keep 5 to 8 hits via the steepest consecutive dropoff.
+
+Collections still fitted with a legacy autoencoder keep the previous cascade until they are refit. Above 10,000 chunks that is 32-d (`>= 0.90`, `CORPUSFIT_COARSE_COSINE_MIN`) then 256-d (`>= 0.75`, `CORPUSFIT_TIERED_MANIFOLD_COSINE_MIN`) then full vectors, falling back to 256-d (`>= 0.45`, `CORPUSFIT_MANIFOLD_COSINE_MIN`) when the 32-d stage is unavailable. At or below 10,000 chunks it is 256-d (`>= 0.45`) then full vectors.
 
 Both paths score all full-vector candidates in one batched matrix multiply on the CPU, keeping each candidate's best cosine against any question chunk.
 

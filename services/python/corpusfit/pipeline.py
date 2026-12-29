@@ -22,7 +22,6 @@ from corpusfit import (
     MANIFOLD_DIM,
     VALID_CORPUS_SOURCES,
 )
-from corpusfit.autoencoder import hidden_dims_for_input
 from corpusfit.chunk import (
     DEFAULT_DOCUMENT_TYPE,
     document_type_label,
@@ -30,7 +29,6 @@ from corpusfit.chunk import (
     max_tokens_for_document_type,
     normalize_document_type,
 )
-from corpusfit.device import select_device
 from corpusfit.embed import active_embedding_info
 from corpusfit.fit import FitError, encoder_dir, fine_tune_corpus, fit_corpus
 from corpusfit.ingest import (
@@ -42,7 +40,6 @@ from corpusfit.ingest import (
     corpus_session_id,
     corpus_stored_page_count,
     touch_corpus_last_access,
-    ensure_chunks_vector_32,
     ensure_chunks_vector_full,
     ensure_connection,
     ensure_document_page_count,
@@ -75,6 +72,7 @@ from corpusfit.claude_chat import (
 from corpusfit.qwen_chat import rewrite_from_passages
 from corpusfit.qwen_embed import qwen_reachable
 from corpusfit.retrieve import (
+    PCA_RETRIEVAL_PATH,
     RetrieveError,
     UnauthorizedCorpusError,
     retrieve,
@@ -161,35 +159,18 @@ def _emit(on_progress: ProgressFn | None, **event) -> None:
 
 
 def _emit_fit_event(on_progress: ProgressFn | None, event: dict) -> None:
-    epoch = event.get("epoch")
-    epochs = event.get("epochs")
     stage = event.get("stage") or "train"
-    if stage == "train_32":
-        percent = 88
-        if isinstance(epoch, int) and isinstance(epochs, int) and epochs:
-            percent = 88 + int(8 * epoch / epochs)
-    elif stage == "project_32":
-        percent = 98
-    elif stage == "project":
-        percent = 87
-    else:
-        percent = 55
-        if isinstance(epoch, int) and isinstance(epochs, int) and epochs:
-            percent = 55 + int(30 * epoch / epochs)
     level = event.get("level")
     if level not in ("error", "warn", "info", "debug"):
-        level = "info" if epoch else "debug"
+        level = "info" if stage == "project" and "stats" not in event else "debug"
     extra = {"stats": event["stats"]} if isinstance(event.get("stats"), dict) else {}
     _emit(
         on_progress,
-        type="progress" if epoch else "log",
-        stage="project" if stage == "project_32" else ("train" if stage == "train_32" else stage),
+        type="progress" if "stats" not in extra and stage == "project" else "log",
+        stage=stage,
         level=level,
-        percent=percent,
+        percent=80 if stage == "project" else 55,
         message=str(event.get("message") or "Training…"),
-        epoch=epoch,
-        epochs=epochs,
-        loss=event.get("loss"),
         **extra,
     )
 
@@ -445,7 +426,6 @@ def build_collection(
     conn = connect()
     ensure_document_page_count(conn)
     ensure_chunks_vector_full(conn)
-    ensure_chunks_vector_32(conn)
     corpus_id: int | None = None
     chunk_count = 0
     try:
@@ -529,10 +509,6 @@ def build_collection(
         if chunk_count == 0:
             raise IngestError("uploaded documents produced no chunks to train on")
 
-        arch_label = "-".join(
-            str(width)
-            for width in (embed_dim, *hidden_dims_for_input(embed_dim), MANIFOLD_DIM)
-        )
         _emit(
             on_progress,
             type="progress",
@@ -540,8 +516,8 @@ def build_collection(
             level="info",
             percent=55,
             message=(
-                f"Training the {arch_label} autoencoder on {chunk_count} chunks "
-                f"using {select_device().name}."
+                f"Fitting the {embed_dim}->{MANIFOLD_DIM} PCA projection on "
+                f"{chunk_count} chunks."
             ),
         )
 
@@ -554,7 +530,6 @@ def build_collection(
             corpus_id,
             connection=conn,
             on_progress=on_fit,
-            include_vector_32=True,
         )
         fit_ms = int((time.perf_counter() - fit_started) * 1000)
         elapsed_ms = int((time.perf_counter() - started) * 1000)
@@ -567,7 +542,7 @@ def build_collection(
             percent=100,
             message=(
                 f"Collection {corpus_id} is ready. Reconstruction loss "
-                f"{fit_result.reconstruction_loss:.6f}. Train and project took {fit_ms} ms."
+                f"{fit_result.reconstruction_loss:.6f}. Fit and project took {fit_ms} ms."
                 f"{ready_suffix(fit_stats)}"
             ),
         )
@@ -596,12 +571,11 @@ def increment_collection(
     document_types: Sequence[str | None] | None = None,
     on_progress: ProgressFn | None = None,
 ) -> BuildResult:
-    """Add documents to a trained corpus and fine-tune its saved encoder.
+    """Add documents to a trained corpus and refit its PCA-256 projection.
 
     Existing documents and chunks stay. New files are converted, chunked, and
-    embedded under the same ``corpus_id``. The autoencoder continues from the
-    saved weights. If those weights change, every chunk in the corpus is
-    re-projected to 256-d.
+    embedded under the same ``corpus_id``. The projection is refit on all
+    chunks. If it changes, every chunk in the corpus is re-projected to 256-d.
     """
     started = time.perf_counter()
     if not paths:
@@ -635,7 +609,6 @@ def increment_collection(
     try:
         ensure_document_page_count(conn)
         ensure_chunks_vector_full(conn)
-        ensure_chunks_vector_32(conn)
         owner = corpus_session_id(conn, corpus_id)
         if not owner or owner != session_id:
             raise IngestError("this collection does not belong to the current session")
@@ -768,8 +741,8 @@ def increment_collection(
             level="info",
             percent=55,
             message=(
-                f"Continuing from the saved encoder for collection {corpus_id} "
-                f"with {new_chunks} new chunks on {select_device().name}."
+                f"Refitting the PCA-{MANIFOLD_DIM} projection for collection {corpus_id} "
+                f"with {new_chunks} new chunks."
             ),
         )
 
@@ -782,16 +755,15 @@ def increment_collection(
             corpus_id,
             connection=conn,
             on_progress=on_fit,
-            include_vector_32=True,
         )
         fit_ms = int((time.perf_counter() - fit_started) * 1000)
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         fit_stats = stats_of(fit_result)
         document_count = existing_docs + len(paths)
         changed = (
-            "Encoder changed; every chunk was re-projected to 256-d."
+            "PCA projection updated; every chunk was re-projected to 256-d."
             if fit_result.encoder_changed
-            else "Encoder weights were unchanged; new chunks were projected to 256-d."
+            else "PCA projection unchanged; new chunks were projected to 256-d."
         )
         _emit(
             on_progress,
@@ -802,7 +774,7 @@ def increment_collection(
             message=(
                 f"Collection {corpus_id} is ready after incremental training. "
                 f"Reconstruction loss {fit_result.reconstruction_loss:.6f}. "
-                f"{changed} Fine-tune and project took {fit_ms} ms."
+                f"{changed} Refit and project took {fit_ms} ms."
                 f"{ready_suffix(fit_stats)}"
             ),
         )
@@ -972,17 +944,21 @@ def ask_collection(
             level="warn",
             message=str(payload["fallback_reason"]),
         )
-    stage_detail = (
-        f"32-d candidates={payload['coarse_candidate_count']} "
-        f"(>= {payload['coarse_threshold']:.2f}) -> "
-        f"256-d candidates={payload['candidate_count']} "
-        f"(>= {payload['manifold_threshold']:.2f})"
-        if payload.get("coarse_candidate_count") is not None
-        else (
+    if payload.get("manifold_threshold") is None:
+        label = "PCA-256 candidates" if payload["retrieval_path"] == PCA_RETRIEVAL_PATH else "full vectors searched"
+        stage_detail = f"{label}={payload['candidate_count']}"
+    else:
+        stage_detail = (
+            f"32-d candidates={payload['coarse_candidate_count']} "
+            f"(>= {payload['coarse_threshold']:.2f}) -> "
             f"256-d candidates={payload['candidate_count']} "
             f"(>= {payload['manifold_threshold']:.2f})"
+            if payload.get("coarse_candidate_count") is not None
+            else (
+                f"256-d candidates={payload['candidate_count']} "
+                f"(>= {payload['manifold_threshold']:.2f})"
+            )
         )
-    )
     _emit(
         on_progress,
         type="log",

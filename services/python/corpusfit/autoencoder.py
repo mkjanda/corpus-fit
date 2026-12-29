@@ -37,7 +37,6 @@ from corpusfit import (
     STEPDOWN_32_HIDDEN_DIMS,
 )
 from corpusfit.device import as_numpy, device_of, resolve_compute, select_device
-from corpusfit.metrics import TrainingMonitor, safely
 
 
 def hidden_dims_for_input(
@@ -172,9 +171,6 @@ class Autoencoder:
         # Encoder layers are indices 0..bottleneck_index-1.
         self.bottleneck_index = len(self.hidden_dims) + 1
         self.decoder_discarded = False
-        # Diagnostics from the latest ``train`` call; never saved with weights.
-        self.epoch_stats: list[dict] = []
-        self.training_stats: dict = {}
 
     @property
     def encoder_dims(self) -> tuple[int, ...]:
@@ -351,9 +347,6 @@ class Autoencoder:
         compute = self.compute
         select_device(log=True)
         total_elements = n * self.input_dim
-        self.epoch_stats = []
-        self.training_stats = {}
-        monitor = safely("training", lambda: TrainingMonitor(self, data))
         for epoch in range(1, epochs + 1):
             order = rng.permutation(n)
             epoch_sq_sum = compute.scalar_zero()
@@ -388,17 +381,8 @@ class Autoencoder:
                     assert bias is not None
                     self.biases[i] = compute.subtract(bias, compute.scale(db, lr))
             last_loss = compute.scalar_to_float(epoch_sq_sum) / total_elements
-            if monitor is not None:
-                entry = safely("epoch", lambda: monitor.record_epoch(epoch, last_loss))
-                if entry is None:
-                    monitor = None
-                    self.epoch_stats = []
-                else:
-                    self.epoch_stats.append(entry)
             if on_epoch is not None:
                 on_epoch(epoch, epochs, last_loss)
-        if monitor is not None:
-            self.training_stats = safely("training", monitor.finish, {})
         return last_loss
 
     def discard_decoder(self) -> None:

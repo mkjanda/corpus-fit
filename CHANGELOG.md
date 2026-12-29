@@ -4,6 +4,16 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### PCA-256 projection
+
+- Replaced the 256-d autoencoder with a mean-centered PCA-256 projection of the full embeddings. Collections with fewer than 257 chunks keep the available components and zero-pad the rest.
+- Incremental training refits the projection on all chunks and re-projects them.
+- Retrieval takes the top 200 PCA-256 candidates and re-ranks on full vectors above 10,000 chunks, and searches full vectors exactly at or below 10,000. The 32-d stage is no longer trained or used for PCA collections.
+- Legacy autoencoder collections keep working with the previous retrieval cascade until refit with `python -m corpusfit.fit --corpus-id <id>`.
+- Training and retrieval statistics now describe the PCA projection and the new retrieval paths.
+- The training panel explains when PCA-256 retrieval is used and flags collections over the threshold. Before training it estimates the chunk count from each document and updates as the chunk size changes (`POST /chunk-counts`); after training it shows the actual count.
+- Removed the "Résumé project" label from the page footer.
+
 ### Training and retrieval statistics
 
 - Added `services/python/corpusfit/metrics.py` and the `corpusfit.metrics` logger. Every 256-d and 32-d fit records run configuration, variance explained per epoch and at the end, the PCA baseline, weight changes, ReLU activity, projected-vector anisotropy, neighbor-preservation recall, and timings in `FitResult.stats`.

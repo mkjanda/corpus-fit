@@ -442,7 +442,7 @@ class ProviderSelectionAndDimensionPipelineTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            fit_res = fit_corpus(7, connection=conn, epochs=3, batch_size=4, encoder_root=root)
+            fit_res = fit_corpus(7, connection=conn, encoder_root=root)
             self.assertEqual(fit_res.chunk_count, 8)
             enc_file = encoder_path(root, "7")
             self.assertEqual(encoder_input_dim(enc_file), dim)
@@ -451,16 +451,14 @@ class ProviderSelectionAndDimensionPipelineTests(unittest.TestCase):
             cursor.fetchall.return_value = [
                 (10 + i, blob, 0) for i, blob in enumerate(old_blobs)
             ] + [(20 + i, blob, 1) for i, blob in enumerate(new_blobs)]
-            ft_res = fine_tune_corpus(7, connection=conn, epochs=2, batch_size=4, encoder_root=root)
+            ft_res = fine_tune_corpus(7, connection=conn, encoder_root=root)
             self.assertEqual(ft_res.chunk_count, 11)
             self.assertEqual(ft_res.new_chunk_count, 3)
 
             # Retrieve against the 1024-d corpus.
             query_vec = old_vectors[0]
-            query_256 = project_vectors(enc_file, query_vec.reshape(1, -1))[0]
-            corpus_256 = project_vectors(enc_file, old_vectors)
             stage1_rows = [
-                (10 + i, 1, f"Chunk body {i}", json.dumps({"index": i}), json.dumps(corpus_256[i].tolist()))
+                (10 + i, 1, f"Chunk body {i}", json.dumps({"index": i}))
                 for i in range(len(old_vectors))
             ]
             stage2_rows = [(10 + i, blob) for i, blob in enumerate(old_blobs)]

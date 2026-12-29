@@ -1,9 +1,8 @@
-"""Project 1500-d embeddings through a trained collection encoder.
+"""Project full embeddings through a saved collection projection.
 
-The encoder file holds only the maps 1500 → 1024 → 512 → 256. Projection
-therefore never reconstructs the original embedding; it only produces the
-256-d coordinates that ``chunks.vector_256`` stores for nearest-neighbor
-search.
+``{corpus_id}.npz`` holds a mean-centered PCA projection, or a legacy
+autoencoder for collections that have not been refit. The path helpers for
+legacy training checkpoints and 32-d stepdowns remain for those collections.
 """
 
 from __future__ import annotations
@@ -12,9 +11,10 @@ from pathlib import Path
 
 import numpy as np
 
-from corpusfit import COARSE_DIM, MANIFOLD_DIM
+from corpusfit import COARSE_DIM
 from corpusfit.autoencoder import Autoencoder
 from corpusfit.device import select_device
+from corpusfit.pca import PCAProjection, is_pca_file
 
 
 def encoder_path(root: Path, collection_id: str) -> Path:
@@ -81,6 +81,22 @@ def encoder_output_dim(encoder_file: Path) -> int:
         return int(data[f"w{layer_indices[-1]}"].shape[1])
 
 
+def encoder_is_pca(encoder_file: Path) -> bool:
+    """Return True for a PCA projection and False for a legacy autoencoder."""
+    encoder_file = Path(encoder_file)
+    if not encoder_file.exists():
+        raise FileNotFoundError(f"no encoder at {encoder_file}")
+    return is_pca_file(encoder_file)
+
+
+def load_encoder(encoder_file: Path) -> PCAProjection | Autoencoder:
+    """Load a saved PCA projection or legacy autoencoder."""
+    encoder_file = Path(encoder_file)
+    if encoder_is_pca(encoder_file):
+        return PCAProjection.load_encoder(encoder_file)
+    return Autoencoder.load_encoder(encoder_file)
+
+
 def project_vectors(encoder_file: Path, vectors: np.ndarray) -> np.ndarray:
     """Load a saved encoder and map ``vectors`` to the encoder's bottleneck dim.
 
@@ -91,8 +107,9 @@ def project_vectors(encoder_file: Path, vectors: np.ndarray) -> np.ndarray:
     encoder_file = Path(encoder_file)
     if not encoder_file.exists():
         raise FileNotFoundError(f"no encoder at {encoder_file}")
-    select_device(log=True)
-    model = Autoencoder.load_encoder(encoder_file)
+    model = load_encoder(encoder_file)
+    if isinstance(model, Autoencoder):
+        select_device(log=True)
     matrix = np.asarray(vectors, dtype=np.float64)
     if matrix.ndim == 1:
         matrix = matrix.reshape(1, -1)

@@ -1,38 +1,23 @@
-"""Tiered question retrieval against one fitted corpus.
+"""Question retrieval against one fitted corpus.
 
-Given a question and a ``corpus_id``, retrieval follows the tiered cosine
-cascade for this collection:
+Given a question and a ``corpus_id``, retrieval chunks the question with the
+Markdown chunker used for documents, embeds every question chunk with the
+active embedding provider (Voyage or local Qwen), and projects those
+embeddings through ``{corpus_id}.npz``.
 
-1. Chunk the question with the same Markdown chunker used for documents.
-2. Embed every question chunk with the active embedding provider (Voyage or
-   local Qwen), then project those full-dimension embeddings through that
-   corpus's saved 256-d autoencoder (``{corpus_id}.npz``).
-3. Check the corpus chunk count (chunks with ``vector_256 IS NOT NULL``)
-   against ``TIERED_CHUNK_THRESHOLD`` (default 10,000):
+With a PCA-256 projection:
 
-   - **When ``chunk_count > 10,000``** (and ``{corpus_id}.32.npz`` plus
-     populated ``chunks.vector_32`` are present):
-     a. Project the question's 256-d vectors to 32-d via ``{corpus_id}.32.npz``.
-     b. **32-d stage** (``chunks.vector_32``): filter candidates with cosine
-        similarity ``>= 0.90`` (MariaDB ``VEC_DISTANCE_COSINE <= 0.10``).
-     c. **256-d stage** (``chunks.vector_256``): evaluate those passing
-        candidates and keep those with cosine similarity ``>= 0.75``
-        (MariaDB ``VEC_DISTANCE_COSINE <= 0.25``).
-     d. **Full-vector stage** (``chunks.vector_full`` or legacy
-        ``chunks.vector_1500``): score and rank passing candidates by
-        full-vector cosine similarity, then apply ``keep_count_from_dropoff``.
+- **More than 10,000 chunks**: take the 200 chunks closest to the question by
+  PCA-256 cosine, then rerank them by full-vector cosine.
+- **10,000 chunks or fewer**: search every full vector directly and exactly.
 
-     If a ``> 10,000``-chunk corpus lacks ``{corpus_id}.32.npz`` or populated
-     ``chunks.vector_32`` rows, retrieval logs a warning and falls back cleanly
-     to the 256-d (``>= 0.45``) → full-vector path.
+Both paths keep the top hits chosen by ``keep_count_from_dropoff``.
 
-   - **When ``chunk_count <= 10,000``**:
-     a. Skip the 32-d stage.
-     b. **256-d stage** (``chunks.vector_256``): filter candidates with cosine
-        similarity ``>= 0.45`` (cosine distance ``<= 0.55``).
-     c. **Full-vector stage** (``chunks.vector_full`` or legacy
-        ``chunks.vector_1500``): score and rank passing candidates by
-        full-vector cosine similarity, then apply ``keep_count_from_dropoff``.
+A collection still fitted with a legacy autoencoder keeps the previous
+cascade until it is refit: above 10,000 chunks, 32-d (cosine >= 0.90) ->
+256-d (cosine >= 0.75) -> full vectors, falling back to 256-d (>= 0.45)
+when the 32-d stage is unavailable; at or below 10,000 chunks, 256-d
+(cosine >= 0.45) -> full vectors.
 
 Collections are never mixed: the encoder files and MariaDB rows all belong to
 the single ``corpus_id`` the caller names. Stored vector columns are read and
@@ -51,6 +36,7 @@ import json
 import logging
 import sys
 import time
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
@@ -62,7 +48,9 @@ from corpusfit import (
     BRITANNICA_CORPUS_LABEL,
     COARSE_DIM,
     EMBEDDING_DIM,
+    LARGE_CORPUS_CHUNK_THRESHOLD,
     MANIFOLD_DIM,
+    PCA_CANDIDATE_LIMIT,
 )
 from corpusfit.chunk import (
     DEFAULT_MAX_TOKENS,
@@ -82,6 +70,7 @@ from corpusfit.fit import (
 from corpusfit.ingest import IngestError, _param, connect
 from corpusfit.metrics import (
     finalize_retrieval_stats,
+    full_score_stats,
     format_retrieval_stats,
     new_retrieval_stats,
     ranking_stats,
@@ -91,8 +80,10 @@ from corpusfit.metrics import (
 )
 from corpusfit.project import (
     encoder_input_dim,
+    encoder_is_pca,
     encoder_output_dim,
     encoder_path,
+    load_encoder,
     project_vectors,
     stepdown_encoder_path,
 )
@@ -106,9 +97,12 @@ def embed_texts(texts: Sequence[str]) -> list[list[float]]:
     return active_embed_texts(texts, input_type="query")
 
 
-# Corpus size threshold above which retrieval activates the 3-stage
-# 32-d -> 256-d -> full cascade.
-TIERED_CHUNK_THRESHOLD = 10_000
+# Above this corpus size, PCA-256 retrieval uses the top-k candidate stage and
+# the legacy cascade activates its 32-d stage.
+TIERED_CHUNK_THRESHOLD = LARGE_CORPUS_CHUNK_THRESHOLD
+
+PCA_RETRIEVAL_PATH = "pca256->full"
+EXACT_RETRIEVAL_PATH = "full"
 
 # 3-stage cascade cosine thresholds (used when corpus chunk_count > 10,000).
 COARSE_COSINE_MIN = 0.90           # 32-d stage: cosine >= 0.90 (VEC_DISTANCE_COSINE <= 0.10)
@@ -249,7 +243,8 @@ class RetrieveResult:
     retrieval_path: str = "256d->full"
     coarse_candidate_count: int | None = None
     coarse_threshold: float | None = None
-    manifold_threshold: float = MANIFOLD_COSINE_MIN
+    # None when no cosine cutoff applied (PCA-256 and exact search).
+    manifold_threshold: float | None = MANIFOLD_COSINE_MIN
     fallback_reason: str | None = None
     stats: dict = field(default_factory=dict, repr=False, compare=False)
 
@@ -742,6 +737,93 @@ def filter_corpus_vector_256_sql(
     return kept, by_id
 
 
+_UNDEFINED_DISTANCE = 3.0
+
+
+def top_corpus_vector_256_sql(
+    conn,
+    corpus_id: int,
+    question_chunks: Sequence[QuestionChunk],
+    limit: int = PCA_CANDIDATE_LIMIT,
+) -> tuple[list[tuple[int, float]], dict[int, tuple[int, str, dict | None]]]:
+    """Return the ``limit`` chunks closest to the question by 256-d cosine.
+
+    No cosine cutoff applies. Chunks are ordered by their best cosine against
+    any question chunk, with chunk id breaking ties. Rows with an undefined
+    distance sort last.
+    """
+    query_matrix = np.vstack([chunk.vector_256 for chunk in question_chunks])
+    if query_matrix.shape[1] != MANIFOLD_DIM:
+        raise RetrieveError(f"question 256-d vectors must have width {MANIFOLD_DIM}")
+    payloads = _vector_json_payloads(query_matrix)
+    if not payloads:
+        return [], {}
+    mark = _param(conn)
+    dist_expr, _unused = _build_cosine_distance_sql("vector_256", len(payloads), mark)
+    sql = (
+        "SELECT chunks.id, chunks.document_id, chunks.body, chunks.metadata, "
+        f"COALESCE({dist_expr}, {_UNDEFINED_DISTANCE}) AS dist_256 "
+        "FROM chunks "
+        "INNER JOIN documents ON documents.id = chunks.document_id "
+        f"WHERE documents.corpus_id = {mark} "
+        "AND chunks.vector_256 IS NOT NULL "
+        f"ORDER BY dist_256, chunks.id LIMIT {mark}"
+    )
+    with conn.cursor() as cursor:
+        cursor.execute(sql, (*payloads, corpus_id, int(limit)))
+        rows = cursor.fetchall()
+    kept: list[tuple[int, float]] = []
+    by_id: dict[int, tuple[int, str, dict | None]] = {}
+    for chunk_id, document_id, body, metadata, dist in rows:
+        cid = int(chunk_id)
+        valid = (
+            dist is not None
+            and np.isfinite(float(dist))
+            and float(dist) < _UNDEFINED_DISTANCE
+        )
+        score = cosine_similarity_from_distance(float(dist)) if valid else 0.0
+        kept.append((cid, score))
+        by_id[cid] = (
+            int(document_id),
+            "" if body is None else str(body),
+            _parse_metadata(metadata),
+        )
+    return kept, by_id
+
+
+def load_corpus_chunks(
+    conn, corpus_id: int
+) -> tuple[list[int], dict[int, tuple[int, str, dict | None]]]:
+    """Read the fitted chunk ids of ``corpus_id`` and their passage text."""
+    mark = _param(conn)
+    sql = (
+        "SELECT chunks.id, chunks.document_id, chunks.body, chunks.metadata "
+        "FROM chunks "
+        "INNER JOIN documents ON documents.id = chunks.document_id "
+        f"WHERE documents.corpus_id = {mark} "
+        "AND chunks.vector_256 IS NOT NULL "
+        "ORDER BY chunks.id"
+    )
+    with conn.cursor() as cursor:
+        cursor.execute(sql, (corpus_id,))
+        rows = cursor.fetchall()
+    if not rows:
+        raise RetrieveError(
+            f"corpus {corpus_id} has no chunks with vector_256; "
+            "train the collection encoder before retrieval"
+        )
+    ids = [int(row[0]) for row in rows]
+    by_id = {
+        int(chunk_id): (
+            int(document_id),
+            "" if body is None else str(body),
+            _parse_metadata(metadata),
+        )
+        for chunk_id, document_id, body, metadata in rows
+    }
+    return ids, by_id
+
+
 def load_corpus_vector_256(
     conn, corpus_id: int
 ) -> tuple[list[int], list[int], list[str], list[dict | None], np.ndarray]:
@@ -1016,14 +1098,19 @@ def _rank_candidates_full(
     candidates_256: Sequence[tuple[int, float]],
     by_id: dict[int, tuple[int, str, dict | None]],
     retrieval_path: str,
-    manifold_threshold: float,
+    manifold_threshold: float | None,
+    exact_encoder_file: Path | None = None,
     coarse_candidate_count: int | None = None,
     coarse_threshold: float | None = None,
     similarity_32_by_id: dict[int, float] | None = None,
     fallback_reason: str | None = None,
     stats: dict | None = None,
 ) -> RetrieveResult:
-    """Score surviving 256-d candidates on their full vectors and apply dropoff."""
+    """Score candidates on their full vectors and apply dropoff.
+
+    With ``exact_encoder_file``, the candidates are the whole corpus and the
+    256-d scores are computed only for the kept hits, for display.
+    """
     if stats is None:
         stats = new_retrieval_stats()
     if not candidates_256:
@@ -1061,24 +1148,37 @@ def _rank_candidates_full(
             candidate_matrix,
             question_1500,
         )
-        del candidate_matrix
         # Highest full-vector cosine first. Chunk id breaks ties so order is stable.
         order = np.lexsort((np.asarray(candidate_ids, dtype=np.int64), -scores_1500))
         keep = keep_count_from_dropoff(scores_1500[order].tolist())
-    stats.update(
-        safely(
-            "ranking",
-            lambda: ranking_stats(
-                candidate_ids,
-                np.asarray([score for _cid, score in candidates_256], dtype=np.float64),
-                scores_1500,
-                order[:keep],
-                manifold_threshold,
-            ),
-            {},
+        kept_matrix = candidate_matrix[order[:keep]] if exact_encoder_file is not None else None
+        del candidate_matrix
+    if exact_encoder_file is not None:
+        stats.update(safely("ranking", lambda: full_score_stats(scores_1500, order[:keep]), {}))
+        try:
+            kept_256 = load_encoder(exact_encoder_file).encode(kept_matrix)
+        except (FileNotFoundError, ValueError, RuntimeError) as exc:
+            raise RetrieveError(str(exc)) from exc
+        question_256 = np.vstack([chunk.vector_256 for chunk in question_chunks])
+        scores_256 = batched_max_cosine_against_questions(kept_256, question_256)
+        similarity_256 = {
+            candidate_ids[row]: float(score) for row, score in zip(order[:keep].tolist(), scores_256)
+        }
+    else:
+        stats.update(
+            safely(
+                "ranking",
+                lambda: ranking_stats(
+                    candidate_ids,
+                    np.asarray([score for _cid, score in candidates_256], dtype=np.float64),
+                    scores_1500,
+                    order[:keep],
+                    manifold_threshold,
+                ),
+                {},
+            )
         )
-    )
-    similarity_256 = {chunk_id: score for chunk_id, score in candidates_256}
+        similarity_256 = {chunk_id: score for chunk_id, score in candidates_256}
     kept: list[RetrievedChunk] = []
     for row in order[:keep].tolist():
         chunk_id = candidate_ids[row]
@@ -1116,6 +1216,63 @@ def _rank_candidates_full(
     )
 
 
+def _retrieve_pca(
+    conn,
+    *,
+    corpus_id: int,
+    question: str,
+    question_chunks: Sequence[QuestionChunk],
+    corpus_chunk_count: int,
+    chunk_threshold: int,
+    encoder_file: Path,
+    stats: dict,
+) -> RetrieveResult:
+    """PCA-256 retrieval: top-k then full rerank, or exact full-vector search."""
+    common = dict(
+        corpus_id=corpus_id,
+        question=question,
+        question_chunks=question_chunks,
+        corpus_chunk_count=corpus_chunk_count,
+        manifold_threshold=None,
+        stats=stats,
+    )
+    fallback_reason = None
+    if corpus_chunk_count > chunk_threshold:
+        stats["search_mode"] = "pca256_topk"
+        stats["candidate_limit_256"] = PCA_CANDIDATE_LIMIT
+        with timed(stats, "topk_256"):
+            candidates, by_id = top_corpus_vector_256_sql(
+                conn, corpus_id, question_chunks, limit=PCA_CANDIDATE_LIMIT
+            )
+        if candidates:
+            return _rank_candidates_full(
+                conn,
+                candidates_256=candidates,
+                by_id=by_id,
+                retrieval_path=PCA_RETRIEVAL_PATH,
+                **common,
+            )
+        # A degenerate projection cannot rank candidates; search exhaustively.
+        del stats["candidate_limit_256"]
+        fallback_reason = (
+            f"corpus {corpus_id} PCA-256 projection produced no candidates; "
+            "searching the full vectors exactly"
+        )
+        LOGGER.warning("%s", fallback_reason)
+    stats["search_mode"] = "exact"
+    with timed(stats, "load_chunks"):
+        ids, by_id = load_corpus_chunks(conn, corpus_id)
+    return _rank_candidates_full(
+        conn,
+        candidates_256=[(chunk_id, 0.0) for chunk_id in ids],
+        by_id=by_id,
+        retrieval_path=EXACT_RETRIEVAL_PATH,
+        exact_encoder_file=encoder_file,
+        fallback_reason=fallback_reason,
+        **common,
+    )
+
+
 def retrieve(
     question: str,
     corpus_id: int,
@@ -1135,14 +1292,15 @@ def retrieve(
 ) -> RetrieveResult:
     """Retrieve ranked passages for ``question`` from corpus ``corpus_id``.
 
-    Uses a tiered cosine cascade based on the corpus's fitted chunk count:
+    For a PCA-256 projection:
 
     - ``chunk_count > tiered_chunk_threshold`` (default 10,000):
-      32-d (cosine >= 0.90) -> 256-d (cosine >= 0.75) -> full-vector ranking.
-      Falls back gracefully to 256-d (cosine >= 0.45) -> full-vector ranking
-      with a warning if ``{corpus_id}.32.npz`` or ``chunks.vector_32`` is missing.
-    - ``chunk_count <= tiered_chunk_threshold`` (default 10,000):
-      skips 32-d; 256-d (cosine >= 0.45) -> full-vector ranking.
+      top 200 chunks by PCA-256 cosine -> full-vector ranking.
+    - ``chunk_count <= tiered_chunk_threshold``: exact full-vector search.
+
+    ``manifold_threshold``, ``coarse_threshold``, ``tiered_manifold_threshold``,
+    and ``stepdown_encoder_file`` apply only to legacy autoencoder collections,
+    which keep the previous cascade described in the module docstring.
 
     Database access is read-only. Collection encoders are loaded from
     ``services/python/var/encoders/{corpus_id}.npz`` (and ``{corpus_id}.32.npz``)
@@ -1195,6 +1353,10 @@ def retrieve(
             f"in this environment yet (missing encoder {resolved_encoder.name} or indexed "
             "passages in corpus #1). Load the Britannica corpus and encoder files to query it."
         )
+    try:
+        use_pca = encoder_is_pca(resolved_encoder) if resolved_encoder.is_file() else False
+    except (OSError, ValueError, EOFError, zipfile.BadZipFile) as exc:
+        raise RetrieveError(f"could not read encoder {resolved_encoder.name}: {exc}") from exc
     stats = new_retrieval_stats()
     question_chunks = embed_and_project_question(
         markdown_chunks, resolved_encoder, embed_fn=embed_fn, stats=stats
@@ -1217,6 +1379,21 @@ def retrieve(
                 "train the collection encoder before retrieval"
             )
 
+        if use_pca:
+            result = _retrieve_pca(
+                conn,
+                corpus_id=corpus_id,
+                question=cleaned,
+                question_chunks=question_chunks,
+                corpus_chunk_count=total_256,
+                chunk_threshold=resolved_tiered_chunk_threshold,
+                encoder_file=resolved_encoder,
+                stats=stats,
+            )
+            finalize_retrieval_stats(stats, result, started)
+            return result
+
+        stats["legacy_autoencoder"] = True
         if total_256 > resolved_tiered_chunk_threshold:
             fallback_reason: str | None = None
             if not resolved_stepdown_encoder.is_file():
@@ -1400,8 +1577,12 @@ def result_to_dict(result: RetrieveResult) -> dict:
     if not isinstance(coarse_threshold, (int, float)) or isinstance(coarse_threshold, bool):
         coarse_threshold = None
     manifold_threshold = getattr(result, "manifold_threshold", MANIFOLD_COSINE_MIN)
-    if not isinstance(manifold_threshold, (int, float)) or isinstance(manifold_threshold, bool):
+    if retrieval_path in (PCA_RETRIEVAL_PATH, EXACT_RETRIEVAL_PATH):
+        manifold_threshold = None
+    elif not isinstance(manifold_threshold, (int, float)) or isinstance(manifold_threshold, bool):
         manifold_threshold = MANIFOLD_COSINE_MIN
+    else:
+        manifold_threshold = float(manifold_threshold)
     fallback_reason = getattr(result, "fallback_reason", None)
     if not isinstance(fallback_reason, str):
         fallback_reason = None
@@ -1414,7 +1595,7 @@ def result_to_dict(result: RetrieveResult) -> dict:
         "retrieval_path": retrieval_path,
         "coarse_candidate_count": coarse_candidate_count,
         "coarse_threshold": coarse_threshold,
-        "manifold_threshold": float(manifold_threshold),
+        "manifold_threshold": manifold_threshold,
         "fallback_reason": fallback_reason,
         "candidate_count": result.candidate_count,
         "keep_count": result.keep_count,
@@ -1438,10 +1619,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m corpusfit.retrieve",
         description=(
-            "Tiered cosine retrieval cascade: chunk and embed a question, "
-            "project through the corpus encoder(s), filter via 32-d (>= 0.90) "
-            "-> 256-d (>= 0.75) for >10,000-chunk corpora or 256-d (>= 0.45) "
-            "for <=10,000-chunk corpora, and re-rank on full vectors."
+            "Chunk and embed a question. For >10,000-chunk corpora take the top "
+            "200 PCA-256 candidates and re-rank on full vectors; for smaller "
+            "corpora search the full vectors exactly."
         ),
     )
     parser.add_argument(

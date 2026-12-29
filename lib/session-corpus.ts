@@ -1,5 +1,6 @@
 import {
   corpusHasProjectedChunks,
+  countProjectedChunks,
   isDatabaseConfigured,
   listCorporaForSession,
   loadDocumentsForCorpus,
@@ -8,7 +9,7 @@ import {
   type CorpusDocumentRow,
   type CorpusRow,
 } from "@/lib/db";
-import { encoderExists } from "@/lib/encoder-artifacts";
+import { encoderExists, isLegacyEncoder } from "@/lib/encoder-artifacts";
 import { isProtectedCorpusId } from "@/lib/corpus-sources";
 import { readSessionId } from "@/lib/session";
 
@@ -26,6 +27,8 @@ export type RestoredCorpus = {
   trained: boolean;
   readyToTrain: boolean;
   readyToAsk: boolean;
+  chunkCount?: number;
+  legacyEncoder?: boolean;
 };
 
 export type SessionRestoreState = {
@@ -42,6 +45,8 @@ export type SessionCorpusDeps = {
   corpusHasProjectedChunks: (corpusId: number) => Promise<boolean>;
   encoderExists: (corpusId: number) => boolean;
   touchCorpusAccess: (corpusId: number, sessionId: string) => Promise<boolean>;
+  countProjectedChunks?: (corpusId: number) => Promise<number>;
+  isLegacyEncoder?: (corpusId: number) => boolean;
 };
 
 const liveDeps: SessionCorpusDeps = {
@@ -52,6 +57,8 @@ const liveDeps: SessionCorpusDeps = {
   corpusHasProjectedChunks,
   encoderExists,
   touchCorpusAccess,
+  countProjectedChunks,
+  isLegacyEncoder,
 };
 
 let activeDeps: SessionCorpusDeps = liveDeps;
@@ -118,8 +125,14 @@ export async function restoreSessionCorpus(
   }));
 
   let projected = false;
+  let chunkCount: number | undefined;
   try {
-    projected = await deps.corpusHasProjectedChunks(owned.id);
+    if (deps.countProjectedChunks) {
+      chunkCount = await deps.countProjectedChunks(owned.id);
+      projected = chunkCount > 0;
+    } else {
+      projected = await deps.corpusHasProjectedChunks(owned.id);
+    }
   } catch {
     projected = false;
   }
@@ -142,6 +155,8 @@ export async function restoreSessionCorpus(
       trained,
       readyToTrain: restoredDocuments.length > 0 && !trained,
       readyToAsk: trained,
+      ...(trained && chunkCount ? { chunkCount } : {}),
+      ...(trained && deps.isLegacyEncoder?.(owned.id) ? { legacyEncoder: true } : {}),
     },
   };
 }

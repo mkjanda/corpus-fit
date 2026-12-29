@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
-import { formatAskAnswer, type AskHit, type RetrievalStats } from "@/lib/ask-answer";
+import { formatAskAnswer, isPcaRetrievalPath, type AskHit, type RetrievalStats } from "@/lib/ask-answer";
 import { ClaudeModelError, parseClaudeModel } from "@/lib/claude-models";
 import {
   AskTargetError,
@@ -122,7 +122,7 @@ export async function POST(request: Request) {
       retrieval_path?: string;
       coarse_candidate_count?: number | null;
       coarse_threshold?: number | null;
-      manifold_threshold?: number;
+      manifold_threshold?: number | null;
       fallback_reason?: string | null;
       candidate_count?: number;
       keep_count?: number;
@@ -188,7 +188,9 @@ export async function POST(request: Request) {
           retrievalPath: payload.retrieval_path || "256d->full",
           coarseCandidates: payload.coarse_candidate_count ?? null,
           coarseThreshold: payload.coarse_threshold ?? null,
-          manifoldThreshold: payload.manifold_threshold ?? 0.45,
+          manifoldThreshold: isPcaRetrievalPath(payload.retrieval_path)
+            ? null
+            : (payload.manifold_threshold ?? 0.45),
           fallbackReason: payload.fallback_reason || null,
           candidates: payload.candidate_count,
           kept: payload.keep_count,

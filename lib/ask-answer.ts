@@ -12,7 +12,7 @@ export type AskAnswerInput = {
   hits: AskHit[];
   stub: boolean;
   embeddingDim?: number;
-  manifoldThreshold?: number;
+  manifoldThreshold?: number | null;
   coarseThreshold?: number | null;
   retrievalPath?: string;
   rewrittenAnswer?: string | null;
@@ -20,18 +20,52 @@ export type AskAnswerInput = {
   rewriteProvider?: "claude" | "qwen";
 };
 
+export const PCA_RETRIEVAL_PATH = "pca256->full";
+export const EXACT_RETRIEVAL_PATH = "full";
+
+export function isPcaRetrievalPath(retrievalPath: string | null | undefined): boolean {
+  return retrievalPath === PCA_RETRIEVAL_PATH || retrievalPath === EXACT_RETRIEVAL_PATH;
+}
+
+/** Describe the retrieval stages of one question for the Developer Log. */
+export function formatRetrievalStages(retrieval: {
+  retrievalPath?: string | null;
+  coarseCandidates?: number | null;
+  coarseThreshold?: number | null;
+  manifoldThreshold?: number | null;
+  candidates?: number | null;
+  corpusChunks?: number | null;
+}): string {
+  const candidates = retrieval.candidates ?? "?";
+  const corpus = retrieval.corpusChunks ?? "?";
+  if (retrieval.retrievalPath === PCA_RETRIEVAL_PATH) {
+    return `PCA-256 top ${candidates} of ${corpus} corpus chunks -> full-vector re-rank`;
+  }
+  if (retrieval.retrievalPath === EXACT_RETRIEVAL_PATH) {
+    return `exact full-vector search of ${candidates} corpus chunks`;
+  }
+  const manifoldMin =
+    typeof retrieval.manifoldThreshold === "number" ? retrieval.manifoldThreshold.toFixed(2) : "0.45";
+  return typeof retrieval.coarseCandidates === "number"
+    ? `32-d (>= ${(retrieval.coarseThreshold ?? 0.9).toFixed(2)}): ${retrieval.coarseCandidates} -> 256-d (>= ${manifoldMin}): ${candidates} of ${corpus} corpus chunks`
+    : `256-d (>= ${manifoldMin}): ${candidates} of ${corpus} corpus chunks`;
+}
+
 export function formatPassageAnswer(
   question: string,
   hits: AskHit[],
   stub: boolean,
   embeddingDim = 1500,
   options?: {
-    manifoldThreshold?: number;
+    manifoldThreshold?: number | null;
     coarseThreshold?: number | null;
     retrievalPath?: string;
   },
 ): string {
   if (hits.length === 0) {
+    if (isPcaRetrievalPath(options?.retrievalPath)) {
+      return "No passages in this collection were found for that question.";
+    }
     if (options?.retrievalPath === "32d->256d->full") {
       const coarse = (options.coarseThreshold ?? 0.9).toFixed(2);
       const manifold = (options.manifoldThreshold ?? 0.75).toFixed(2);
@@ -89,6 +123,11 @@ export function formatAskAnswer(input: AskAnswerInput): string {
 /** Retrieval diagnostics from the Python service's `stats` payload. */
 export type RetrievalStats = {
   summary?: string;
+  search_mode?: string;
+  candidate_limit_256?: number;
+  candidate_cutoff_256?: number | null;
+  scored_full?: number;
+  legacy_autoencoder?: boolean;
   warnings?: string[];
   timings_ms?: Record<string, number>;
   empty_reason?: string | null;

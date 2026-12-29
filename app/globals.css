@@ -1052,6 +1052,34 @@ button:disabled {
   color: #cdd5d0;
 }
 
+.chunk-notice {
+  margin: 0 0 0.75rem;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  background: var(--bg-inset);
+  color: var(--muted);
+  font-size: 0.92rem;
+  line-height: 1.45;
+}
+
+.chunk-notice p {
+  margin: 0;
+}
+
+.chunk-notice .chunk-notice-status {
+  margin-top: 0.35rem;
+  color: var(--fg);
+}
+
+.chunk-notice.exceeds {
+  border-left-color: var(--warn);
+}
+
+.chunk-notice strong {
+  color: var(--warn);
+}
+
 footer.note {
   margin-top: 1rem;
   font-size: 0.86rem;

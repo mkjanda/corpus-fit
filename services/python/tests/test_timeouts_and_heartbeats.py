@@ -773,8 +773,6 @@ class DatabaseReconnectTests(unittest.TestCase):
             result = fit_corpus(
                 10,
                 connection=stale,
-                epochs=2,
-                batch_size=4,
                 encoder_root=Path(tmp),
             )
         self.assertEqual(result.chunk_count, 4)

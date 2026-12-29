@@ -484,20 +484,6 @@ def ensure_chunks_vector_full(conn) -> None:
                 raise
 
 
-def ensure_chunks_vector_32(conn) -> None:
-    """Add ``chunks.vector_32`` when an older schema does not yet define it."""
-    with conn.cursor() as cursor:
-        try:
-            cursor.execute(
-                "ALTER TABLE chunks ADD COLUMN IF NOT EXISTS "
-                "vector_32 VECTOR(32)"
-            )
-        except Exception:
-            cursor.execute("SHOW COLUMNS FROM chunks LIKE 'vector_32'")
-            if cursor.fetchone() is None:
-                raise
-
-
 def _estimate_pages(markdown: str) -> int:
     stripped = markdown.strip()
     if not stripped:

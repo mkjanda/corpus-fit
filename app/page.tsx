@@ -47,7 +47,14 @@ import {
   type ClaudeModelId,
 } from "@/lib/claude-models";
 import type { LogEntry, LogLevel } from "@/lib/log";
-import { retrievalStatsLogs } from "@/lib/ask-answer";
+import { formatRetrievalStages, retrievalStatsLogs } from "@/lib/ask-answer";
+import {
+  buildChunkNotice,
+  parseChunkCounts,
+  pcaThresholdExplanation,
+  resolvePcaChunkThreshold,
+  type ChunkCounts,
+} from "@/lib/chunk-notice";
 import {
   createEmbeddingProgressStore,
   isEmbeddingProgressEvent,
@@ -76,6 +83,7 @@ type Health = {
     qwenChatModel: string | null;
     claude: ClaudeHealth;
     database: { reachable: boolean; detail: string };
+    pcaChunkThreshold?: number;
   };
   database: { reachable: boolean; detail: string };
 };
@@ -90,7 +98,10 @@ type PendingFile = {
   documentType: DocumentType;
   sourceUrl?: string;
   restored?: boolean;
+  characters?: number;
 };
+
+type ChunkPreview = { characters?: number; chunkCounts: ChunkCounts | null };
 
 type SessionRestoreResponse = {
   ok?: boolean;
@@ -103,6 +114,8 @@ type SessionRestoreResponse = {
     trained: boolean;
     readyToTrain: boolean;
     readyToAsk: boolean;
+    chunkCount?: number;
+    legacyEncoder?: boolean;
   } | null;
 };
 
@@ -221,6 +234,9 @@ export default function HomePage() {
   const [progressMessage, setProgressMessage] = useState("No training run yet.");
   const [trainedCorpusId, setTrainedCorpusId] = useState<number | null>(null);
   const [collectionDirty, setCollectionDirty] = useState(false);
+  const [trainedChunkCount, setTrainedChunkCount] = useState<number | null>(null);
+  const [legacyEncoder, setLegacyEncoder] = useState(false);
+  const [chunkPreviews, setChunkPreviews] = useState<Map<File, ChunkPreview>>(() => new Map());
   const [corpusSource, setCorpusSource] = useState<CorpusSource>("user");
   const [answeredSourceLabel, setAnsweredSourceLabel] = useState<string | null>(null);
   const [claudeOverride, setClaudeOverride] = useState<ClaudeModelId | null>(null);
@@ -248,6 +264,17 @@ export default function HomePage() {
   const pageTotal = useMemo(() => totalPages(files.map((item) => item.pages)), [files]);
   const overLimit = isOverPageLimit(pageTotal);
   const questionsLeft = remainingQuestions(quota.used, quota.limit);
+  const pcaThreshold = resolvePcaChunkThreshold(health?.python.pcaChunkThreshold);
+  const chunkNotice = buildChunkNotice({
+    pending: pendingFiles.map((item) => {
+      const preview = chunkPreviews.get(item.file);
+      return preview ? { ...item, ...preview, characters: preview.characters ?? item.characters } : item;
+    }),
+    trainedCount: trainedChunkCount,
+    trained: Boolean(trainedCorpusId),
+    legacy: legacyEncoder,
+    threshold: pcaThreshold,
+  });
   const isBritannica = corpusSource === "britannica";
   const canAskNow = isBritannica
     ? true
@@ -311,6 +338,8 @@ export default function HomePage() {
         setFiles((prev) => (prev.length === 0 ? restored : prev));
         if (corpus.trained) {
           setTrainedCorpusId(corpus.corpusId);
+          setTrainedChunkCount(typeof corpus.chunkCount === "number" ? corpus.chunkCount : null);
+          setLegacyEncoder(Boolean(corpus.legacyEncoder));
           setCollectionDirty(false);
           setProgress(100);
           setProgressMessage(
@@ -428,6 +457,40 @@ export default function HomePage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  async function loadChunkCounts(items: PendingFile[]) {
+    const targets = items.filter((item) => !item.trained && !item.restored);
+    if (targets.length === 0 || isOverPageLimit(totalPages(targets.map((item) => item.pages)))) {
+      return;
+    }
+    try {
+      const form = new FormData();
+      for (const item of targets) {
+        form.append("files", item.file, item.file.name);
+      }
+      const response = await fetch(withBasePath("/api/chunk-counts"), { method: "POST", body: form });
+      if (!response.ok) {
+        append("debug", "chunks", "Chunk preview unavailable; estimating from document length.");
+        return;
+      }
+      const payload = (await response.json()) as {
+        files?: Array<{ characters?: number | null; chunk_counts?: unknown }>;
+      };
+      const counts = new Map<File, ChunkPreview>();
+      targets.forEach((item, index) => {
+        const row = payload.files?.[index];
+        if (row) {
+          counts.set(item.file, {
+            characters: typeof row.characters === "number" ? row.characters : undefined,
+            chunkCounts: parseChunkCounts(row.chunk_counts),
+          });
+        }
+      });
+      setChunkPreviews((prev) => new Map([...prev, ...counts]));
+    } catch {
+      append("debug", "chunks", "Chunk preview unavailable; estimating from document length.");
+    }
+  }
+
   async function addFiles(list: FileList | File[]) {
     const incoming = Array.from(list);
     if (incoming.length === 0) {
@@ -466,14 +529,23 @@ export default function HomePage() {
       if (!response.ok) {
         append("warn", "pages", payload.error || "Server page count failed; using local estimates.");
       } else {
-        const byName = new Map<string, { pages: number; method: PageMethod; detail: string }>();
+        const byName = new Map<
+          string,
+          { pages: number; method: PageMethod; detail: string; characters?: number }
+        >();
         for (const row of payload.files || []) {
           byName.set(row.filename, row);
         }
         for (let i = 0; i < next.length; i += 1) {
           const server = byName.get(next[i].file.name);
           if (server) {
-            next[i] = { ...next[i], pages: server.pages, method: server.method, detail: server.detail };
+            next[i] = {
+              ...next[i],
+              pages: server.pages,
+              method: server.method,
+              detail: server.detail,
+              characters: next[i].characters || server.characters || undefined,
+            };
           }
         }
         append(
@@ -510,6 +582,7 @@ export default function HomePage() {
       );
     }
     setFiles(next);
+    void loadChunkCounts(next.slice(files.length));
     if (trainedCorpusId) {
       setCollectionDirty(true);
       append(
@@ -529,6 +602,16 @@ export default function HomePage() {
     }
     const next = files.filter((item) => item.id !== id);
     setFiles(next);
+    if (target && chunkPreviews.has(target.file)) {
+      setChunkPreviews((prev) => {
+        const remaining = new Map(prev);
+        remaining.delete(target.file);
+        return remaining;
+      });
+    }
+    if (!isOverPageLimit(totalPages(next.map((item) => item.pages)))) {
+      void loadChunkCounts(next.filter((item) => !chunkPreviews.has(item.file)));
+    }
     setFileError("");
     if (trainedCorpusId) {
       setCollectionDirty(next.some((item) => !item.trained));
@@ -704,11 +787,13 @@ export default function HomePage() {
           trained: false,
           documentType: DEFAULT_DOCUMENT_TYPE,
           sourceUrl: page.url,
+          characters: page.markdown.length,
         };
       });
 
       const next = [...files, ...staged];
       setFiles(next);
+      void loadChunkCounts(staged);
       setCrawlUrl("");
 
       const counted = totalPages(next.map((item) => item.pages));
@@ -836,6 +921,8 @@ export default function HomePage() {
               body: JSON.stringify({ corpusId: event.corpus_id }),
             });
             setTrainedCorpusId(event.corpus_id);
+            setTrainedChunkCount(typeof event.chunk_count === "number" ? event.chunk_count : null);
+            setLegacyEncoder(false);
             setCollectionDirty(false);
             setFiles((prev) => prev.map((item) => ({ ...item, trained: true })));
             append(
@@ -981,6 +1068,8 @@ export default function HomePage() {
               body: JSON.stringify({ corpusId: event.corpus_id }),
             });
             setTrainedCorpusId(event.corpus_id);
+            setTrainedChunkCount(typeof event.chunk_count === "number" ? event.chunk_count : null);
+            setLegacyEncoder(false);
             setCollectionDirty(false);
             setFiles((prev) => prev.map((item) => ({ ...item, trained: true })));
             append(
@@ -1096,14 +1185,7 @@ export default function HomePage() {
         append("warn", "retrieve", String(retrieval.fallbackReason));
       }
       const retrievalPath = retrieval.retrievalPath || "256d->full";
-      const manifoldMin =
-        typeof retrieval.manifoldThreshold === "number"
-          ? retrieval.manifoldThreshold.toFixed(2)
-          : "0.45";
-      const stageSummary =
-        typeof retrieval.coarseCandidates === "number"
-          ? `32-d (>= ${(retrieval.coarseThreshold ?? 0.9).toFixed(2)}): ${retrieval.coarseCandidates} -> 256-d (>= ${manifoldMin}): ${retrieval.candidates ?? "?"} of ${retrieval.corpusChunks ?? "?"} corpus chunks`
-          : `256-d (>= ${manifoldMin}): ${retrieval.candidates ?? "?"} of ${retrieval.corpusChunks ?? "?"} corpus chunks`;
+      const stageSummary = formatRetrievalStages({ ...retrieval, retrievalPath });
       append(
         "info",
         "retrieve",
@@ -1174,7 +1256,7 @@ export default function HomePage() {
           <div className="brand-block">
             <h1>CorpusFit</h1>
             <p className="brand-tagline">
-              Collection-specific autoencoder QA · 256-d manifold + {activeEmbedDim}-d re-rank
+              Collection-specific document QA · PCA-256 search + {activeEmbedDim}-d ranking
             </p>
           </div>
           <section className="status-bar" aria-label="Service status">
@@ -1297,9 +1379,10 @@ export default function HomePage() {
       <div className="main-scroll">
         <main>
           <p className="mobile-lede">
-            Upload a private document set, train a collection-specific autoencoder, then ask
-            questions against those pages. Retrieval searches a 256-d manifold and re-ranks with
-            the original {activeEmbedDim}-d embeddings.
+            Upload a private document set, fit a collection-specific PCA-256 projection, then ask
+            questions against those pages. Small collections search the original {activeEmbedDim}-d
+            embeddings directly; collections over 10,000 chunks take the top 200 PCA-256 matches
+            and re-rank them with those embeddings.
           </p>
 
           <div className="workspace">
@@ -1519,9 +1602,23 @@ export default function HomePage() {
                   ) : null}
                 </div>
                 <p className="hint">
-                  Fits a collection autoencoder and writes 256-d vectors. Add files later to train
-                  incrementally from the saved encoder.
+                  Fits a collection PCA-256 projection and writes 256-d vectors. Add files later to
+                  train incrementally and refit the projection.
                 </p>
+                <div
+                  className={`chunk-notice${chunkNotice.exceeds ? " exceeds" : ""}`}
+                  data-chunk-notice={chunkNotice.kind}
+                >
+                  <p>{pcaThresholdExplanation(pcaThreshold)}</p>
+                  <div role="status" aria-live="polite">
+                    {chunkNotice.message ? (
+                      <p className="chunk-notice-status">
+                        {chunkNotice.exceeds ? <strong>Threshold exceeded. </strong> : null}
+                        {chunkNotice.message}
+                      </p>
+                    ) : null}
+                  </div>
+                </div>
                 <div className="row">
                   <button
                     type="button"
@@ -1804,8 +1901,8 @@ export default function HomePage() {
           </div>
 
           <footer className="note">
-            Résumé project. Britannica weights and third-party model credentials are not stored in
-            this repository. Daily questions are counted per session cookie, not per named account.
+            Britannica weights and third-party model credentials are not stored in this repository.
+            Daily questions are counted per session cookie, not per named account.
           </footer>
         </main>
       </div>

@@ -1,4 +1,4 @@
-import { existsSync, unlinkSync } from "fs";
+import { existsSync, readFileSync, unlinkSync } from "fs";
 import path from "path";
 import { BRITANNICA_CORPUS_ID, isProtectedCorpusId } from "@/lib/corpus-sources";
 
@@ -22,6 +22,15 @@ export function encoderArtifactPaths(corpusId: number, root = encoderRoot()): st
 
 export function encoderExists(corpusId: number, root = encoderRoot()): boolean {
   return existsSync(path.join(root, `${corpusId}.npz`));
+}
+
+/** Whether corpus ``corpusId`` still has a legacy autoencoder saved. */
+export function isLegacyEncoder(corpusId: number, root = encoderRoot()): boolean {
+  try {
+    return !readFileSync(path.join(root, `${corpusId}.npz`)).includes("pca_mean.npy");
+  } catch {
+    return false;
+  }
 }
 
 /** Delete saved encoder files for a user corpus. Corpus #1 is never touched. */
