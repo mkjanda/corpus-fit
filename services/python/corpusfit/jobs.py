@@ -129,6 +129,15 @@ def is_loopback(raw: str | None) -> bool:
     return address.is_loopback
 
 
+def user_keys(session_id: str | None, client_ip: str | None = None) -> tuple[str, ...]:
+    """Return the session and client-IP keys that identify one user."""
+    keys = [] if session_id is None else [f"session:{session_id}"]
+    ip_key = client_ip_key(client_ip)
+    if ip_key:
+        keys.append(f"ip:{ip_key}")
+    return tuple(keys)
+
+
 @dataclass(eq=False)
 class EmbeddingJob:
     keys: tuple[str, ...]
@@ -171,10 +180,7 @@ class JobRegistry:
         return self._lease_seconds if self._lease_seconds is not None else job_lease_seconds()
 
     def acquire(self, session_id: str, client_ip: str | None = None) -> EmbeddingJob | None:
-        keys = [f"session:{session_id}"]
-        ip_key = client_ip_key(client_ip)
-        if ip_key:
-            keys.append(f"ip:{ip_key}")
+        keys = user_keys(session_id, client_ip)
         with self._lock:
             now = self._clock()
             for key in keys:
@@ -184,7 +190,7 @@ class JobRegistry:
                 if holder.expires_at > now:
                     return None
                 self._evict(holder)
-            job = EmbeddingJob(keys=tuple(keys), expires_at=now + self.lease_seconds())
+            job = EmbeddingJob(keys=keys, expires_at=now + self.lease_seconds())
             for key in keys:
                 self._jobs[key] = job
             return job

@@ -86,6 +86,7 @@ from corpusfit.retrieve import (
     retrieve,
     result_to_dict,
 )
+from corpusfit.usage import check_page_usage
 
 ProgressFn = Callable[[dict], None]
 logger = logging.getLogger(__name__)
@@ -527,6 +528,7 @@ def build_collection(
         )
     try:
         enforce_page_limit(total_pages)
+        check_page_usage(total_pages)
     except PageLimitError as exc:
         _emit(
             on_progress,
@@ -776,6 +778,7 @@ def increment_collection(
         existing_docs = corpus_document_count(conn, corpus_id)
         try:
             total_pages = enforce_combined_page_limit(existing_pages, new_pages)
+            check_page_usage(new_pages)
         except PageLimitError as exc:
             _emit(
                 on_progress,

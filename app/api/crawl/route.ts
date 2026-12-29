@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { CrawlValidationError, validateCrawlRequest } from "@/lib/crawl";
+import { identityHeaders } from "@/lib/page-usage";
 import { crawlUrlViaPython } from "@/lib/python-service";
+import { readSessionId } from "@/lib/session";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -26,7 +28,8 @@ export async function POST(request: Request) {
   }
 
   try {
-    const response = await crawlUrlViaPython(validated);
+    const sessionId = await readSessionId(request);
+    const response = await crawlUrlViaPython(validated, identityHeaders(request, sessionId));
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) {
       return NextResponse.json(
