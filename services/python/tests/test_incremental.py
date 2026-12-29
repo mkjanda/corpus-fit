@@ -229,6 +229,7 @@ class IncrementCollectionTests(unittest.TestCase):
                     corpus_id=12,
                     session_id="sess-1",
                     document_types=["analytical"],
+                    chunk_sizes=[512],
                     on_progress=events.append,
                 )
 
@@ -239,6 +240,7 @@ class IncrementCollectionTests(unittest.TestCase):
         ingest.assert_called_once()
         self.assertEqual(ingest.call_args.kwargs["corpus_id"], 12)
         self.assertEqual(ingest.call_args.kwargs["document_type"], "analytical")
+        self.assertEqual(ingest.call_args.kwargs["max_tokens"], 512)
         finetune.assert_called_once()
         self.assertEqual(finetune.call_args.args[0], 12)
         messages = " ".join(str(event.get("message") or "") for event in events)

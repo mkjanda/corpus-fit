@@ -14,11 +14,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from corpusfit.chunk import (  # noqa: E402
-    ANALYTICAL_MAX_TOKENS,
+    CHUNK_SIZES,
     DEFAULT_DOCUMENT_TYPE,
     DEFAULT_MAX_TOKENS,
-    NARRATIVE_MAX_TOKENS,
-    WEB_PAGE_MAX_TOKENS,
     MarkdownChunk,
     _MIN_BREAK_RATIO,
     _resolve_window,
@@ -28,7 +26,9 @@ from corpusfit.chunk import (  # noqa: E402
     estimate_chunk_count,
     iter_chunks,
     max_tokens_for_document_type,
+    normalize_chunk_size,
     normalize_document_type,
+    parse_chunk_sizes_values,
     parse_document_types_values,
     tokenize_spans,
 )
@@ -173,31 +173,24 @@ class ChunkMarkdownTests(unittest.TestCase):
 
     def test_document_type_presets_use_expected_windows_and_25_percent_overlap(self) -> None:
         self.assertEqual(DEFAULT_DOCUMENT_TYPE, "narrative")
-        self.assertEqual(NARRATIVE_MAX_TOKENS, 128)
         self.assertEqual(DEFAULT_MAX_TOKENS, 128)
-        self.assertEqual(WEB_PAGE_MAX_TOKENS, 256)
-        self.assertEqual(ANALYTICAL_MAX_TOKENS, 512)
-        self.assertEqual(max_tokens_for_document_type(None), 128)
-        self.assertEqual(max_tokens_for_document_type("narrative"), 128)
-        self.assertEqual(max_tokens_for_document_type("fiction"), 128)
-        self.assertEqual(max_tokens_for_document_type("web_page"), 256)
-        self.assertEqual(max_tokens_for_document_type("webpage"), 256)
-        self.assertEqual(max_tokens_for_document_type("web-page"), 256)
-        self.assertEqual(max_tokens_for_document_type("analytical"), 512)
-        self.assertEqual(max_tokens_for_document_type("nonfiction"), 512)
+        self.assertEqual(CHUNK_SIZES, (128, 512))
+        for doc_type in (None, "narrative", "fiction", "web_page", "webpage", "web-page", "analytical", "nonfiction"):
+            self.assertEqual(max_tokens_for_document_type(doc_type), 128)
         self.assertEqual(document_type_label(None), "Narrative")
         self.assertEqual(document_type_label("web_page"), "Web Page")
         self.assertEqual(document_type_label("analytical"), "Analytical")
 
-        text = _word_doc(900)
-        for doc_type, expected_max, expected_overlap in (
-            (None, 128, 32),
-            ("narrative", 128, 32),
-            ("web_page", 256, 64),
-            ("analytical", 512, 128),
+        text = _word_doc(1500)
+        for doc_type, size, expected_max, expected_overlap in (
+            (None, None, 128, 32),
+            ("narrative", None, 128, 32),
+            ("web_page", None, 128, 32),
+            ("analytical", None, 128, 32),
+            ("analytical", 512, 512, 128),
         ):
-            with self.subTest(document_type=doc_type):
-                chunks = chunk_markdown(text, document_type=doc_type)
+            with self.subTest(document_type=doc_type, size=size):
+                chunks = chunk_markdown(text, max_tokens=size, document_type=doc_type)
                 self.assertGreater(len(chunks), 1)
                 self.assertEqual(chunks[0].token_count, expected_max)
                 for idx, chunk in enumerate(chunks):
@@ -383,7 +376,7 @@ class ChunkMarkdownTests(unittest.TestCase):
         gen = iter_chunks(text, document_type="narrative")
         first = next(gen)
         self.assertEqual(first.index, 0)
-        self.assertEqual(first.token_count, NARRATIVE_MAX_TOKENS)
+        self.assertEqual(first.token_count, DEFAULT_MAX_TOKENS)
         self.assertEqual(estimate_chunk_count(0), 0)
         self.assertEqual(estimate_chunk_count(100), 1)
         default_est = estimate_chunk_count(40_000, document_type=None)
@@ -391,8 +384,9 @@ class ChunkMarkdownTests(unittest.TestCase):
         web_page = estimate_chunk_count(40_000, document_type="web_page")
         analytical = estimate_chunk_count(40_000, document_type="analytical")
         self.assertEqual(default_est, narrative)
-        self.assertGreater(narrative, web_page)
-        self.assertGreater(web_page, analytical)
+        self.assertEqual(narrative, web_page)
+        self.assertEqual(narrative, analytical)
+        self.assertGreater(narrative, estimate_chunk_count(40_000, max_tokens=512))
 
 
 class LocalQwenGuardTests(unittest.TestCase):
@@ -467,11 +461,8 @@ class IngestHelperTests(unittest.TestCase):
                 embed_fn=lambda items: [[0.0] * 1500 for _ in items],
             )
             counts[doc_type] = result.chunk_count
-        # 300 tokens: narrative/default (128/32 -> 3 chunks), web_page (256/64 -> 2 chunks), analytical (512 -> 1 chunk)
-        self.assertEqual(counts[None], 3)
-        self.assertEqual(counts["narrative"], 3)
-        self.assertEqual(counts["web_page"], 2)
-        self.assertEqual(counts["analytical"], 1)
+        # 300 tokens at 128/32 -> 3 chunks for every preset
+        self.assertEqual(set(counts.values()), {3})
 
     def test_build_collection_forwards_per_document_types(self) -> None:
         conn = MagicMock()
@@ -514,6 +505,7 @@ class IngestHelperTests(unittest.TestCase):
                     [a, b, c],
                     session_id="sess-1",
                     document_types=["narrative", "web_page", "analytical"],
+                    chunk_sizes=[128, 512, None],
                 )
 
         self.assertEqual(result.corpus_id, 7)
@@ -521,6 +513,7 @@ class IngestHelperTests(unittest.TestCase):
             [call.kwargs["document_type"] for call in ingest.call_args_list],
             ["narrative", "web_page", "analytical"],
         )
+        self.assertEqual([call.kwargs["max_tokens"] for call in ingest.call_args_list], [128, 512, 128])
 
     def test_build_collection_rejects_mismatched_document_types(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -530,6 +523,20 @@ class IngestHelperTests(unittest.TestCase):
                 build_collection(
                     [a], session_id="sess-1", document_types=["narrative", "analytical"]
                 )
+            for sizes in ([256], [128, 512]):
+                with self.assertRaises(IngestError):
+                    build_collection([a], session_id="sess-1", chunk_sizes=sizes)
+
+    def test_parse_chunk_sizes_values(self) -> None:
+        types = ["narrative", "analytical"]
+        self.assertEqual(parse_chunk_sizes_values(["512", "128"], types), [512, 128])
+        self.assertEqual(parse_chunk_sizes_values(["[null, 512]"], types), [128, 512])
+        for bad in (256, "256", True, "", "1e2", None, 128.0):
+            with self.assertRaises(ValueError):
+                normalize_chunk_size(bad)
+        for raw in (["128"], ["[128"], ["[256, 128]"]):
+            with self.assertRaises(ValueError):
+                parse_chunk_sizes_values(raw, types)
 
     def test_load_markdown_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

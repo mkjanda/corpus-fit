@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { describe, it } from "node:test";
+import { POST as postIncrement } from "../app/api/train/increment/route";
+import { POST as postTrain } from "../app/api/train/route";
 import {
+  CHUNK_SIZE_NOTE,
+  CHUNK_SIZE_OPTIONS,
+  DEFAULT_CHUNK_SIZE,
+  chunkOverlap,
+  normalizeChunkSize,
+  parseChunkSizesFromForm,
   DEFAULT_DOCUMENT_TYPE,
   DOCUMENT_TYPE_OPTIONS,
   DOCUMENT_TYPE_PRESETS,
@@ -8,10 +18,10 @@ import {
   normalizeDocumentType,
   parseDocumentTypesFromForm,
 } from "../lib/document-types";
-import { buildCollectionFormData } from "../lib/python-service";
+import { buildCollectionFormData, closePythonDispatchers } from "../lib/python-service";
 
 describe("document type chunking presets", () => {
-  it("defines Narrative (default 128), Web Page (256), and Analytical (512) with 25% overlap", () => {
+  it("defaults Narrative, Web Page, and Analytical to 128 tokens with 25% overlap", () => {
     assert.equal(DEFAULT_DOCUMENT_TYPE, "narrative");
     assert.deepEqual(DOCUMENT_TYPE_OPTIONS, ["narrative", "web_page", "analytical"]);
     assert.deepEqual(DOCUMENT_TYPE_PRESETS.narrative, {
@@ -21,21 +31,22 @@ describe("document type chunking presets", () => {
     });
     assert.deepEqual(DOCUMENT_TYPE_PRESETS.web_page, {
       label: "Web Page",
-      tokens: 256,
-      overlap: 64,
+      tokens: 128,
+      overlap: 32,
     });
     assert.deepEqual(DOCUMENT_TYPE_PRESETS.analytical, {
       label: "Analytical",
-      tokens: 512,
-      overlap: 128,
+      tokens: 128,
+      overlap: 32,
     });
   });
 
   it("formats chunk window summaries with preset names and defaults to Narrative", () => {
     assert.equal(chunkWindowSummary(), "Narrative · 128 tokens · 25% overlap");
     assert.equal(chunkWindowSummary("narrative"), "Narrative · 128 tokens · 25% overlap");
-    assert.equal(chunkWindowSummary("web_page"), "Web Page · 256 tokens · 25% overlap");
-    assert.equal(chunkWindowSummary("analytical"), "Analytical · 512 tokens · 25% overlap");
+    assert.equal(chunkWindowSummary("web_page"), "Web Page · 128 tokens · 25% overlap");
+    assert.equal(chunkWindowSummary("analytical"), "Analytical · 128 tokens · 25% overlap");
+    assert.equal(chunkWindowSummary("analytical", 512), "Analytical · 512 tokens · 25% overlap");
   });
 
   it("normalizes canonical ids, defaults to narrative, and accepts backwards-compatible aliases", () => {
@@ -116,5 +127,90 @@ describe("document type chunking presets", () => {
     });
     assert.equal(incrementForm.get("corpus_id"), "42");
     assert.equal(incrementForm.get("document_types"), JSON.stringify(["analytical"]));
+  });
+});
+
+describe("chunk sizes", () => {
+  it("offers only 128 and 512 tokens and defaults to 128", () => {
+    assert.deepEqual(CHUNK_SIZE_OPTIONS, [128, 512]);
+    assert.equal(DEFAULT_CHUNK_SIZE, 128);
+    assert.equal(chunkOverlap(128), 32);
+    assert.equal(chunkOverlap(512), 128);
+    assert.match(CHUNK_SIZE_NOTE, /512-token chunks work better with large, analytical works/);
+    assert.equal(normalizeChunkSize("512"), 512);
+    for (const bad of [256, "256", "", "abc", 0, null]) {
+      assert.throws(() => normalizeChunkSize(bad), /Chunk size must be 128 or 512 tokens/);
+    }
+  });
+
+  it("parses omitted, repeated, and JSON chunk_sizes from FormData", () => {
+    const types = ["narrative", "analytical"] as const;
+    assert.deepEqual(parseChunkSizesFromForm(new FormData(), types), [128, 128]);
+
+    const repeated = new FormData();
+    repeated.append("chunk_sizes", "512");
+    repeated.append("chunk_sizes", "128");
+    assert.deepEqual(parseChunkSizesFromForm(repeated, types), [512, 128]);
+
+    const encoded = new FormData();
+    encoded.append("chunk_sizes", JSON.stringify([null, 512]));
+    assert.deepEqual(parseChunkSizesFromForm(encoded, types), [128, 512]);
+
+    const retired = new FormData();
+    retired.append("chunk_sizes", JSON.stringify([128, 256]));
+    assert.throws(() => parseChunkSizesFromForm(retired, types), /128 or 512/);
+    assert.throws(() => parseChunkSizesFromForm(repeated, ["narrative"]), /must match uploaded file count/);
+  });
+
+  it("forwards chunk sizes from both training routes and rejects 256", async () => {
+    const bodies: string[] = [];
+    const server = http.createServer((req, res) => {
+      const parts: Buffer[] = [];
+      req.on("data", (part: Buffer) => parts.push(part));
+      req.on("end", () => {
+        bodies.push(Buffer.concat(parts).toString());
+        res.writeHead(200, { "Content-Type": "application/x-ndjson" });
+        res.end(`${JSON.stringify({ type: "done", percent: 100 })}\n`);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const { port } = server.address() as AddressInfo;
+    const prevUrl = process.env.PYTHON_SERVICE_URL;
+    process.env.PYTHON_SERVICE_URL = `http://127.0.0.1:${port}`;
+    const request = (size?: string) => {
+      const form = new FormData();
+      form.append("files", new File(["# Doc"], "doc.md", { type: "text/markdown" }));
+      form.append("corpusId", "12");
+      form.append("document_types", "analytical");
+      if (size) {
+        form.append("chunk_sizes", size);
+      }
+      return new Request("http://localhost/api/train", {
+        method: "POST",
+        body: form,
+        headers: { cookie: "corpusfit_session=sess-1" },
+      });
+    };
+    try {
+      for (const post of [postTrain, postIncrement]) {
+        bodies.length = 0;
+        const rejected = await post(request("256"));
+        assert.equal(rejected.status, 400);
+        assert.equal(bodies.length, 0);
+
+        await (await post(request("512"))).text();
+        await (await post(request())).text();
+        assert.match(bodies[0], /name="chunk_sizes"\r\n\r\n\[512\]/);
+        assert.match(bodies[1], /name="chunk_sizes"\r\n\r\n\[128\]/);
+      }
+    } finally {
+      await closePythonDispatchers();
+      server.close();
+      if (prevUrl === undefined) {
+        delete process.env.PYTHON_SERVICE_URL;
+      } else {
+        process.env.PYTHON_SERVICE_URL = prevUrl;
+      }
+    }
   });
 });

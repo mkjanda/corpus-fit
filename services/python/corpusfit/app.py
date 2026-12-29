@@ -27,7 +27,7 @@ from corpusfit import (
     EMBEDDING_DIM,
     MANIFOLD_DIM,
 )
-from corpusfit.chunk import parse_document_types_values
+from corpusfit.chunk import parse_chunk_sizes_values, parse_document_types_values
 from corpusfit.chunk_preview import preview_chunk_counts
 from corpusfit.claude_chat import ClaudeModelError, claude_info, validate_claude_model
 from corpusfit.crawl import (
@@ -531,6 +531,18 @@ def _parse_document_types_form(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _chunk_sizes_kwargs(
+    raw_values: list[str] | None,
+    document_types: list[str],
+) -> dict[str, list[int]]:
+    if not raw_values:
+        return {}
+    try:
+        return {"chunk_sizes": parse_chunk_sizes_values(raw_values, document_types)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
 @app.get("/collections/session")
 def collections_session(session_id: str = "") -> dict:
     """Return the corpus owned by ``session_id``, pruning expired collections first."""
@@ -554,11 +566,13 @@ async def collections_build(
     session_id: str = Form(...),
     files: list[UploadFile] = File(...),
     document_types: list[str] | None = Form(default=None),
+    chunk_sizes: list[str] | None = Form(default=None),
 ) -> StreamingResponse:
     """Ingest uploaded documents and train one collection, streaming NDJSON."""
     if not files:
         raise HTTPException(status_code=400, detail="upload at least one file")
     resolved_types = _parse_document_types_form(document_types, len(files))
+    size_kwargs = _chunk_sizes_kwargs(chunk_sizes, resolved_types)
 
     job = _acquire_job(request, session_id)
     try:
@@ -583,6 +597,7 @@ async def collections_build(
                 paths,
                 session_id=session_id,
                 document_types=resolved_types,
+                **size_kwargs,
                 on_progress=on_progress,
             )
             events.put(
@@ -637,6 +652,7 @@ async def collections_increment(
     corpus_id: int = Form(...),
     files: list[UploadFile] = File(...),
     document_types: list[str] | None = Form(default=None),
+    chunk_sizes: list[str] | None = Form(default=None),
 ) -> StreamingResponse:
     """Add documents to a trained collection and fine-tune, streaming NDJSON."""
     if not files:
@@ -652,6 +668,7 @@ async def collections_increment(
             ),
         )
     resolved_types = _parse_document_types_form(document_types, len(files))
+    size_kwargs = _chunk_sizes_kwargs(chunk_sizes, resolved_types)
 
     job = _acquire_job(request, session_id)
     try:
@@ -677,6 +694,7 @@ async def collections_increment(
                 corpus_id=corpus_id,
                 session_id=session_id,
                 document_types=resolved_types,
+                **size_kwargs,
                 on_progress=on_progress,
             )
             events.put(
@@ -734,17 +752,13 @@ def retrieve_http(payload: AskRequest) -> dict:
     if not question:
         raise HTTPException(status_code=400, detail="A question is required.")
     try:
-        model_kwargs = (
-            {"claude_model": validate_claude_model(payload.claude_model)}
-            if payload.claude_model
-            else {}
-        )
+        if payload.claude_model:
+            validate_claude_model(payload.claude_model)
         return ask_collection(
             question,
             payload.corpus_id,
             session_id=payload.session_id,
             corpus_source=payload.corpus_source,
-            **model_kwargs,
         )
     except ClaudeModelError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

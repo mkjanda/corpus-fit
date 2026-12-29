@@ -23,13 +23,11 @@ from corpusfit.app import app, health  # noqa: E402
 from corpusfit.claude_chat import (  # noqa: E402
     CLAUDE_API_URL,
     CLAUDE_API_VERSION,
-    CLAUDE_MODELS,
-    DEFAULT_CLAUDE_MODEL,
+    CLAUDE_MODEL,
     ClaudeModelError,
     claude_api_key,
     claude_configured,
     claude_info,
-    claude_model,
     rewrite_with_claude,
 )
 from corpusfit.pipeline import ask_collection  # noqa: E402
@@ -49,7 +47,7 @@ def _response(payload: dict) -> MagicMock:
     return resp
 
 
-def _message(text: str, model: str = DEFAULT_CLAUDE_MODEL) -> dict:
+def _message(text: str, model: str = CLAUDE_MODEL) -> dict:
     return {
         "type": "message",
         "model": model,
@@ -128,21 +126,16 @@ class ClaudeChatTests(unittest.TestCase):
         os.environ["CLAUDE_API_KEY"] = "from-process"
         self.assertEqual(claude_api_key(), "from-process")
 
-    def test_default_and_configured_model(self) -> None:
-        self.assertEqual(claude_model(), "claude-sonnet-5-6")
-        (self.root / ".env.local").write_text("CLAUDE_MODEL=claude-opus-5-6\n", encoding="utf-8")
-        self.assertEqual(claude_model(), "claude-opus-5-6")
-
-    def test_unknown_configured_model_is_rejected_without_echoing_it(self) -> None:
+    def test_model_is_locked_and_ignores_claude_model_setting(self) -> None:
+        self.assertEqual(CLAUDE_MODEL, "claude-sonnet-5-6")
         os.environ["CLAUDE_API_KEY"] = SECRET
-        os.environ["CLAUDE_MODEL"] = SECRET
-        with self.assertRaises(ClaudeModelError) as ctx:
-            claude_model()
-        self.assertNotIn(SECRET, str(ctx.exception))
-        info = claude_info()
-        self.assertIsNone(info["model"])
-        self.assertIn("CLAUDE_MODEL", str(info["error"]))
-        self.assertNotIn(SECRET, json.dumps(info))
+        for configured in ("claude-opus-5-6", SECRET):
+            os.environ["CLAUDE_MODEL"] = configured
+            info = claude_info()
+            self.assertEqual(info, {"configured": True, "model": "claude-sonnet-5-6"})
+            self.opener.open.return_value = _response(_message("Answer."))
+            rewrite_with_claude(QUESTION, HITS)
+            self.assertEqual(self._sent()[2]["model"], "claude-sonnet-5-6")
 
     def test_request_reuses_existing_prompt(self) -> None:
         os.environ["CLAUDE_API_KEY"] = SECRET
@@ -168,20 +161,22 @@ class ClaudeChatTests(unittest.TestCase):
         self.assertEqual(body["messages"], [user])
         self.assertEqual(set(body), {"model", "max_tokens", "system", "messages"})
 
-    def test_override_and_workspace(self) -> None:
+    def test_workspace_and_reported_model(self) -> None:
         os.environ["CLAUDE_API_KEY"] = SECRET
         os.environ["CLAUDE_WORKSPACE_ID"] = "wrkspc_test"
         self.opener.open.return_value = _response(_message("Answer.", "claude-opus-5-6"))
-        result = rewrite_with_claude(QUESTION, HITS, model="claude-opus-5-6")
+        result = rewrite_with_claude(QUESTION, HITS)
         _, headers, body = self._sent()
-        self.assertEqual(body["model"], "claude-opus-5-6")
+        self.assertEqual(body["model"], "claude-sonnet-5-6")
         self.assertEqual(headers["anthropic-workspace-id"], "wrkspc_test")
-        self.assertEqual(result["rewrite_model"], "claude-opus-5-6")
+        self.assertEqual(result["rewrite_model"], "claude-sonnet-5-6")
 
-    def test_unknown_override_never_calls_api(self) -> None:
-        os.environ["CLAUDE_API_KEY"] = SECRET
-        with self.assertRaises(ClaudeModelError):
-            rewrite_with_claude(QUESTION, HITS, model="claude-unknown")
+    def test_other_models_never_call_api(self) -> None:
+        for key in (SECRET, ""):
+            os.environ["CLAUDE_API_KEY"] = key
+            for model in ("claude-opus-5-6", "claude-haiku-5-5", "claude-fable-5-2", "claude-unknown"):
+                with self.assertRaises(ClaudeModelError):
+                    self._ask(claude_model=model)
         self.opener.open.assert_not_called()
 
     def test_empty_hits_skip_api(self) -> None:
@@ -227,13 +222,13 @@ class ClaudeChatTests(unittest.TestCase):
 
     def test_ask_uses_claude_when_key_is_set(self) -> None:
         os.environ["CLAUDE_API_KEY"] = SECRET
-        self.opener.open.return_value = _response(_message("Pressure.", "claude-haiku-5-5"))
+        self.opener.open.return_value = _response(_message("Pressure."))
         events: list[dict] = []
         with patch("corpusfit.pipeline.rewrite_from_passages") as qwen:
-            payload = self._ask(claude_model="claude-haiku-5-5", on_progress=events.append)
+            payload = self._ask(claude_model="claude-sonnet-5-6", on_progress=events.append)
         qwen.assert_not_called()
         self.assertEqual(payload["rewrite_provider"], "claude")
-        self.assertEqual(payload["rewrite_model"], "claude-haiku-5-5")
+        self.assertEqual(payload["rewrite_model"], "claude-sonnet-5-6")
         self.assertEqual(payload["hits"][0]["body"], HITS[0]["body"])
         self.assertNotIn(SECRET, json.dumps(payload))
         self.assertNotIn(SECRET, json.dumps(events))
@@ -252,32 +247,33 @@ class ClaudeChatTests(unittest.TestCase):
         self.assertEqual(payload["rewrite_provider"], "qwen")
         self.assertEqual(payload["rewrite_model"], "qwen3:14b")
 
-    def test_fastapi_validates_and_forwards_model(self) -> None:
+    def test_claude_failure_does_not_fall_back_to_qwen(self) -> None:
+        os.environ["CLAUDE_API_KEY"] = SECRET
+        self.opener.open.side_effect = _http_error(401, "denied")
+        with patch("corpusfit.pipeline.rewrite_from_passages") as qwen:
+            payload = self._ask()
+        qwen.assert_not_called()
+        self.assertEqual(payload["rewrite_provider"], "claude")
+        self.assertFalse(payload["rewrite_used"])
+
+    def test_fastapi_rejects_other_models(self) -> None:
         client = TestClient(app)
         with patch("corpusfit.app.ask_collection", return_value={"hits": []}) as ask_mock:
-            bad = client.post("/ask", json={"question": QUESTION, "claude_model": "gpt-x"})
-            self.assertEqual(bad.status_code, 400)
+            for route in ("/ask", "/retrieve"):
+                for model in ("gpt-x", "claude-opus-5-6", "claude-haiku-5-5", "claude-fable-5-2"):
+                    bad = client.post(route, json={"question": QUESTION, "claude_model": model})
+                    self.assertEqual(bad.status_code, 400)
             ask_mock.assert_not_called()
             good = client.post(
                 "/ask",
                 json={
                     "question": QUESTION,
                     "corpus_source": "britannica",
-                    "claude_model": "claude-fable-5-2",
+                    "claude_model": "claude-sonnet-5-6",
                 },
             )
             self.assertEqual(good.status_code, 200)
-            self.assertEqual(ask_mock.call_args.kwargs["claude_model"], "claude-fable-5-2")
-
-    def test_invalid_configured_model_returns_400(self) -> None:
-        os.environ["CLAUDE_API_KEY"] = SECRET
-        os.environ["CLAUDE_MODEL"] = "nope"
-        with patch("corpusfit.pipeline.retrieve") as retrieve_mock:
-            response = TestClient(app).post(
-                "/ask", json={"question": QUESTION, "corpus_source": "britannica"}
-            )
-        self.assertEqual(response.status_code, 400)
-        retrieve_mock.assert_not_called()
+            self.assertNotIn("claude_model", ask_mock.call_args.kwargs)
 
     def test_health_reports_claude_status(self) -> None:
         with (
@@ -292,8 +288,8 @@ class ClaudeChatTests(unittest.TestCase):
         self.assertEqual(off["chat_provider"], "qwen")
         self.assertTrue(on["claude"]["configured"])
         self.assertEqual(on["chat_provider"], "claude")
-        self.assertEqual(on["chat_model"], "claude-opus-5-6")
-        self.assertEqual([m["id"] for m in on["claude"]["models"]], list(CLAUDE_MODELS))
+        self.assertEqual(on["chat_model"], "claude-sonnet-5-6")
+        self.assertEqual(on["claude"], {"configured": True, "model": CLAUDE_MODEL})
         self.assertNotIn(SECRET, json.dumps(on))
 
 

@@ -1021,8 +1021,7 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="{narrative,web_page,analytical}",
         default=DEFAULT_DOCUMENT_TYPE,
         help=(
-            f"Document type preset: narrative (default, {DEFAULT_MAX_TOKENS} tokens), "
-            "web_page (256 tokens), or analytical (512 tokens)"
+            f"Document type preset (default narrative); each uses {DEFAULT_MAX_TOKENS} tokens"
         ),
     )
     parser.add_argument(

@@ -30,7 +30,7 @@ type PythonHealthResponse = {
   };
   qwen_reachable?: boolean;
   qwen_chat_model?: string;
-  claude?: { configured?: boolean; model?: string | null; error?: string | null };
+  claude?: { configured?: boolean };
   database?: { reachable?: boolean; detail?: string };
 };
 

@@ -73,9 +73,9 @@ class FingerprintTests(unittest.TestCase):
 
 class DetectorTests(unittest.TestCase):
     def test_chunk_overlap_is_not_duplication(self) -> None:
-        for doc_type in ("narrative", "web_page", "analytical"):
+        for size in (128, 512):
             detector = DuplicateDetector()
-            plan = detector.plan_document(prose(1, 3000), doc_type)
+            plan = detector.plan_document(prose(1, 3000), max_tokens=size)
             self.assertGreater(plan.chunk_count, 1)
             self.assertEqual(plan.skipped, set())
 
@@ -118,13 +118,13 @@ class DetectorTests(unittest.TestCase):
     def test_duplicate_with_a_different_chunk_size(self) -> None:
         detector = DuplicateDetector()
         original = prose(6, 3000)
-        detector.plan_document(original, "analytical")
-        plan = detector.plan_document(original, "narrative")
+        detector.plan_document(original, max_tokens=512)
+        plan = detector.plan_document(original, max_tokens=128)
         self.assertTrue(plan.fully_duplicate)
 
         detector = DuplicateDetector()
-        detector.plan_document(original, "narrative")
-        plan = detector.plan_document("Intro words here. " + original[2000:12000], "analytical")
+        detector.plan_document(original, max_tokens=128)
+        plan = detector.plan_document("Intro words here. " + original[2000:12000], max_tokens=512)
         self.assertGreater(len(plan.skipped), plan.chunk_count // 2)
 
     def test_stored_documents_are_compared(self) -> None:
@@ -178,7 +178,9 @@ class PipelineDedupeTests(unittest.TestCase):
         def ingest(markdown, filename, **kwargs):
             chunks = kwargs.get("precomputed_chunks")
             if chunks is None:
-                chunks = chunk_markdown(markdown, document_type=kwargs["document_type"])
+                chunks = chunk_markdown(
+                    markdown, max_tokens=kwargs["max_tokens"], document_type=kwargs["document_type"]
+                )
             chunks = list(chunks)
             self.embedded.extend(chunk.body for chunk in chunks)
             return IngestResult(
@@ -263,6 +265,37 @@ class PipelineDedupeTests(unittest.TestCase):
         self.assertEqual(result.duplicates["removed_chunks"], len(chunk_markdown(stored)))
 
 
+    def test_chunk_sizes_drive_dedupe_and_ingest(self) -> None:
+        a = prose(27, 3000)
+        mixed = prose(28, 6000) + "\n" + a
+        result = build_collection(
+            self.files(a, mixed), session_id="s1", chunk_sizes=[512, 512]
+        )
+        total = len(chunk_markdown(a, max_tokens=512)) + len(chunk_markdown(mixed, max_tokens=512))
+        removed = result.duplicates["removed_chunks"]
+        self.assertGreater(removed, 0)
+        self.assertEqual(result.duplicates["total_chunks"], total)
+        self.assertEqual(len(self.embedded), total - removed)
+        self.assertEqual(self.embedded[0], chunk_markdown(a, max_tokens=512)[0].body)
+        self.assertIn("precomputed_chunks", self.ingest.call_args.kwargs)
+
+    def test_increment_keeps_stored_256_token_chunks(self) -> None:
+        stored = prose(29, 2000)
+        legacy = chunk_markdown(stored, max_tokens=256)
+        self.assertGreater(max(c.token_count for c in legacy), 128)
+        self.stored = [(5, c.body, c.start_char, c.end_char) for c in legacy]
+        fresh = prose(30, 2000)
+        result = increment_collection(
+            self.files(fresh), corpus_id=12, session_id="s1", chunk_sizes=[512]
+        )
+        self.assertEqual(result.corpus_id, 12)
+        self.assertEqual(self.embedded, [c.body for c in chunk_markdown(fresh, max_tokens=512)])
+        self.assertEqual(result.duplicates["removed_chunks"], 0)
+
+        with self.assertRaises(IngestError):
+            increment_collection(self.files(stored), corpus_id=12, session_id="s1")
+
+
 class StorageAndEndpointTests(unittest.TestCase):
     def test_iter_corpus_chunk_texts_pages_through_rows(self) -> None:
         cursor = MagicMock()
@@ -275,6 +308,29 @@ class StorageAndEndpointTests(unittest.TestCase):
         rows = list(iter_corpus_chunk_texts(conn, 12, batch_size=2))
         self.assertEqual(rows, [(9, "one", 0, 3), (9, "two", None, None), (10, "three", None, None)])
         self.assertEqual(cursor.execute.call_args_list[1].args[1], (12, 2))
+
+    def test_endpoints_forward_and_validate_chunk_sizes(self) -> None:
+        from fastapi.testclient import TestClient
+
+        from corpusfit.app import app
+
+        built = BuildResult(
+            corpus_id=99, document_count=1, chunk_count=3, page_count=1,
+            reconstruction_loss=0.01, stub_embeddings=True, elapsed_ms=1,
+        )
+        client = TestClient(app)
+        files = [("files", ("d.md", b"# D\n", "text/markdown"))]
+        for path, name, data in (
+            ("/collections/build", "build_collection", {"session_id": "s"}),
+            ("/collections/increment", "increment_collection", {"session_id": "s", "corpus_id": "99"}),
+        ):
+            with patch(f"corpusfit.app.{name}", return_value=built) as job:
+                bad = client.post(path, data={**data, "chunk_sizes": "[256]"}, files=files)
+                self.assertEqual(bad.status_code, 400)
+                job.assert_not_called()
+                good = client.post(path, data={**data, "chunk_sizes": "[512]"}, files=files)
+                self.assertEqual(good.status_code, 200)
+                self.assertEqual(job.call_args.kwargs["chunk_sizes"], [512])
 
     def test_done_events_include_duplicates(self) -> None:
         from fastapi.testclient import TestClient

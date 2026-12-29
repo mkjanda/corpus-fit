@@ -9,17 +9,17 @@ import re
 from dataclasses import dataclass
 
 DEFAULT_DOCUMENT_TYPE = "narrative"
-NARRATIVE_MAX_TOKENS = 128
-WEB_PAGE_MAX_TOKENS = 256
-ANALYTICAL_MAX_TOKENS = 512
-DEFAULT_MAX_TOKENS = NARRATIVE_MAX_TOKENS
+DEFAULT_MAX_TOKENS = 128
+# Chunk sizes offered for new uploads. Stored chunks of any other size, such
+# as the retired 256-token preset, are read as they are.
+CHUNK_SIZES: tuple[int, ...] = (128, 512)
 DEFAULT_OVERLAP_RATIO = 0.25
 DEFAULT_CHARS_PER_TOKEN = 4.0
 
 DOCUMENT_TYPE_TOKENS: dict[str, int] = {
-    "narrative": NARRATIVE_MAX_TOKENS,
-    "web_page": WEB_PAGE_MAX_TOKENS,
-    "analytical": ANALYTICAL_MAX_TOKENS,
+    "narrative": DEFAULT_MAX_TOKENS,
+    "web_page": DEFAULT_MAX_TOKENS,
+    "analytical": DEFAULT_MAX_TOKENS,
 }
 
 DOCUMENT_TYPE_LABELS: dict[str, str] = {
@@ -111,9 +111,51 @@ def document_type_label(document_type: str | None = None) -> str:
 
 
 def max_tokens_for_document_type(document_type: str | None = None) -> int:
-    """Return the token window size for ``document_type``."""
+    """Return the default token window size for ``document_type``."""
     normalized = normalize_document_type(document_type)
     return DOCUMENT_TYPE_TOKENS[normalized]
+
+
+def normalize_chunk_size(value: object) -> int:
+    """Return ``value`` as one of ``CHUNK_SIZES``, else raise ``ValueError``."""
+    size: int | None = None
+    if isinstance(value, int) and not isinstance(value, bool):
+        size = value
+    elif isinstance(value, str) and value.strip().isascii() and value.strip().isdigit():
+        size = int(value.strip())
+    if size not in CHUNK_SIZES:
+        allowed = " or ".join(str(item) for item in CHUNK_SIZES)
+        raise ValueError(f"chunk size must be {allowed} tokens")
+    return size
+
+
+def parse_chunk_sizes_values(
+    raw_values: list[str],
+    document_types: list[str],
+) -> list[int]:
+    """Parse per-file chunk sizes from repeated form values or a JSON array."""
+    import json
+
+    items: list[object]
+    if len(raw_values) == 1 and raw_values[0].lstrip().startswith("["):
+        try:
+            decoded = json.loads(raw_values[0])
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid chunk_sizes JSON: {exc}") from exc
+        if not isinstance(decoded, list):
+            raise ValueError("chunk_sizes JSON must be an array")
+        items = decoded
+    else:
+        items = list(raw_values)
+
+    if len(items) != len(document_types):
+        raise ValueError(
+            f"chunk_sizes count ({len(items)}) must match uploaded file count ({len(document_types)})"
+        )
+    return [
+        max_tokens_for_document_type(doc_type) if item is None else normalize_chunk_size(item)
+        for item, doc_type in zip(items, document_types)
+    ]
 
 
 def parse_document_types_values(
@@ -323,11 +365,8 @@ def chunk_markdown(
 ) -> list[MarkdownChunk]:
     """Split cleaned Markdown into token-bounded chunks with 25% default overlap.
 
-    Token windows by ``document_type`` when ``max_tokens`` is omitted:
-
-    - ``"narrative"`` (default when omitted / ``None``): 128 tokens (32-token overlap at 25%)
-    - ``"web_page"``: 256 tokens (64-token overlap at 25%)
-    - ``"analytical"``: 512 tokens (128-token overlap at 25%)
+    When ``max_tokens`` is omitted, every ``document_type`` (``"narrative"``,
+    ``"web_page"``, ``"analytical"``) uses 128 tokens (32-token overlap at 25%).
 
     Each ``MarkdownChunk`` records its 0-based ``index``, exact ``start_char``
     and ``end_char`` offsets in ``markdown``, ``body == markdown[start_char:end_char]``,
