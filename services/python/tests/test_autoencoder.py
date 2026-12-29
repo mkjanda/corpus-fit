@@ -25,6 +25,7 @@ from corpusfit.fit import (  # noqa: E402
     write_vector_256,
 )
 from corpusfit.ingest import connect  # noqa: E402
+from corpusfit.pca import PCAProjection  # noqa: E402
 from corpusfit.project import encoder_path, project_vectors  # noqa: E402
 
 
@@ -193,8 +194,6 @@ class DatabaseWriteBackTests(unittest.TestCase):
             result = fit_corpus(
                 9,
                 connection=conn,
-                epochs=3,
-                batch_size=6,
                 encoder_root=Path(tmp),
             )
             encoder_file = encoder_path(Path(tmp), "9")
@@ -202,8 +201,9 @@ class DatabaseWriteBackTests(unittest.TestCase):
             self.assertEqual(result.corpus_id, 9)
             self.assertEqual(result.chunk_count, 6)
             self.assertTrue(np.isfinite(result.reconstruction_loss))
-            loaded = Autoencoder.load_encoder(encoder_file)
-            self.assertTrue(loaded.decoder_discarded)
+            loaded = PCAProjection.load_encoder(encoder_file)
+            self.assertEqual(loaded.input_dim, EMBEDDING_DIM)
+            self.assertEqual(loaded.bottleneck_dim, MANIFOLD_DIM)
 
         update_rows = [
             row
@@ -246,7 +246,7 @@ class LiveDatabaseFitTests(unittest.TestCase):
             self.skipTest("chunks table has no vector_1500 rows")
         from corpusfit.fit import fit_collections
 
-        results = fit_collections(epochs=2, batch_size=16)
+        results = fit_collections()
         self.assertGreaterEqual(len(results), 1)
         conn = connect()
         try:

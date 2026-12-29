@@ -138,18 +138,21 @@ export async function loadDocumentsForCorpus(
   });
 }
 
-export async function corpusHasProjectedChunks(corpusId: number): Promise<boolean> {
+export async function countProjectedChunks(corpusId: number): Promise<number> {
   if (!isDatabaseConfigured() || isProtectedCorpusId(corpusId)) {
-    return false;
+    return 0;
   }
   return withConnection(async (conn) => {
     const [rows] = await conn.query(
       "SELECT COUNT(*) AS projected FROM chunks INNER JOIN documents ON documents.id = chunks.document_id WHERE documents.corpus_id = ? AND chunks.vector_256 IS NOT NULL",
       [corpusId],
     );
-    const projected = Number((rows as Array<{ projected: number }>)[0]?.projected || 0);
-    return projected > 0;
+    return Number((rows as Array<{ projected: number }>)[0]?.projected || 0);
   });
+}
+
+export async function corpusHasProjectedChunks(corpusId: number): Promise<boolean> {
+  return (await countProjectedChunks(corpusId)) > 0;
 }
 
 /** Refresh last_access for a session-owned user corpus. Never updates corpus #1. */

@@ -1,4 +1,4 @@
-"""Tests for staged 256 -> 32 stepdown autoencoder, backfill CLI, and pipeline wiring."""
+"""Tests for legacy 32-d stepdown encoders, vector I/O, and the fit CLI."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import json
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -25,18 +25,12 @@ from corpusfit import (  # noqa: E402
 )
 from corpusfit.autoencoder import Autoencoder, hidden_dims_for_input  # noqa: E402
 from corpusfit.fit import (  # noqa: E402
-    FitError,
-    fine_tune_corpus,
-    fine_tune_vector_32_corpus,
     fit_collections,
-    fit_corpus,
-    fit_vector_32_corpus,
     load_chunk_vectors,
-    load_chunk_vectors_256,
+    load_chunk_vectors_with_projection,
     main as fit_main,
-    make_stepdown_32_autoencoder,
     verify_vector_256_corpus,
-    write_vector_32,
+    write_vector_256,
 )
 from corpusfit.ingest import IngestResult  # noqa: E402
 from corpusfit.pipeline import build_collection, increment_collection  # noqa: E402
@@ -49,6 +43,18 @@ from corpusfit.project import (  # noqa: E402
     stepdown_checkpoint_path,
     stepdown_encoder_path,
 )
+
+
+def make_stepdown_32_autoencoder(rng=None, device=None) -> Autoencoder:
+    return Autoencoder(
+        rng=rng,
+        device=device,
+        input_dim=MANIFOLD_DIM,
+        bottleneck_dim=COARSE_DIM,
+        hidden_dims=STEPDOWN_32_HIDDEN_DIMS,
+        bottleneck_relu=False,
+        normalize_input=True,
+    )
 
 
 def _synthetic_256(count: int = 24, seed: int = 11, scale: float = 1.0) -> np.ndarray:
@@ -230,13 +236,13 @@ class KeysetPaginationAndBatchWriteTests(unittest.TestCase):
         page3 = [(25, json.dumps(vecs[4].tolist()))]
 
         cursor = MagicMock()
-        cursor.fetchall.side_effect = [page1, page2, page3]
+        cursor.fetchall.side_effect = [[(*row, 0) for row in page] for page in (page1, page2, page3)]
         conn = MagicMock()
         conn.cursor.return_value.__enter__.return_value = cursor
         conn.cursor.return_value.__exit__.return_value = False
         conn.corpusfit_paramstyle = "qmark"
 
-        ids, matrix = load_chunk_vectors_256(conn, corpus_id=3, page_size=2)
+        ids, matrix, _flags = load_chunk_vectors_with_projection(conn, corpus_id=3, page_size=2)
         self.assertEqual(ids, [10, 11, 15, 19, 25])
         self.assertEqual(matrix.shape, (5, MANIFOLD_DIM))
         self.assertEqual(
@@ -264,200 +270,25 @@ class KeysetPaginationAndBatchWriteTests(unittest.TestCase):
             [(9, 0, 2), (9, 2, 2)],
         )
 
-    def test_write_vector_32_uses_batched_executemany_and_periodic_commits(self) -> None:
+    def test_write_vector_256_uses_batched_executemany_and_periodic_commits(self) -> None:
         cursor = MagicMock()
         conn = MagicMock()
         conn.cursor.return_value.__enter__.return_value = cursor
         conn.cursor.return_value.__exit__.return_value = False
         conn.corpusfit_paramstyle = "format"
 
-        projected = np.linspace(-1.0, 1.0, 5 * COARSE_DIM).reshape(5, COARSE_DIM)
-        write_vector_32(conn, [101, 102, 103, 104, 105], projected, commit_every=2)
+        projected = np.linspace(-1.0, 1.0, 5 * MANIFOLD_DIM).reshape(5, MANIFOLD_DIM)
+        write_vector_256(conn, [101, 102, 103, 104, 105], projected, commit_every=2)
         self.assertEqual(cursor.executemany.call_count, 3)
         self.assertEqual(conn.commit.call_count, 2)
         sql, first_batch = cursor.executemany.call_args_list[0].args
-        self.assertIn("UPDATE chunks SET vector_32 = VEC_FromText(%s)", sql)
+        self.assertIn("UPDATE chunks SET vector_256 = VEC_FromText(%s)", sql)
         self.assertEqual(len(first_batch), 2)
-        self.assertEqual(len(json.loads(first_batch[0][0])), COARSE_DIM)
+        self.assertEqual(len(json.loads(first_batch[0][0])), MANIFOLD_DIM)
         self.assertEqual(first_batch[0][1], 101)
 
 
-class BackfillAndVerifyTests(unittest.TestCase):
-    def test_fit_vector_32_backfills_without_touching_vector_256(self) -> None:
-        vecs_256 = _synthetic_256(8, seed=15)
-        rows = [(50 + i, json.dumps(row.tolist())) for i, row in enumerate(vecs_256)]
-        cursor = MagicMock()
-        cursor.fetchone.return_value = (0,)  # 0 missing vector_256
-        cursor.fetchall.return_value = rows
-        conn = MagicMock()
-        conn.cursor.return_value.__enter__.return_value = cursor
-        conn.cursor.return_value.__exit__.return_value = False
-        conn.corpusfit_paramstyle = "qmark"
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            result = fit_vector_32_corpus(
-                6,
-                connection=conn,
-                epochs=4,
-                batch_size=4,
-                encoder_root=root,
-            )
-            self.assertEqual(result.corpus_id, 6)
-            self.assertEqual(result.stage, "32")
-            self.assertEqual(result.chunk_count, 8)
-            self.assertTrue(stepdown_encoder_path(root, "6").is_file())
-            self.assertTrue(stepdown_checkpoint_path(root, "6").is_file())
-            # 256-d encoder file should not have been created or modified.
-            self.assertFalse(encoder_path(root, "6").exists())
-
-        all_exec_sql = [str(call.args[0]) for call in cursor.execute.call_args_list]
-        all_many_sql = [str(call.args[0]) for call in cursor.executemany.call_args_list]
-        self.assertTrue(any("ADD COLUMN IF NOT EXISTS vector_32 VECTOR(32)" in s for s in all_exec_sql))
-        self.assertFalse(any("SET vector_256" in s for s in all_exec_sql + all_many_sql))
-        written_32 = [
-            row
-            for call in cursor.executemany.call_args_list
-            if str(call.args[0]).startswith("UPDATE chunks SET vector_32")
-            for row in call.args[1]
-        ]
-        self.assertEqual(len(written_32), 8)
-        self.assertEqual(len(json.loads(written_32[0][0])), COARSE_DIM)
-
-    def test_fit_vector_32_fails_clearly_when_chunks_missing_vector_256(self) -> None:
-        cursor = MagicMock()
-        cursor.fetchone.return_value = (4,)  # 4 chunks missing vector_256
-        conn = MagicMock()
-        conn.cursor.return_value.__enter__.return_value = cursor
-        conn.cursor.return_value.__exit__.return_value = False
-        conn.corpusfit_paramstyle = "qmark"
-
-        with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaises(FitError) as raised:
-                fit_vector_32_corpus(6, connection=conn, encoder_root=Path(tmp))
-        self.assertIn("4 chunk(s) missing vector_256", str(raised.exception))
-        cursor.executemany.assert_not_called()
-
-    def test_fine_tune_vector_32_resumes_and_falls_back_when_missing(self) -> None:
-        old_256 = _synthetic_256(6, seed=1)
-        new_256 = _synthetic_256(3, seed=2)
-
-        cursor = MagicMock()
-        cursor.fetchone.return_value = (0,)
-        conn = MagicMock()
-        conn.cursor.return_value.__enter__.return_value = cursor
-        conn.cursor.return_value.__exit__.return_value = False
-        conn.corpusfit_paramstyle = "qmark"
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            # First call without existing .32.npz falls back cleanly to fit_vector_32_corpus.
-            cursor.fetchall.return_value = [
-                (10 + i, json.dumps(row.tolist())) for i, row in enumerate(old_256)
-            ]
-            first = fine_tune_vector_32_corpus(
-                11, connection=conn, epochs=2, batch_size=6, encoder_root=root
-            )
-            self.assertEqual(first.chunk_count, 6)
-            self.assertTrue(stepdown_encoder_path(root, "11").is_file())
-
-            # Second call with 3 new chunks fine-tunes from saved .32.train.npz.
-            cursor.executemany.reset_mock()
-            cursor.fetchall.return_value = [
-                (10 + i, json.dumps(row.tolist()), 0) for i, row in enumerate(old_256)
-            ] + [
-                (20 + i, json.dumps(row.tolist()), 1) for i, row in enumerate(new_256)
-            ]
-            second = fine_tune_vector_32_corpus(
-                11, connection=conn, epochs=3, batch_size=4, encoder_root=root
-            )
-            self.assertEqual(second.chunk_count, 9)
-            self.assertEqual(second.new_chunk_count, 3)
-            self.assertGreaterEqual(second.replay_count, 1)
-            written_32 = [
-                row
-                for call in cursor.executemany.call_args_list
-                if str(call.args[0]).startswith("UPDATE chunks SET vector_32")
-                for row in call.args[1]
-            ]
-            self.assertEqual(len(written_32), 9)
-
-    def test_fit_corpus_and_fine_tune_corpus_with_include_vector_32(self) -> None:
-        old_full = _synthetic_full(6, dim=EMBEDDING_DIM, seed=31)
-        new_full = _synthetic_full(3, dim=EMBEDDING_DIM, seed=32)
-
-        cursor = MagicMock()
-        cursor.fetchall.return_value = [
-            (100 + i, json.dumps(row.tolist())) for i, row in enumerate(old_full)
-        ]
-        conn = MagicMock()
-        conn.cursor.return_value.__enter__.return_value = cursor
-        conn.cursor.return_value.__exit__.return_value = False
-        conn.corpusfit_paramstyle = "qmark"
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            res = fit_corpus(
-                5,
-                connection=conn,
-                epochs=2,
-                batch_size=6,
-                encoder_root=root,
-                include_vector_32=True,
-            )
-            self.assertEqual(res.stage, "both")
-            self.assertIsNotNone(res.vector_32_loss)
-            self.assertEqual(res.vector_32_encoder_path, stepdown_encoder_path(root, "5"))
-            self.assertTrue(encoder_path(root, "5").is_file())
-            self.assertTrue(stepdown_encoder_path(root, "5").is_file())
-
-            writes_256 = [
-                row
-                for call in cursor.executemany.call_args_list
-                if str(call.args[0]).startswith("UPDATE chunks SET vector_256")
-                for row in call.args[1]
-            ]
-            writes_32 = [
-                row
-                for call in cursor.executemany.call_args_list
-                if str(call.args[0]).startswith("UPDATE chunks SET vector_32")
-                for row in call.args[1]
-            ]
-            self.assertEqual(len(writes_256), 6)
-            self.assertEqual(len(writes_32), 6)
-
-            # Incremental fine-tune with include_vector_32=True updates both columns.
-            cursor.executemany.reset_mock()
-            cursor.fetchall.return_value = [
-                (100 + i, json.dumps(row.tolist()), 0) for i, row in enumerate(old_full)
-            ] + [
-                (200 + i, json.dumps(row.tolist()), 1) for i, row in enumerate(new_full)
-            ]
-            ft = fine_tune_corpus(
-                5,
-                connection=conn,
-                epochs=2,
-                batch_size=6,
-                encoder_root=root,
-                include_vector_32=True,
-            )
-            self.assertEqual(ft.stage, "both")
-            self.assertIsNotNone(ft.vector_32_loss)
-            ft_writes_256 = [
-                row
-                for call in cursor.executemany.call_args_list
-                if str(call.args[0]).startswith("UPDATE chunks SET vector_256")
-                for row in call.args[1]
-            ]
-            ft_writes_32 = [
-                row
-                for call in cursor.executemany.call_args_list
-                if str(call.args[0]).startswith("UPDATE chunks SET vector_32")
-                for row in call.args[1]
-            ]
-            self.assertEqual(len(ft_writes_256), 9)
-            self.assertEqual(len(ft_writes_32), 9)
-
+class VerifyAndCliTests(unittest.TestCase):
     def test_verify_vector_256_detects_match_mismatch_and_missing_encoder(self) -> None:
         full_vecs = _synthetic_full(4, dim=EMBEDDING_DIM, seed=99)
         model = Autoencoder(rng=np.random.default_rng(0), device="cpu")
@@ -507,8 +338,7 @@ class BackfillAndVerifyTests(unittest.TestCase):
             self.assertFalse(mismatched.matches)
 
     def test_cli_stage_flags_and_verify_256(self) -> None:
-        vecs_256 = _synthetic_256(6, seed=19)
-        rows = [(1 + i, json.dumps(row.tolist())) for i, row in enumerate(vecs_256)]
+        rows = [(1 + i, json.dumps(row.tolist())) for i, row in enumerate(_synthetic_full(6, seed=19))]
         cursor = MagicMock()
         cursor.fetchone.return_value = (0,)
         cursor.fetchall.return_value = rows
@@ -519,70 +349,40 @@ class BackfillAndVerifyTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            stdout = io.StringIO()
-            with (
-                patch("corpusfit.fit.connect", return_value=conn),
-                redirect_stdout(stdout),
-            ):
-                code = fit_main(
-                    [
-                        "--corpus-id",
-                        "3",
-                        "--stage",
-                        "32",
-                        "--epochs",
-                        "2",
-                        "--batch-size",
-                        "6",
-                        "--encoder-dir",
-                        str(root),
-                    ]
-                )
-            self.assertEqual(code, 0)
-            self.assertIn("stage=32", stdout.getvalue())
-            self.assertTrue(stepdown_encoder_path(root, "3").is_file())
+            with patch("corpusfit.fit.connect", return_value=conn):
+                stdout_verify = io.StringIO()
+                with redirect_stdout(stdout_verify):
+                    verify_code = fit_main(["--corpus-id", "3", "--verify-256", "--encoder-dir", str(root)])
+                self.assertEqual(verify_code, 3)
+                self.assertIn("status=MISMATCH", stdout_verify.getvalue())
 
-            # Read-only --verify-256 without --stage returns exit code 3 when encoder missing.
-            stdout_verify = io.StringIO()
-            with (
-                patch("corpusfit.fit.connect", return_value=conn),
-                redirect_stdout(stdout_verify),
-            ):
-                verify_code = fit_main(
-                    [
-                        "--corpus-id",
-                        "3",
-                        "--verify-256",
-                        "--encoder-dir",
-                        str(root),
-                    ]
-                )
-            self.assertEqual(verify_code, 3)
-            self.assertIn("status=MISMATCH", stdout_verify.getvalue())
+                stderr = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(stderr):
+                    self.assertEqual(fit_main(["--corpus-id", "3", "--stage", "32"]), 2)
+                self.assertIn("32-d stage was removed", stderr.getvalue())
 
-    def test_fit_collections_dispatches_all_stages(self) -> None:
+                stdout = io.StringIO()
+                with redirect_stdout(stdout):
+                    code = fit_main(["--corpus-id", "3", "--stage", "256", "--encoder-dir", str(root)])
+                self.assertEqual(code, 0)
+                self.assertIn("projection=pca256", stdout.getvalue())
+            self.assertTrue(encoder_path(root, "3").is_file())
+            self.assertFalse(stepdown_encoder_path(root, "3").exists())
+
+    def test_fit_collections_dispatches_stages(self) -> None:
         conn = MagicMock()
-        with (
-            patch("corpusfit.fit.fit_vector_32_corpus") as fit32,
-            patch("corpusfit.fit.fit_corpus") as fit256,
-        ):
-            fit_collections([1], connection=conn, stage="32")
-            fit32.assert_called_once()
-            fit256.assert_not_called()
-
-            fit32.reset_mock()
-            fit_collections([1], connection=conn, stage="256")
-            fit256.assert_called_once()
-            self.assertFalse(fit256.call_args.kwargs["include_vector_32"])
-
-            fit256.reset_mock()
-            fit_collections([1], connection=conn, stage="both")
-            fit256.assert_called_once()
-            self.assertTrue(fit256.call_args.kwargs["include_vector_32"])
+        with patch("corpusfit.fit.fit_corpus") as fit256:
+            for stage in ("256", "both"):
+                fit256.reset_mock()
+                fit_collections([1], connection=conn, stage=stage)
+                fit256.assert_called_once()
+                self.assertEqual(fit256.call_args.args[0], 1)
+            with self.assertRaises(ValueError):
+                fit_collections([1], connection=conn, stage="32")
 
 
-class PipelineVector32IntegrationTests(unittest.TestCase):
-    def test_build_and_increment_wire_include_vector_32_and_schema_guard(self) -> None:
+class PipelineFitIntegrationTests(unittest.TestCase):
+    def test_build_and_increment_fit_pca_only_with_monotonic_progress(self) -> None:
         conn = MagicMock()
         events: list[dict] = []
 
@@ -595,7 +395,6 @@ class PipelineVector32IntegrationTests(unittest.TestCase):
                 patch("corpusfit.pipeline.connect", return_value=conn),
                 patch("corpusfit.pipeline.ensure_document_page_count"),
                 patch("corpusfit.pipeline.ensure_chunks_vector_full"),
-                patch("corpusfit.pipeline.ensure_chunks_vector_32") as ensure_32,
                 patch("corpusfit.embed.voyage_configured", return_value=False),
                 patch("corpusfit.pipeline.qwen_reachable", return_value=False),
                 patch("corpusfit.pipeline.measure_files") as measure,
@@ -611,18 +410,14 @@ class PipelineVector32IntegrationTests(unittest.TestCase):
                     corpus_id=14, document_id=1, filename="doc.md", chunk_count=4
                 )
 
-                def _fake_fit(corpus_id, *, connection=None, on_progress=None, include_vector_32=False):
-                    self.assertTrue(include_vector_32)
+                def _fake_fit(corpus_id, *, connection=None, on_progress=None):
                     if on_progress:
-                        on_progress({"stage": "train", "epoch": 1, "epochs": 1, "loss": 0.1, "message": "e1"})
+                        on_progress({"stage": "train", "message": "fit"})
                         on_progress({"stage": "project", "message": "p256"})
-                        on_progress({"stage": "train_32", "epoch": 1, "epochs": 1, "loss": 0.05, "message": "e32"})
-                        on_progress({"stage": "project_32", "message": "p32"})
                     return type("Fit", (), {"chunk_count": 4, "reconstruction_loss": 0.1})()
 
                 fit_mock.side_effect = _fake_fit
                 build_collection([doc], session_id="sess-32", on_progress=events.append)
-                ensure_32.assert_called_once_with(conn)
 
             # Progress percentages emitted during fit/project should stay monotonic.
             fit_percents = [
@@ -632,7 +427,6 @@ class PipelineVector32IntegrationTests(unittest.TestCase):
             ]
             self.assertEqual(fit_percents, sorted(fit_percents))
 
-            # Incremental training also enables include_vector_32=True and calls ensure_chunks_vector_32.
             encoder_path(root, "14").write_bytes(b"encoder")
             with (
                 patch("corpusfit.pipeline.connect", return_value=conn),
@@ -642,7 +436,6 @@ class PipelineVector32IntegrationTests(unittest.TestCase):
                 patch("corpusfit.pipeline.corpus_document_count", return_value=1),
                 patch("corpusfit.pipeline.ensure_document_page_count"),
                 patch("corpusfit.pipeline.ensure_chunks_vector_full"),
-                patch("corpusfit.pipeline.ensure_chunks_vector_32") as ensure_32_inc,
                 patch("corpusfit.embed.voyage_configured", return_value=False),
                 patch("corpusfit.pipeline.qwen_reachable", return_value=False),
                 patch("corpusfit.pipeline.measure_files") as measure_inc,
@@ -661,8 +454,7 @@ class PipelineVector32IntegrationTests(unittest.TestCase):
                     "Fit", (), {"chunk_count": 6, "reconstruction_loss": 0.08, "encoder_changed": True}
                 )()
                 increment_collection([doc], corpus_id=14, session_id="sess-32")
-                ensure_32_inc.assert_called_once_with(conn)
-                self.assertTrue(ft_mock.call_args.kwargs["include_vector_32"])
+                self.assertNotIn("include_vector_32", ft_mock.call_args.kwargs)
 
 
 if __name__ == "__main__":

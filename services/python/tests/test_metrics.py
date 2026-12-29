@@ -19,11 +19,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from corpusfit import COARSE_DIM, MANIFOLD_DIM  # noqa: E402
-from corpusfit import autoencoder, metrics  # noqa: E402
+from corpusfit import metrics  # noqa: E402
 from corpusfit.autoencoder import Autoencoder  # noqa: E402
 from corpusfit.fit import FitResult, fine_tune_corpus, fit_corpus  # noqa: E402
 from corpusfit.fit import main as fit_main  # noqa: E402
 from corpusfit.ingest import IngestResult  # noqa: E402
+from corpusfit.pca import PCAProjection  # noqa: E402
 from corpusfit.pipeline import (  # noqa: E402
     BuildResult,
     _emit_fit_event,
@@ -77,13 +78,11 @@ class MetricFunctionTests(unittest.TestCase):
         self.assertAlmostEqual(baseline, float(np.mean((data - data.mean(0)) ** 2)))
         self.assertAlmostEqual(metrics.variance_explained(baseline / 4, baseline), 0.75)
         self.assertIsNone(metrics.variance_explained(1.0, 0.0))
-        centered = data - data.mean(0)
-        sv = np.linalg.svd(centered, compute_uv=False) ** 2
-        self.assertAlmostEqual(metrics.pca_variance_explained(data, 2), sv[:2].sum() / sv.sum())
-        small = data[:10]
-        centered = small - small.mean(0)
-        sv = np.linalg.svd(centered, compute_uv=False) ** 2
-        self.assertAlmostEqual(metrics.pca_variance_explained(small, 2), sv[:2].sum() / sv.sum())
+        for subset in (data, data[:10]):
+            pca = PCAProjection.fit(subset, output_dim=2)
+            centered = subset - subset.mean(0)
+            sv = np.linalg.svd(centered, compute_uv=False) ** 2
+            self.assertAlmostEqual(pca.explained_variance_ratio, sv[:2].sum() / sv.sum())
 
     def test_neighbor_recall_and_anisotropy(self) -> None:
         data = _vectors(300, dim=30)
@@ -100,30 +99,23 @@ class MetricFunctionTests(unittest.TestCase):
         self.assertAlmostEqual(stats["shared_mean_length"], 1.0, places=5)
         self.assertLess(metrics.anisotropy_stats(noise)["shared_mean_length"], 0.3)
 
-    def test_weight_change_and_activations(self) -> None:
-        model = Autoencoder(device="cpu", input_dim=8, hidden_dims=(6,), bottleneck_dim=4)
-        snapshot = metrics.snapshot_encoder(model)
-        model.weights[0] = snapshot[0] * 1.1
-        changes = metrics.relative_weight_change(snapshot, model)
-        self.assertEqual([c["layer"] for c in changes], ["8->6", "6->4"])
-        self.assertAlmostEqual(changes[0]["relative_change"], 0.1)
-        self.assertEqual(changes[1]["relative_change"], 0.0)
-
-        model.biases[1] = np.array([-1e6, 1e6, 1e6, -1e6])
-        model.last_compute_device = "marker"
-        stats = metrics.activation_stats(model, _vectors(50, dim=8, rank=2))
-        self.assertEqual(model.last_compute_device, "marker")
-        bottleneck = stats["relu_layers"][1]
-        self.assertEqual(bottleneck["dead_units"], 2)
-        self.assertAlmostEqual(bottleneck["active_fraction"], 0.5)
-        self.assertEqual(stats["bottleneck_active_units_per_chunk"], 2.0)
-        self.assertEqual([layer["part"] for layer in stats["relu_layers"]], ["encoder", "encoder", "decoder"])
+    def test_pca_component_diagnostics(self) -> None:
+        variance = np.array([5.0, 3.0, 2.0])
+        self.assertEqual(metrics.components_for_variance(variance, 10.0, 0.8), 2)
+        self.assertIsNone(metrics.components_for_variance(variance[:1], 10.0, 0.8))
+        model = PCAProjection.fit(_vectors(80, dim=20), output_dim=8)
+        self.assertAlmostEqual(metrics.subspace_overlap(model, model), 1.0)
+        empty = PCAProjection.fit(_vectors(1, dim=20), output_dim=8)
+        self.assertIsNone(metrics.subspace_overlap(empty, model))
 
     def test_warning_thresholds(self) -> None:
-        good = {"pca_ratio": 0.9, "neighbor_recall_at_100": 0.95, "neighbor_pool_size": 500}
-        self.assertEqual(metrics.fit_warnings(good), [])
-        bad = {"pca_ratio": 0.5, "neighbor_recall_at_100": 0.3, "neighbor_pool_size": 500}
-        self.assertEqual(len(metrics.fit_warnings(bad)), 2)
+        large = {"config": {"corpus_chunks": 20_000}, "neighbor_pool_size": 20_000}
+        self.assertEqual(metrics.fit_warnings({**large, "neighbor_recall_at_200": 0.95}), [])
+        warnings = metrics.fit_warnings({**large, "neighbor_recall_at_200": 0.3})
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("recall@200", warnings[0])
+        small = {"config": {"corpus_chunks": 500}, "neighbor_pool_size": 500}
+        self.assertEqual(metrics.fit_warnings({**small, "neighbor_recall_at_200": 0.3}), [])
 
     def test_ranking_stats(self) -> None:
         ids = list(range(10, 40))
@@ -142,6 +134,11 @@ class MetricFunctionTests(unittest.TestCase):
         self.assertAlmostEqual(healthy["rank_correlation"], 1.0)
         self.assertEqual(metrics.retrieval_warnings(healthy), [])
 
+        topk = {**metrics.ranking_stats(ids, s256, sfull, np.array([29]), None), "candidate_limit_256": 200}
+        self.assertAlmostEqual(topk["candidate_cutoff_256"], 0.5)
+        self.assertAlmostEqual(topk["kept_margin_256_min"], 0.0)
+        self.assertIn("PCA-256", metrics.retrieval_warnings(topk)[0])
+
     def test_non_finite_values_stay_json_safe(self) -> None:
         self.assertIsNone(metrics.variance_explained(float("nan"), 1.0))
         self.assertIsNone(metrics.spearman(np.ones(3), np.arange(3.0)))
@@ -156,42 +153,14 @@ class MetricFunctionTests(unittest.TestCase):
 
 
 class TrainingStatsTests(unittest.TestCase):
-    def test_training_records_epochs_without_changing_weights(self) -> None:
-        data = _vectors(40, dim=20)
-        observed: list[int] = []
-        model = Autoencoder(device="cpu", input_dim=20, hidden_dims=(12,), bottleneck_dim=6)
-
-        def on_epoch(epoch, total, loss):
-            observed.append(model.epoch_stats[-1]["epoch"])
-
-        loss = model.train(data, epochs=3, batch_size=8, on_epoch=on_epoch)
-        self.assertEqual(observed, [1, 2, 3])
-        stats = model.training_stats
-        self.assertEqual(len(stats["epoch_variance_explained"]), 3)
-        self.assertAlmostEqual(stats["final_mse"], model.reconstruction_loss(data))
-        self.assertAlmostEqual(
-            stats["variance_explained"], 1 - stats["final_mse"] / stats["mean_predictor_mse"]
-        )
-
-        plain = Autoencoder(device="cpu", input_dim=20, hidden_dims=(12,), bottleneck_dim=6)
-        with patch.object(autoencoder, "safely", lambda label, fn, default=None: default):
-            plain_loss = plain.train(data, epochs=3, batch_size=8)
-        self.assertEqual(plain.epoch_stats, [])
-        self.assertEqual(loss, plain_loss)
-        for left, right in zip(model.weights, plain.weights):
-            np.testing.assert_array_equal(left, right)
-
     def _fit(self, root: Path, events=None) -> FitResult:
         data = _vectors(30)
         with patch("corpusfit.fit.load_chunk_vectors", return_value=(list(range(30)), data)):
             return fit_corpus(
                 7,
                 connection=_conn(),
-                epochs=2,
-                batch_size=16,
                 encoder_root=root,
                 on_progress=None if events is None else events.append,
-                include_vector_32=True,
             )
 
     def test_fit_corpus_stats_and_events(self) -> None:
@@ -202,27 +171,28 @@ class TrainingStatsTests(unittest.TestCase):
                 self.assertLogs(metrics.LOGGER, "INFO") as logs,
             ):
                 result = self._fit(Path(tmp), events)
-            for stage, stats in (("256", result.stats), ("32", result.stats["vector_32"])):
-                self.assertEqual(stats["config"]["stage"], stage)
-                self.assertEqual(stats["config"]["corpus_id"], 7)
-                self.assertEqual(stats["config"]["optimizer"], "sgd")
-                for key in (
-                    "mean_predictor_mse", "final_mse", "variance_explained",
-                    "pca_variance_explained", "pca_ratio", "weight_changes", "relu_layers",
-                    "bottleneck_active_units_per_chunk", "random_pair_cosine",
-                    "shared_mean_length", "neighbor_recall_at_10", "neighbor_recall_at_100",
-                    "train_ms", "project_ms", "warnings",
-                ):
-                    self.assertIn(key, stats)
-                    self.assertIsNotNone(stats[key], key)
-            self.assertEqual(result.stats["vector_32"]["config"]["bottleneck_activation"], "linear")
-            text = _strict_json(result.stats) + _strict_json(events) + "\n".join(logs.output)
+            stats = result.stats
+            self.assertEqual(stats["config"]["method"], "pca")
+            self.assertEqual(stats["config"]["centering"], "mean")
+            self.assertEqual(stats["config"]["corpus_id"], 7)
+            self.assertEqual(stats["config"]["max_components"], 29)
+            self.assertEqual(stats["fitted_components"], 29)
+            self.assertEqual(stats["padded_components"], MANIFOLD_DIM - 29)
+            self.assertAlmostEqual(stats["variance_explained"], 1.0, places=6)
+            for key in (
+                "mean_predictor_mse", "final_mse", "variance_explained", "components_for_80pct",
+                "random_pair_cosine", "shared_mean_length", "neighbor_recall_at_10",
+                "neighbor_recall_at_100", "neighbor_recall_at_200", "train_ms", "project_ms",
+                "warnings",
+            ):
+                self.assertIn(key, stats)
+                self.assertIsNotNone(stats[key], key)
+            text = _strict_json(stats) + _strict_json(events) + "\n".join(logs.output)
         self.assertNotIn("sk-hidden-value", text)
         self.assertNotIn(tmp, "\n".join(logs.output))
-        epochs = [e for e in events if e.get("epoch")]
-        self.assertTrue(all("variance explained" in e["message"] for e in epochs))
+        self.assertIn("method=pca", text)
         summaries = [e for e in events if e["message"].startswith("Fit stats")]
-        self.assertEqual([e["stage"] for e in summaries], ["project", "project_32"])
+        self.assertEqual([e["stage"] for e in summaries], ["project"])
         for event in summaries:
             self.assertEqual(event["level"], "warn" if event["stats"]["warnings"] else "info")
 
@@ -234,6 +204,15 @@ class TrainingStatsTests(unittest.TestCase):
         summary = next(e for e in forwarded if e["message"].startswith("Fit stats"))
         self.assertEqual(summary["stats"], summaries[0]["stats"])
 
+    def test_single_chunk_stats_are_json_safe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "corpusfit.fit.load_chunk_vectors", return_value=([1], _vectors(1))
+        ):
+            result = fit_corpus(7, connection=_conn(), encoder_root=Path(tmp))
+        self.assertEqual(result.stats["fitted_components"], 0)
+        self.assertIsNone(result.stats["variance_explained"])
+        _strict_json(result.stats)
+
     def test_fine_tune_stats(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -244,36 +223,30 @@ class TrainingStatsTests(unittest.TestCase):
                 "corpusfit.fit.load_chunk_vectors_with_projection",
                 return_value=(list(range(36)), data, flags),
             ):
-                result = fine_tune_corpus(
-                    7, connection=_conn(), epochs=1, batch_size=16,
-                    encoder_root=root, include_vector_32=True,
-                )
-                with patch("corpusfit.fit.encoder_weights_changed", return_value=False):
-                    partial = fine_tune_corpus(
-                        7, connection=_conn(), epochs=1, batch_size=16, encoder_root=root,
-                    )
-        for stats in (result.stats, result.stats["vector_32"]):
-            self.assertTrue(stats["config"]["incremental"])
-            self.assertTrue(stats["weight_changes"])
-        self.assertLess(result.stats["config"]["train_chunks"], 36)
+                result = fine_tune_corpus(7, connection=_conn(), encoder_root=root)
+                with patch.object(PCAProjection, "same_as", return_value=True):
+                    partial = fine_tune_corpus(7, connection=_conn(), encoder_root=root)
+        stats = result.stats
+        self.assertTrue(stats["config"]["incremental"])
+        self.assertEqual(stats["config"]["corpus_chunks"], 36)
+        self.assertEqual(stats["config"]["new_chunks"], 6)
+        self.assertLess(stats["previous_variance_explained"], stats["variance_explained"])
+        self.assertGreater(stats["subspace_overlap"], 0)
+        self.assertIsNotNone(stats["mean_shift"])
+        self.assertIn("subspace_overlap=", stats["summary"])
+        self.assertFalse(partial.encoder_changed)
         self.assertEqual(partial.stats["neighbor_pool_size"], 36)
 
     def test_fit_cli_prints_stats(self) -> None:
         result = FitResult(
             corpus_id=3, chunk_count=5, reconstruction_loss=0.1, encoder_path=Path("3.npz"),
-            stage="both", vector_32_loss=0.2, vector_32_encoder_path=Path("3.32.npz"),
-            stats={
-                "variance_explained": 0.04,
-                "warnings": ["low"],
-                "vector_32": {"variance_explained": 0.5, "warnings": []},
-            },
+            stats={"variance_explained": 0.04, "fitted_components": 4, "warnings": ["low"]},
         )
         out = io.StringIO()
         with patch("corpusfit.fit.fit_collections", return_value=[result]), redirect_stdout(out):
             self.assertEqual(fit_main(["--corpus-id", "3"]), 0)
         text = out.getvalue()
-        self.assertIn("var_explained=4.0%", text)
-        self.assertIn("stage=32 var_explained=50.0%", text)
+        self.assertIn("var_explained=4.0% components=4/256", text)
         self.assertIn("warning: corpus_id=3 stage=256 low", text)
 
 
@@ -301,7 +274,7 @@ class PipelineStatsTests(unittest.TestCase):
                 "connect": MagicMock(), "encoder_dir": root, "corpus_session_id": "s",
                 "corpus_stored_page_count": 1, "corpus_document_count": 1,
                 "ensure_document_page_count": None, "ensure_chunks_vector_full": None,
-                "ensure_chunks_vector_32": None, "qwen_reachable": False,
+                "qwen_reachable": False,
                 "measure_files": ([count], 1), "load_cleaned_markdown": ("d.md", "# T\n\nB."),
                 "ingest_markdown": IngestResult(corpus_id=14, document_id=1, filename="d.md", chunk_count=4),
                 "fit_corpus": fit, "fine_tune_corpus": fit,
@@ -434,7 +407,7 @@ class RetrievalStatsTests(unittest.TestCase):
         out = io.StringIO()
         with patch("corpusfit.retrieve.retrieve", return_value=result), redirect_stdout(out):
             self.assertEqual(retrieve_main(["--corpus-id", "8", "--question", "q"]), 0)
-        self.assertIn("stats pass256=80.00%", out.getvalue())
+        self.assertIn("stats legacy=autoencoder pass256=80.00%", out.getvalue())
 
     def test_empty_256_stage(self) -> None:
         with self._small_corpus():
@@ -494,6 +467,50 @@ class RetrievalStatsTests(unittest.TestCase):
         self.assertEqual(result.retrieval_path, "256d->full (fallback)")
         self.assertAlmostEqual(result.stats["pass_fraction_256"], 0.1)
         self.assertIsNone(result.stats["rank_correlation"])
+
+
+    def _use_pca(self) -> None:
+        PCAProjection.fit(_vectors(20)).save_encoder(encoder_path(self.root, "8"))
+
+    def test_exact_pca_stats(self) -> None:
+        self._use_pca()
+        ids = list(range(10))
+        with (
+            patch("corpusfit.retrieve.count_corpus_chunks", return_value=(10, 0, True)),
+            patch("corpusfit.retrieve.load_corpus_chunks", return_value=(ids, {i: (1, "b", None) for i in ids})),
+        ):
+            result = self._retrieve(tiered_chunk_threshold=100)
+        stats = result.stats
+        self.assertEqual(stats["search_mode"], "exact")
+        self.assertEqual(stats["scored_full"], 10)
+        self.assertIsNone(stats["pass_fraction_256"])
+        self.assertNotIn("kept_rank_256", stats)
+        self.assertAlmostEqual(stats["keep_cutoff"], result.hits[-1].similarity_1500)
+        self.assertEqual(stats["warnings"], [])
+        self.assertIn("mode=exact", stats["summary"])
+        self.assertIn("full_scored=10", stats["summary"])
+        self.assertIn("load_chunks", stats["timings_ms"])
+
+    def test_topk_pca_stats(self) -> None:
+        self._use_pca()
+        candidates = [(i, float(self.c256[i][0])) for i in range(8)]
+        with (
+            patch("corpusfit.retrieve.count_corpus_chunks", return_value=(1_000, 0, True)),
+            patch(
+                "corpusfit.retrieve.top_corpus_vector_256_sql",
+                return_value=(candidates, {i: (1, "b", None) for i, _ in candidates}),
+            ),
+        ):
+            result = self._retrieve(tiered_chunk_threshold=100)
+        stats = result.stats
+        self.assertEqual(stats["search_mode"], "pca256_topk")
+        self.assertEqual(stats["candidate_limit_256"], 200)
+        self.assertAlmostEqual(stats["pass_fraction_256"], 0.008)
+        self.assertIsNone(stats["pass_fraction_32"])
+        self.assertAlmostEqual(stats["candidate_cutoff_256"], candidates[-1][1])
+        self.assertAlmostEqual(stats["rank_correlation"], 1.0)
+        self.assertIn("topk_256", stats["timings_ms"])
+        self.assertIn("topk256=200", stats["summary"])
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import queue
@@ -24,8 +25,8 @@ from corpusfit import (
     EMBEDDING_DIM,
     MANIFOLD_DIM,
 )
-from corpusfit.autoencoder import Autoencoder
 from corpusfit.chunk import parse_document_types_values
+from corpusfit.chunk_preview import preview_chunk_counts
 from corpusfit.claude_chat import ClaudeModelError, claude_info, validate_claude_model
 from corpusfit.crawl import (
     CrawlError,
@@ -47,6 +48,7 @@ from corpusfit.ingest import (
     is_protected_corpus_id,
     load_session_corpus,
 )
+from corpusfit.pca import PCAProjection
 from corpusfit.pages import PAGE_LIMIT, PageLimitError
 from corpusfit.pipeline import (
     ask_collection,
@@ -57,7 +59,11 @@ from corpusfit.pipeline import (
 from corpusfit.project import encoder_path, project_vectors
 from corpusfit.qwen_chat import chat_model
 from corpusfit.qwen_embed import EmbeddingError, qwen_reachable
-from corpusfit.retrieve import RetrieveError, UnauthorizedCorpusError
+from corpusfit.retrieve import (
+    RetrieveError,
+    UnauthorizedCorpusError,
+    default_tiered_chunk_threshold,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 ENCODER_DIR = Path(os.environ.get("CORPUSFIT_ENCODER_DIR", ROOT / "var" / "encoders"))
@@ -222,6 +228,7 @@ def health() -> dict:
         "embedding_model": embed_info["model"],
         "voyage": embed_info["voyage"],
         "manifold_dim": MANIFOLD_DIM,
+        "pca_chunk_threshold": default_tiered_chunk_threshold(),
         "encoder_dir": str(ENCODER_DIR),
         "qwen_reachable": qwen_up,
         "qwen_chat_model": chat_model(),
@@ -250,10 +257,8 @@ def embed(payload: EmbedRequest) -> dict:
 
 @app.post("/train")
 def train(payload: TrainRequest) -> dict:
-    """Fit a collection autoencoder on the supplied full-dimension vectors.
+    """Fit a PCA-256 projection on the supplied full-dimension vectors.
 
-    Training uses reconstruction loss. After the loss is recorded the decoder
-    is discarded and only the encoder is written to disk, matching the README.
     This HTTP path does not touch MariaDB; ``python -m corpusfit.fit`` reads
     stored chunk embeddings and writes ``chunks.vector_256``.
     """
@@ -267,9 +272,11 @@ def train(payload: TrainRequest) -> dict:
             ),
         )
     matrix = _as_matrix(payload.vectors)
-    model = Autoencoder(input_dim=int(matrix.shape[1]))
-    loss = model.train(matrix)
-    model.discard_decoder()
+    try:
+        model = PCAProjection.fit(matrix)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    loss = model.reconstruction_loss(matrix)
     path = encoder_path(ENCODER_DIR, payload.collection_id)
     model.save_encoder(path)
     return {
@@ -310,6 +317,19 @@ async def pages(files: list[UploadFile] = File(...)) -> dict:
             return page_counts_payload(paths)
         except PageLimitError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/chunk-counts")
+async def chunk_counts(files: list[UploadFile] = File(...)) -> dict:
+    """Count the chunks each uploaded document would produce at every chunk size."""
+    if not files:
+        raise HTTPException(status_code=400, detail="upload at least one file")
+    with tempfile.TemporaryDirectory(prefix="corpusfit-chunks-") as tmp:
+        paths = await _save_uploads(files, Path(tmp))
+        rows = await asyncio.to_thread(preview_chunk_counts, paths)
+    for row, upload in zip(rows, files):
+        row["filename"] = _safe_name(upload.filename)
+    return {"files": rows, "threshold": default_tiered_chunk_threshold()}
 
 
 @app.post("/crawl")

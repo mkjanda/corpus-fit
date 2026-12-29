@@ -19,13 +19,12 @@ from corpusfit import EMBEDDING_DIM, MANIFOLD_DIM  # noqa: E402
 from corpusfit.autoencoder import Autoencoder  # noqa: E402
 from corpusfit.fit import (  # noqa: E402
     FitError,
-    encoder_weights_changed,
     fine_tune_corpus,
     fit_corpus,
-    replay_sample_indices,
 )
 from corpusfit.ingest import IngestError, IngestResult, connect  # noqa: E402
 from corpusfit.pages import PageLimitError  # noqa: E402
+from corpusfit.pca import PCAProjection  # noqa: E402
 from corpusfit.pipeline import increment_collection  # noqa: E402
 from corpusfit.project import checkpoint_path, encoder_path  # noqa: E402
 
@@ -41,22 +40,8 @@ def _synthetic_vectors(count: int, seed: int) -> np.ndarray:
     return vectors / norms
 
 
-class ReplaySampleTests(unittest.TestCase):
-    def test_replay_is_deterministic_and_bounded(self) -> None:
-        first = replay_sample_indices(20, 4, corpus_id=3)
-        second = replay_sample_indices(20, 4, corpus_id=3)
-        np.testing.assert_array_equal(first, second)
-        self.assertGreaterEqual(len(first), 4)
-        self.assertLessEqual(len(first), 20)
-        self.assertEqual(len(set(first.tolist())), len(first))
-
-    def test_replay_uses_every_existing_row_when_the_collection_is_small(self) -> None:
-        chosen = replay_sample_indices(3, 10, corpus_id=1)
-        self.assertEqual(len(chosen), 3)
-
-
 class FineTuneCorpusTests(unittest.TestCase):
-    def test_fine_tune_continues_from_saved_weights_and_reprojects(self) -> None:
+    def test_fine_tune_refits_pca_on_all_chunks_and_reprojects(self) -> None:
         old_vectors = _synthetic_vectors(6, seed=3)
         new_vectors = _synthetic_vectors(3, seed=9)
         old_rows = [
@@ -78,13 +63,11 @@ class FineTuneCorpusTests(unittest.TestCase):
             fit_corpus(
                 4,
                 connection=conn,
-                epochs=3,
-                batch_size=6,
                 encoder_root=root,
             )
             encoder_file = encoder_path(root, "4")
-            before = Autoencoder.load_encoder(encoder_file)
-            self.assertTrue(checkpoint_path(root, "4").is_file())
+            before = PCAProjection.load_encoder(encoder_file)
+            self.assertFalse(checkpoint_path(root, "4").exists())
 
             cursor.fetchall.return_value = old_rows + new_rows
             cursor.execute.reset_mock()
@@ -92,17 +75,17 @@ class FineTuneCorpusTests(unittest.TestCase):
             result = fine_tune_corpus(
                 4,
                 connection=conn,
-                epochs=3,
-                batch_size=6,
                 encoder_root=root,
             )
-            after = Autoencoder.load_encoder(encoder_file)
+            after = PCAProjection.load_encoder(encoder_file)
             self.assertEqual(result.corpus_id, 4)
             self.assertEqual(result.chunk_count, 9)
             self.assertEqual(result.new_chunk_count, 3)
-            self.assertGreaterEqual(result.replay_count, 1)
             self.assertTrue(result.encoder_changed)
-            self.assertTrue(encoder_weights_changed(before, after))
+            self.assertFalse(after.same_as(before))
+            combined = np.vstack([old_vectors, new_vectors])
+            np.testing.assert_allclose(after.mean, combined.mean(axis=0), atol=1e-12)
+            self.assertEqual(after.fitted_components, 8)
 
             update_rows = [
                 row
@@ -115,6 +98,7 @@ class FineTuneCorpusTests(unittest.TestCase):
             self.assertEqual(projected_ids, [100, 101, 102, 103, 104, 105, 200, 201, 202])
             first_payload = json.loads(update_rows[0][0])
             self.assertEqual(len(first_payload), MANIFOLD_DIM)
+            np.testing.assert_allclose(first_payload, after.encode(old_vectors[:1])[0], atol=1e-12)
 
     def test_fine_tune_requires_new_chunks(self) -> None:
         vectors = _synthetic_vectors(4, seed=2)
@@ -133,7 +117,7 @@ class FineTuneCorpusTests(unittest.TestCase):
             model.discard_decoder()
             model.save_encoder(encoder_path(root, "8"))
             with self.assertRaises(FitError):
-                fine_tune_corpus(8, connection=conn, epochs=1, encoder_root=root)
+                fine_tune_corpus(8, connection=conn, encoder_root=root)
 
 
 class IncrementCollectionTests(unittest.TestCase):
@@ -259,7 +243,7 @@ class IncrementCollectionTests(unittest.TestCase):
         self.assertEqual(finetune.call_args.args[0], 12)
         messages = " ".join(str(event.get("message") or "") for event in events)
         self.assertIn("already trained", messages)
-        self.assertIn("saved encoder", messages)
+        self.assertIn("Refitting the PCA-256 projection", messages)
         self.assertTrue(any(event.get("percent") == 100 for event in events))
 
     def test_increment_rejects_another_session(self) -> None:

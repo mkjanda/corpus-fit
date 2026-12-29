@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { retrievalStatsLogs } from "../lib/ask-answer";
+import { formatAskAnswer, formatRetrievalStages, retrievalStatsLogs } from "../lib/ask-answer";
 import { isTrainStatsSummary, parseTrainStreamLine } from "../lib/train-stream";
 
 describe("retrievalStatsLogs", () => {
@@ -33,5 +33,33 @@ describe("train stream statistics", () => {
     assert.equal(isTrainStatsSummary(log), true);
     assert.equal(isTrainStatsSummary({ type: "done", stats }), false);
     assert.equal(isTrainStatsSummary({ type: "log", message: "plain" }), false);
+  });
+});
+
+describe("PCA retrieval reporting", () => {
+  it("describes both PCA retrieval paths and the legacy cascade", () => {
+    assert.equal(
+      formatRetrievalStages({ retrievalPath: "pca256->full", candidates: 200, corpusChunks: 12000, manifoldThreshold: null }),
+      "PCA-256 top 200 of 12000 corpus chunks -> full-vector re-rank",
+    );
+    assert.equal(
+      formatRetrievalStages({ retrievalPath: "full", candidates: 42, corpusChunks: 42, manifoldThreshold: null }),
+      "exact full-vector search of 42 corpus chunks",
+    );
+    assert.equal(
+      formatRetrievalStages({ retrievalPath: "256d->full", candidates: 4, corpusChunks: 10, manifoldThreshold: 0.45 }),
+      "256-d (>= 0.45): 4 of 10 corpus chunks",
+    );
+  });
+
+  it("does not mention a cosine cutoff for empty PCA results", () => {
+    const answer = formatAskAnswer({
+      question: "q",
+      hits: [],
+      stub: false,
+      retrievalPath: "pca256->full",
+      manifoldThreshold: null,
+    });
+    assert.doesNotMatch(answer, /0\.45/);
   });
 });
