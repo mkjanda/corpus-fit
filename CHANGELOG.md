@@ -4,6 +4,13 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Clear corpus with a persistent page allowance
+
+- Added **Clear my corpus** with a confirmation. `DELETE /api/corpus` and `POST /collections/clear` remove the session's documents, chunks, vectors, and PCA file. Corpus `#1` is always refused, and clearing returns HTTP 409 while an embedding job is running.
+- Consumed pages persist in a new `page_usage` table, keyed by the embedding lock's session and client IP. Builds, incremental training, and crawls are limited to the remaining allowance, which the upload panel shows.
+- Jobs are charged for the pages they leave stored. Usage expires after 14 days without activity.
+- Existing deployments need `db_schema/page_usage.sql` when the database user cannot create tables.
+
 ### Locked Claude model, chunk size defaults, and Markdown answers
 
 - Claude answers always use `claude-sonnet-5-6`. Removed the **Model** selector, and `/api/ask` and the Python `/ask` and `/retrieve` routes reject any other requested Claude model. `CLAUDE_MODEL` is ignored. Local Qwen chat is used only when `CLAUDE_API_KEY` is absent.

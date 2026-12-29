@@ -740,6 +740,38 @@ button:disabled {
   background: var(--error);
 }
 
+.clear-corpus {
+  margin-top: 0.85rem;
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--border);
+}
+
+.clear-corpus .row {
+  margin-top: 0;
+}
+
+.clear-corpus-confirm {
+  padding: 0.75rem 0.9rem;
+  border: 1px solid rgba(240, 128, 128, 0.4);
+  border-radius: 8px;
+  background: rgba(240, 128, 128, 0.07);
+}
+
+.clear-corpus-confirm p {
+  margin: 0.35rem 0 0.7rem;
+  font-size: 0.95rem;
+}
+
+button.danger {
+  background: var(--error);
+  border-color: var(--error);
+  color: var(--ink);
+}
+
+button.danger:hover:not(:disabled) {
+  background: #f5a0a0;
+}
+
 .progress-message {
   margin: 0.38rem 0 0;
   font-size: 0.92rem;

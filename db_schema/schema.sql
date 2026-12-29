@@ -1,5 +1,5 @@
 -- MariaDB 12.3.4 schema for corpus_fit.
--- Creates empty corpus, documents, and chunks tables. Does not insert rows.
+-- Creates empty corpus, documents, chunks, and page_usage tables. Does not insert rows.
 
 DROP DATABASE IF EXISTS corpus_fit;
 
@@ -43,4 +43,14 @@ CREATE TABLE chunks (
     FOREIGN KEY (document_id)
     REFERENCES documents (id)
     ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- Consumed pages per hashed session or client IP. No foreign key to corpus,
+-- so usage survives clearing a corpus.
+CREATE TABLE page_usage (
+  usage_key CHAR(64) CHARACTER SET ascii NOT NULL,
+  pages_used INT UNSIGNED NOT NULL DEFAULT 0,
+  last_activity DATETIME NOT NULL,
+  PRIMARY KEY (usage_key),
+  KEY page_usage_last_activity (last_activity)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

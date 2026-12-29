@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import queue
 import tempfile
@@ -77,7 +78,16 @@ from corpusfit.retrieve import (
     UnauthorizedCorpusError,
     default_tiered_chunk_threshold,
 )
+from corpusfit.usage import (
+    CorpusAccessError,
+    CorpusNotFoundError,
+    PageUsageJob,
+    clear_session_corpora,
+    read_page_usage,
+    use_page_usage,
+)
 
+logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[1]
 ENCODER_DIR = Path(os.environ.get("CORPUSFIT_ENCODER_DIR", ROOT / "var" / "encoders"))
 DEFAULT_STREAM_HEARTBEAT_SECONDS = 15.0
@@ -172,6 +182,11 @@ def _stream_ndjson_events(
 
 
 CLIENT_IP_HEADER = "x-corpusfit-client-ip"
+SESSION_HEADER = "x-corpusfit-session"
+CLEAR_BLOCKED_MESSAGE = (
+    "An embedding job is running for this browser session or network. "
+    "Wait for it to finish before clearing your corpus."
+)
 _STREAM_POLL_SECONDS = 0.05
 
 
@@ -183,11 +198,33 @@ def _client_ip(request: Request) -> str | None:
     return request.headers.get(CLIENT_IP_HEADER) or None
 
 
-def _acquire_job(request: Request, session_id: str) -> EmbeddingJob:
+def _acquire_job(
+    request: Request, session_id: str, busy_message: str = JOB_IN_PROGRESS_MESSAGE
+) -> EmbeddingJob:
     job = job_registry.acquire(session_id, _client_ip(request))
     if job is None:
-        raise HTTPException(status_code=409, detail=JOB_IN_PROGRESS_MESSAGE)
+        raise HTTPException(status_code=409, detail=busy_message)
     return job
+
+
+def _page_usage(session_id: str | None, client_ip: str | None):
+    try:
+        conn = connect()
+    except IngestError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    try:
+        return read_page_usage(conn, session_id, client_ip)
+    except IngestError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    finally:
+        conn.close()
+
+
+def _settle_usage(usage: PageUsageJob) -> None:
+    try:
+        usage.settle()
+    except Exception:
+        logger.exception("could not record page usage for an embedding job")
 
 
 async def _async_ndjson_events(events: queue.Queue[dict | None]):
@@ -259,10 +296,16 @@ class _JobStreamResponse(StreamingResponse):
                 self.job.schedule_cancel(cancel_grace_seconds())
 
 
-def _start_job(job: EmbeddingJob, run, events: queue.Queue[dict | None], tmp) -> _JobStreamResponse:
+def _start_job(
+    job: EmbeddingJob,
+    run,
+    events: queue.Queue[dict | None],
+    tmp,
+    usage: PageUsageJob,
+) -> _JobStreamResponse:
     def worker() -> None:
         try:
-            with use_cancel_token(job.token):
+            with use_cancel_token(job.token), use_page_usage(usage):
                 run()
         finally:
             try:
@@ -312,6 +355,11 @@ class AskRequest(BaseModel):
     session_id: str = ""
     corpus_source: Literal["user", "britannica"] = CORPUS_SOURCE_USER
     claude_model: str | None = None
+
+
+class ClearRequest(BaseModel):
+    session_id: str = Field(min_length=1)
+    corpus_id: int | None = Field(default=None, ge=1)
 
 
 class CrawlRequest(BaseModel):
@@ -500,6 +548,23 @@ async def chunk_counts(files: list[UploadFile] = File(...)) -> dict:
 
 
 @app.post("/crawl")
+def crawl_route(payload: CrawlRequest, request: Request) -> dict:
+    """Crawl within the pages left in the caller's allowance."""
+    session_id = (request.headers.get(SESSION_HEADER) or "").strip()
+    client_ip = _client_ip(request)
+    if session_id or client_ip:
+        usage = _page_usage(session_id, client_ip)
+        if usage.remaining < 1:
+            raise HTTPException(
+                status_code=400,
+                detail=f"You have used all {usage.limit} pages of your allowance.",
+            )
+        payload = payload.model_copy(
+            update={"remaining_page_budget": min(payload.remaining_page_budget, usage.remaining)}
+        )
+    return crawl_http(payload)
+
+
 def crawl_http(payload: CrawlRequest) -> dict:
     """Extract readable Markdown from a URL and optionally BFS-crawl same-domain links."""
     try:
@@ -560,6 +625,49 @@ def collections_session(session_id: str = "") -> dict:
     return {"ok": True, "has_session": True, "corpus": corpus}
 
 
+@app.get("/page-usage")
+def page_usage(request: Request, session_id: str = "") -> dict:
+    """Return the pages this session and client network have consumed."""
+    usage = _page_usage((session_id or "").strip(), _client_ip(request))
+    return {"ok": True, **usage.to_dict()}
+
+
+@app.post("/collections/clear")
+def collections_clear(payload: ClearRequest, request: Request) -> dict:
+    """Delete the caller's corpora. Consumed pages stay consumed."""
+    if payload.corpus_id is not None and is_protected_corpus_id(payload.corpus_id):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Corpus {payload.corpus_id} ({BRITANNICA_CORPUS_LABEL}) is read-only "
+                "and cannot be cleared."
+            ),
+        )
+    # Holding the job lock keeps embedding jobs out while the corpus is removed.
+    job = _acquire_job(request, payload.session_id, CLEAR_BLOCKED_MESSAGE)
+    try:
+        conn = connect()
+        try:
+            cleared, usage = clear_session_corpora(
+                conn,
+                payload.session_id,
+                _client_ip(request),
+                corpus_id=payload.corpus_id,
+                encoder_dir=ENCODER_DIR,
+            )
+        finally:
+            conn.close()
+    except (ProtectedCorpusError, CorpusAccessError) as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except CorpusNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except IngestError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    finally:
+        job_registry.release(job)
+    return {"ok": True, "cleared": cleared, "usage": usage.to_dict()}
+
+
 @upload_router.post("/collections/build")
 async def collections_build(
     request: Request,
@@ -587,6 +695,7 @@ async def collections_build(
         raise
 
     events: queue.Queue[dict | None] = queue.Queue()
+    usage = PageUsageJob(session_id, _client_ip(request))
 
     def on_progress(event: dict) -> None:
         events.put(event)
@@ -600,6 +709,7 @@ async def collections_build(
                 **size_kwargs,
                 on_progress=on_progress,
             )
+            _settle_usage(usage)
             events.put(
                 {
                     "type": "done",
@@ -622,8 +732,10 @@ async def collections_build(
                 }
             )
         except JobCancelled:
+            _settle_usage(usage)
             events.put(_cancelled_event())
         except (PageLimitError, IngestError, EmbeddingError, FitError, RetrieveError) as exc:
+            _settle_usage(usage)
             events.put(
                 {
                     "type": "error",
@@ -633,6 +745,7 @@ async def collections_build(
                 }
             )
         except Exception as exc:
+            _settle_usage(usage)
             events.put(
                 {
                     "type": "error",
@@ -642,7 +755,7 @@ async def collections_build(
                 }
             )
 
-    return _start_job(job, run, events, tmp)
+    return _start_job(job, run, events, tmp, usage)
 
 
 @upload_router.post("/collections/increment")
@@ -683,6 +796,7 @@ async def collections_increment(
         raise
 
     events: queue.Queue[dict | None] = queue.Queue()
+    usage = PageUsageJob(session_id, _client_ip(request))
 
     def on_progress(event: dict) -> None:
         events.put(event)
@@ -697,6 +811,7 @@ async def collections_increment(
                 **size_kwargs,
                 on_progress=on_progress,
             )
+            _settle_usage(usage)
             events.put(
                 {
                     "type": "done",
@@ -721,8 +836,10 @@ async def collections_increment(
                 }
             )
         except JobCancelled:
+            _settle_usage(usage)
             events.put(_cancelled_event())
         except (PageLimitError, IngestError, EmbeddingError, FitError, RetrieveError) as exc:
+            _settle_usage(usage)
             events.put(
                 {
                     "type": "error",
@@ -732,6 +849,7 @@ async def collections_increment(
                 }
             )
         except Exception as exc:
+            _settle_usage(usage)
             events.put(
                 {
                     "type": "error",
@@ -741,12 +859,12 @@ async def collections_increment(
                 }
             )
 
-    return _start_job(job, run, events, tmp)
+    return _start_job(job, run, events, tmp, usage)
 
 
 @app.post("/retrieve")
 @app.post("/ask")
-def retrieve_http(payload: AskRequest) -> dict:
+def retrieve_http(payload: AskRequest, request: Request) -> dict:
     """Retrieve ranked passages and rewrite the answer with Claude or local Qwen chat."""
     question = payload.question.strip()
     if not question:
@@ -754,12 +872,19 @@ def retrieve_http(payload: AskRequest) -> dict:
     try:
         if payload.claude_model:
             validate_claude_model(payload.claude_model)
-        return ask_collection(
+        result = ask_collection(
             question,
             payload.corpus_id,
             session_id=payload.session_id,
             corpus_source=payload.corpus_source,
         )
+        if (
+            payload.corpus_source == CORPUS_SOURCE_USER
+            and payload.session_id
+            and request.headers.get(SESSION_HEADER)
+        ):
+            _refresh_page_usage(payload.session_id, _client_ip(request))
+        return result
     except ClaudeModelError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except UnauthorizedCorpusError as exc:
@@ -772,6 +897,18 @@ def retrieve_http(payload: AskRequest) -> dict:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"retrieval failed: {exc}") from exc
+
+
+def _refresh_page_usage(session_id: str, client_ip: str | None) -> None:
+    """Keep page usage alive as long as the corpus being queried."""
+    try:
+        conn = connect()
+        try:
+            read_page_usage(conn, session_id, client_ip)
+        finally:
+            conn.close()
+    except Exception:
+        logger.warning("could not refresh page usage", exc_info=True)
 
 
 app.include_router(upload_router)

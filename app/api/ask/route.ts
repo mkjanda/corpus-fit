@@ -8,6 +8,7 @@ import {
 } from "@/lib/corpus-sources";
 import { canAskQuestion } from "@/lib/limits";
 import { touchCorpusAccess } from "@/lib/db";
+import { identityHeaders } from "@/lib/page-usage";
 import { pythonFetch } from "@/lib/python-service";
 import { consumeQuestion, readQuota } from "@/lib/quota-store";
 import { CORPUS_COOKIE } from "@/lib/session-cookies";
@@ -98,6 +99,7 @@ export async function POST(request: Request) {
     const embedStarted = Date.now();
     const response = await pythonFetch("/ask", {
       method: "POST",
+      headers: identityHeaders(request, sessionId),
       body: JSON.stringify({
         question,
         corpus_id: target.corpusId,

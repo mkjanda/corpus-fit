@@ -71,3 +71,50 @@ export function canAskQuestion(used: number, limit = QUESTION_DAILY_LIMIT): bool
 export function utcDateKey(date = new Date()): string {
   return date.toISOString().slice(0, 10);
 }
+
+export type PageUsage = {
+  used: number;
+  limit: number;
+  remaining: number;
+  ttlDays: number;
+  corpusIds: number[];
+};
+
+export const PAGE_USAGE_TTL_DAYS = 14;
+
+export function toPageUsage(raw: unknown): PageUsage | null {
+  if (!raw || typeof raw !== "object") {
+    return null;
+  }
+  const value = raw as Record<string, unknown>;
+  const used = Number(value.used);
+  if (!Number.isFinite(used) || used < 0) {
+    return null;
+  }
+  const limit = Number(value.limit) > 0 ? Number(value.limit) : PAGE_LIMIT;
+  const ids = value.corpus_ids ?? value.corpusIds;
+  return {
+    used,
+    limit,
+    remaining: Math.max(0, limit - used),
+    ttlDays: Number(value.ttl_days ?? value.ttlDays) || PAGE_USAGE_TTL_DAYS,
+    corpusIds: Array.isArray(ids) ? ids.map(Number).filter((id) => Number.isInteger(id) && id > 0) : [],
+  };
+}
+
+/** Pages consumed so far plus pages staged for the next training run. */
+export function pageAllowance(
+  usedPages: number,
+  files: readonly { pages: number; trained: boolean; restored?: boolean }[],
+  limit = PAGE_LIMIT,
+): { used: number; staged: number; total: number; remaining: number } {
+  const stored = totalPages(files.filter((item) => item.trained || item.restored).map((item) => item.pages));
+  const staged = totalPages(files.filter((item) => !item.trained && !item.restored).map((item) => item.pages));
+  const used = Math.max(usedPages, stored);
+  return { used, staged, total: used + staged, remaining: Math.max(0, limit - used) };
+}
+
+export function overAllowanceMessage(used: number, staged: number, limit = PAGE_LIMIT): string {
+  const remaining = Math.max(0, limit - used);
+  return `These documents need ${staged} pages, but only ${remaining} of your ${limit}-page allowance remain. Remove documents until they fit.`;
+}

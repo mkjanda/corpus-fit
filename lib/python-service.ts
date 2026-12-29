@@ -100,9 +100,11 @@ export function buildPythonCrawlPayload(request: NormalizedCrawlRequest) {
 
 export async function crawlUrlViaPython(
   request: NormalizedCrawlRequest,
+  headers?: Record<string, string>,
 ): Promise<Response> {
   return pythonFetch("/crawl", {
     method: "POST",
+    headers,
     body: JSON.stringify(buildPythonCrawlPayload(request)),
   });
 }

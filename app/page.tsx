@@ -8,6 +8,7 @@ import { withBasePath } from "@/lib/base-path";
 import {
   FILE_INPUT_ACCEPT,
   PAGE_LIMIT,
+  PAGE_USAGE_TTL_DAYS,
   QUESTION_DAILY_LIMIT,
   UNSUPPORTED_FILE_MESSAGE,
   canAskQuestion,
@@ -16,14 +17,19 @@ import {
   extensionOf,
   isAcceptedFilename,
   isOverPageLimit,
+  overAllowanceMessage,
+  pageAllowance,
   remainingQuestions,
+  toPageUsage,
   totalPages,
   utcDateKey,
   type PageMethod,
+  type PageUsage,
 } from "@/lib/limits";
 import {
   BRITANNICA_CORPUS_ID,
   BRITANNICA_CORPUS_LABEL,
+  isProtectedCorpusId,
   type CorpusSource,
 } from "@/lib/corpus-sources";
 import {
@@ -227,6 +233,7 @@ export default function HomePage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const logId = useRef(0);
   const booted = useRef(false);
+  const usageRequest = useRef(0);
   const embeddingProgressStoreRef = useRef<EmbeddingProgressStore | null>(null);
   if (embeddingProgressStoreRef.current === null) {
     embeddingProgressStoreRef.current = createEmbeddingProgressStore();
@@ -242,6 +249,16 @@ export default function HomePage() {
   const [progress, setProgress] = useState(0);
   const [progressMessage, setProgressMessage] = useState("No training run yet.");
   const [trainedCorpusId, setTrainedCorpusId] = useState<number | null>(null);
+  const [pageUsage, setPageUsage] = useState<PageUsage>({
+    used: 0,
+    limit: PAGE_LIMIT,
+    remaining: PAGE_LIMIT,
+    ttlDays: PAGE_USAGE_TTL_DAYS,
+    corpusIds: [],
+  });
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [clearing, setClearing] = useState(false);
+  const [clearError, setClearError] = useState("");
   const [collectionDirty, setCollectionDirty] = useState(false);
   const [trainedChunkCount, setTrainedChunkCount] = useState<number | null>(null);
   const [legacyEncoder, setLegacyEncoder] = useState(false);
@@ -269,10 +286,15 @@ export default function HomePage() {
   const [verbosity, setVerbosity] = useState<LogLevel>("info");
   const [log, setLog] = useState<LogEntry[]>([]);
 
-  const trainedFiles = useMemo(() => files.filter((item) => item.trained), [files]);
   const pendingFiles = useMemo(() => files.filter((item) => !item.trained), [files]);
   const pageTotal = useMemo(() => totalPages(files.map((item) => item.pages)), [files]);
-  const overLimit = isOverPageLimit(pageTotal);
+  const usedPages = pageUsage.used;
+  const allowance = useMemo(() => pageAllowance(usedPages, files), [usedPages, files]);
+  const overLimit = isOverPageLimit(allowance.total);
+  const ownedCorpusId =
+    [trainedCorpusId, ...pageUsage.corpusIds].find(
+      (id): id is number => typeof id === "number" && id > 0 && !isProtectedCorpusId(id),
+    ) ?? null;
   const questionsLeft = remainingQuestions(quota.used, quota.limit);
   const pcaThreshold = resolvePcaChunkThreshold(health?.python.pcaChunkThreshold);
   const chunkNotice = buildChunkNotice({
@@ -318,6 +340,35 @@ export default function HomePage() {
     };
     setLog((prev) => [...prev, entry]);
   }
+
+  async function refreshPageUsage() {
+    const requestId = ++usageRequest.current;
+    try {
+      const response = await fetch(withBasePath("/api/page-usage"), { cache: "no-store" });
+      const usage = response.ok ? toPageUsage(await response.json()) : null;
+      if (requestId !== usageRequest.current) {
+        return;
+      }
+      if (usage) {
+        setPageUsage(usage);
+      } else {
+        append("debug", "pages", "Page usage is unavailable.");
+      }
+    } catch {
+      append("debug", "pages", "Page usage is unavailable.");
+    }
+  }
+
+  function allowanceFor(items: PendingFile[]) {
+    return pageAllowance(usedPages, items);
+  }
+
+  useEffect(() => {
+    const onFocus = () => void refreshPageUsage();
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     if (booted.current) {
@@ -370,7 +421,8 @@ export default function HomePage() {
               } (${corpus.pageCount} pages). Training is not finished yet.`,
         );
       })
-      .catch(() => append("warn", "session", "Session request failed."));
+      .catch(() => append("warn", "session", "Session request failed."))
+      .finally(() => void refreshPageUsage());
     fetch(withBasePath("/api/health"))
       .then((res) => res.json())
       .then((data: Health) => {
@@ -464,7 +516,7 @@ export default function HomePage() {
 
   async function loadChunkCounts(items: PendingFile[]) {
     const targets = items.filter((item) => !item.trained && !item.restored);
-    if (targets.length === 0 || isOverPageLimit(totalPages(targets.map((item) => item.pages)))) {
+    if (targets.length === 0 || isOverPageLimit(allowanceFor(targets).total)) {
       return;
     }
     try {
@@ -543,7 +595,7 @@ export default function HomePage() {
         }
         for (let i = 0; i < next.length; i += 1) {
           const server = byName.get(next[i].file.name);
-          if (server) {
+          if (server && !next[i].restored) {
             next[i] = {
               ...next[i],
               pages: server.pages,
@@ -571,20 +623,14 @@ export default function HomePage() {
       );
     }
 
-    const counted = totalPages(next.map((item) => item.pages));
-    if (isOverPageLimit(counted)) {
+    const counted = allowanceFor(next);
+    if (isOverPageLimit(counted.total)) {
       append(
         "error",
         "pages",
-        trainedCorpusId
-          ? `Rejected upload: ${counted} pages including already trained documents exceeds the ${PAGE_LIMIT}-page limit.`
-          : `Rejected upload: ${counted} pages exceeds the ${PAGE_LIMIT}-page limit.`,
+        `Rejected upload: ${counted.used} used + ${counted.staged} new pages exceeds the ${PAGE_LIMIT}-page limit.`,
       );
-      setFileError(
-        trainedCorpusId
-          ? `This collection would be ${counted} pages including documents already trained. Remove new files until the total is ${PAGE_LIMIT} or fewer.`
-          : `This collection would be ${counted} pages. Remove files until the total is ${PAGE_LIMIT} or fewer.`,
-      );
+      setFileError(overAllowanceMessage(counted.used, counted.staged));
     }
     setFiles(next);
     void loadChunkCounts(next.slice(files.length));
@@ -614,7 +660,7 @@ export default function HomePage() {
         return remaining;
       });
     }
-    if (!isOverPageLimit(totalPages(next.map((item) => item.pages)))) {
+    if (!isOverPageLimit(allowanceFor(next).total)) {
       void loadChunkCounts(next.filter((item) => !chunkPreviews.has(item.file)));
     }
     setFileError("");
@@ -664,7 +710,7 @@ export default function HomePage() {
 
   async function onCrawl(event: FormEvent) {
     event.preventDefault();
-    if (crawling || training) {
+    if (crawling || training || clearing) {
       return;
     }
     setFileError("");
@@ -680,9 +726,12 @@ export default function HomePage() {
       return;
     }
 
-    const remainingBudget = Math.max(0, PAGE_LIMIT - pageTotal);
+    const remainingBudget = Math.max(0, PAGE_LIMIT - allowance.total);
     if (remainingBudget <= 0) {
-      const message = `Collection already has ${pageTotal} of ${PAGE_LIMIT} pages. Remove files before crawling more webpages.`;
+      const message =
+        allowance.staged > 0
+          ? `No pages are left of the ${PAGE_LIMIT}-page allowance. Remove staged files before crawling more webpages.`
+          : `You have used all ${PAGE_LIMIT} pages of your allowance.`;
       setFileError(message);
       append("error", "crawl", message);
       return;
@@ -754,7 +803,7 @@ export default function HomePage() {
         append(
           "warn",
           "crawl",
-          `Crawl stopped at the remaining ${PAGE_LIMIT}-page collection budget (${remainingBudget} pages available).`,
+          `Crawl stopped at the remaining page allowance (${payload.remaining_page_budget ?? remainingBudget} pages available).`,
         );
       } else if (payload.stopped_reason === "timeout") {
         append("warn", "crawl", "Crawl stopped because the total crawl timeout was reached.");
@@ -783,7 +832,7 @@ export default function HomePage() {
       if (pages.length === 0) {
         const message =
           payload.stopped_reason === "page_budget"
-            ? `Page exceeded the remaining ${remainingBudget}-page collection budget.`
+            ? `Page exceeded the remaining ${payload.remaining_page_budget ?? remainingBudget}-page allowance.`
             : payload.stopped_reason === "max_pages"
               ? `That webpage has more than ${requestedMaxPages} pages of text. Raise Max text pages and try again.`
               : "No readable text could be staged from that URL.";
@@ -819,13 +868,10 @@ export default function HomePage() {
       void loadChunkCounts(staged);
       setCrawlUrl("");
 
-      const counted = totalPages(next.map((item) => item.pages));
-      if (isOverPageLimit(counted)) {
-        const message = trainedCorpusId
-          ? `This collection would be ${counted} pages including documents already trained. Remove new files until the total is ${PAGE_LIMIT} or fewer.`
-          : `This collection would be ${counted} pages. Remove files until the total is ${PAGE_LIMIT} or fewer.`;
-        setFileError(message);
-        append("error", "pages", `Collection is ${counted} pages (limit ${PAGE_LIMIT}).`);
+      const counted = allowanceFor(next);
+      if (isOverPageLimit(counted.total)) {
+        setFileError(overAllowanceMessage(counted.used, counted.staged));
+        append("error", "pages", `${counted.total} pages would be used (limit ${PAGE_LIMIT}).`);
       }
 
       if (trainedCorpusId) {
@@ -846,9 +892,10 @@ export default function HomePage() {
   }
 
   async function onTrain() {
-    if (training) {
+    if (training || clearing) {
       return;
     }
+    setConfirmClear(false);
     setTrainError("");
     if (files.length === 0) {
       setTrainError("Upload at least one document before training.");
@@ -856,8 +903,8 @@ export default function HomePage() {
       return;
     }
     if (overLimit) {
-      setTrainError(`This collection is ${pageTotal} pages. The limit is ${PAGE_LIMIT}.`);
-      append("error", "train", `Train blocked: ${pageTotal} pages exceeds ${PAGE_LIMIT}.`);
+      setTrainError(overAllowanceMessage(allowance.used, allowance.staged));
+      append("error", "train", `Train blocked: ${allowance.total} pages exceeds ${PAGE_LIMIT}.`);
       return;
     }
 
@@ -985,14 +1032,16 @@ export default function HomePage() {
       append("error", "train", message);
     } finally {
       releaseStream();
+      await refreshPageUsage();
       setTraining(false);
     }
   }
 
   async function onIncrementalTrain() {
-    if (training) {
+    if (training || clearing) {
       return;
     }
+    setConfirmClear(false);
     setTrainError("");
     if (!trainedCorpusId) {
       setTrainError("Train the collection before adding documents.");
@@ -1005,13 +1054,11 @@ export default function HomePage() {
       return;
     }
     if (overLimit) {
-      setTrainError(
-        `This collection is ${pageTotal} pages including documents already trained. The limit is ${PAGE_LIMIT}.`,
-      );
+      setTrainError(overAllowanceMessage(allowance.used, allowance.staged));
       append(
         "error",
         "train",
-        `Incremental train blocked: ${pageTotal} pages exceeds ${PAGE_LIMIT} for the combined collection.`,
+        `Incremental train blocked: ${allowance.total} pages exceeds ${PAGE_LIMIT}.`,
       );
       return;
     }
@@ -1150,7 +1197,71 @@ export default function HomePage() {
       append("error", "train", message);
     } finally {
       releaseStream();
+      await refreshPageUsage();
       setTraining(false);
+    }
+  }
+
+  async function onClearCorpus() {
+    if (!ownedCorpusId || clearing || training) {
+      return;
+    }
+    setClearing(true);
+    setClearError("");
+    try {
+      const response = await fetch(withBasePath("/api/corpus"), {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ corpusId: ownedCorpusId }),
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok && response.status !== 404) {
+        const message = payload.error || `Clearing the corpus failed with HTTP ${response.status}.`;
+        setClearError(message);
+        append("error", "corpus", message);
+        return;
+      }
+      const usage = toPageUsage(payload.usage);
+      usageRequest.current += 1;
+      if (usage) {
+        setPageUsage(usage);
+      } else {
+        setPageUsage((prev) => ({ ...prev, corpusIds: [] }));
+        await refreshPageUsage();
+      }
+      setFiles((prev) => prev.filter((item) => !item.trained && !item.restored));
+      setTrainedCorpusId(null);
+      setTrainedChunkCount(null);
+      setLegacyEncoder(false);
+      setCollectionDirty(false);
+      setDuplicateReport(null);
+      setTrainError("");
+      setFileError("");
+      setProgress(0);
+      setProgressMessage("Corpus cleared. Add documents to start a new one.");
+      embeddingProgressStore.reset();
+      setConfirmClear(false);
+      if (answeredSourceLabel && !answeredSourceLabel.startsWith("Britannica")) {
+        setAnswer("");
+        setAnswerIsMarkdown(false);
+        setHits([]);
+        setAnsweredSourceLabel(null);
+        setAnsweredModel(null);
+        setHitEmbeddingDim(null);
+      }
+      setAskError("");
+      append(
+        "info",
+        "corpus",
+        `Cleared corpus ${ownedCorpusId}.` +
+          (usage ? ` ${usage.remaining} of ${usage.limit} pages remain.` : ""),
+      );
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "Clearing the corpus failed.";
+      setClearError(message);
+      append("error", "corpus", message);
+    } finally {
+      setClearing(false);
     }
   }
 
@@ -1440,13 +1551,17 @@ export default function HomePage() {
                     <span className="step-tag">01</span>
                     <h2 id="upload-heading">Upload documents</h2>
                   </div>
-                  <span className={`pill-badge${overLimit ? " over" : ""}`}>
-                    {pageTotal} / {PAGE_LIMIT} pages
+                  <span
+                    className={`pill-badge${overLimit || allowance.remaining === 0 ? " over" : ""}`}
+                    data-pages-remaining={allowance.remaining}
+                    title={`${allowance.used} pages used. Usage is shared across tabs and windows on this network and resets after ${pageUsage.ttlDays} days without activity.`}
+                  >
+                    {allowance.remaining} of {PAGE_LIMIT} pages remaining
                   </span>
                 </div>
                 <p className="hint">
-                  PDF, Word (.docx), Markdown, text, .tab, or webpage URL · {PAGE_LIMIT}-page limit
-                  including trained documents.
+                  PDF, Word (.docx), Markdown, text, .tab, or webpage URL · {PAGE_LIMIT}-page
+                  allowance. Pages you train stay used even if you clear your corpus.
                 </p>
                 <div
                   className={`dropzone${dragOver ? " dragover" : ""}`}
@@ -1657,20 +1772,83 @@ export default function HomePage() {
                 <div className={`meter${overLimit ? " over" : ""}`}>
                   <div className="meter-label">
                     <span>
-                      {pageTotal} / {PAGE_LIMIT} pages
-                      {trainedFiles.length > 0
-                        ? ` · ${totalPages(trainedFiles.map((item) => item.pages))} trained`
-                        : ""}
+                      {allowance.total} / {PAGE_LIMIT} pages · {allowance.used} used
+                      {allowance.staged > 0 ? ` · ${allowance.staged} new` : ""}
                     </span>
                     <span>{overLimit ? "Over limit" : "Within limit"}</span>
                   </div>
                   <div className="meter-track" aria-hidden="true">
                     <div
                       className="meter-fill"
-                      style={{ width: `${Math.min(100, (pageTotal / PAGE_LIMIT) * 100)}%` }}
+                      style={{ width: `${Math.min(100, (allowance.total / PAGE_LIMIT) * 100)}%` }}
                     />
                   </div>
                 </div>
+                {ownedCorpusId ? (
+                  <div className="clear-corpus" data-clear-corpus="">
+                    {confirmClear ? (
+                      <div
+                        className="clear-corpus-confirm"
+                        role="alertdialog"
+                        aria-labelledby="clear-corpus-title"
+                        aria-describedby="clear-corpus-desc"
+                      >
+                        <strong id="clear-corpus-title">Clear your corpus?</strong>
+                        <p id="clear-corpus-desc">
+                          This permanently deletes your documents, their embeddings, and the
+                          collection&apos;s projection. Used pages are not refunded: you will still
+                          have {allowance.remaining} of {PAGE_LIMIT} pages remaining.
+                        </p>
+                        <div className="row">
+                          <button
+                            type="button"
+                            className="danger compact"
+                            onClick={() => void onClearCorpus()}
+                            disabled={clearing || training || crawling || asking}
+                          >
+                            {clearing ? "Clearing…" : "Yes, clear corpus"}
+                          </button>
+                          <button
+                            type="button"
+                            className="secondary compact"
+                            onClick={() => {
+                              setConfirmClear(false);
+                              setClearError("");
+                            }}
+                            disabled={clearing}
+                            autoFocus
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="row">
+                        <button
+                          type="button"
+                          className="secondary compact"
+                          onClick={() => {
+                            setClearError("");
+                            setConfirmClear(true);
+                          }}
+                          disabled={training || crawling || asking}
+                        >
+                          Clear my corpus
+                        </button>
+                        <span className="hint inline-status">
+                          {training
+                            ? "You can clear your corpus after training finishes."
+                            : "Remove your documents and start a new corpus."}
+                        </span>
+                      </div>
+                    )}
+                    {clearError ? (
+                      <p className="banner error" role="alert">
+                        {clearError}
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
               </section>
 
               <section className="panel train-panel" aria-labelledby="train-heading">
@@ -1708,7 +1886,11 @@ export default function HomePage() {
                     type="button"
                     onClick={() => void onTrain()}
                     disabled={
-                      training || files.length === 0 || overLimit || Boolean(trainedCorpusId)
+                      training ||
+                      clearing ||
+                      files.length === 0 ||
+                      overLimit ||
+                      Boolean(trainedCorpusId)
                     }
                   >
                     {training && !trainedCorpusId ? "Training…" : "Train collection"}
@@ -1718,7 +1900,7 @@ export default function HomePage() {
                       type="button"
                       className="secondary"
                       onClick={() => void onIncrementalTrain()}
-                      disabled={training || pendingFiles.length === 0 || overLimit}
+                      disabled={training || clearing || pendingFiles.length === 0 || overLimit}
                     >
                       {training ? "Training…" : "Train incrementally"}
                     </button>
