@@ -4,6 +4,13 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Locked Claude model and chunk size defaults
+
+- Claude answers always use `claude-sonnet-5-6`. Removed the **Model** selector, and `/api/ask` and the Python `/ask` and `/retrieve` routes reject any other requested Claude model. `CLAUDE_MODEL` is ignored. Local Qwen chat is used only when `CLAUDE_API_KEY` is absent.
+- Added per-document **Chunk size** radios for 128 and 512 tokens. Narrative, Web Page, and Analytical all default to 128, and the 256-token option is gone. A note says that 512-token chunks work better with large, analytical works.
+- `/api/train`, `/api/train/increment`, `/collections/build`, and `/collections/increment` accept per-file `chunk_sizes` (`128` or `512`). `/chunk-counts` now keys its counts by chunk size.
+- Collections stored with 256-token chunks keep working.
+
 ### 2500-page upload limit and text-based crawl limit
 
 - Raised the per-collection upload limit from `200` to `2500` pages in `lib/limits.ts` and `services/python/corpusfit/pages.py`. The page UI, Python progress messages, and `/pages` response follow those constants.

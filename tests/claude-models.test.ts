@@ -7,10 +7,10 @@ import { after, describe, it } from "node:test";
 import { GET as getHealth } from "../app/api/health/route";
 import { formatAskAnswer } from "../lib/ask-answer";
 import {
-  CLAUDE_MODELS,
+  CLAUDE_MODEL,
   ClaudeModelError,
-  DEFAULT_CLAUDE_MODEL,
-  parseClaudeModel,
+  checkClaudeModel,
+  claudeModelLabel,
   toClaudeHealth,
 } from "../lib/claude-models";
 import { closePythonDispatchers } from "../lib/python-service";
@@ -19,36 +19,39 @@ after(async () => {
   await closePythonDispatchers();
 });
 
-describe("Claude model selection", () => {
-  it("matches the Python allowlist and default", () => {
+describe("locked Claude model", () => {
+  it("matches the Python model", () => {
     const source = readFileSync(
       path.join(__dirname, "../services/python/corpusfit/claude_chat.py"),
       "utf8",
     );
-    const block = source.match(/CLAUDE_MODELS: dict\[str, str\] = \{([^}]*)\}/)?.[1] ?? "";
-    const pythonModels = [...block.matchAll(/"([^"]+)": "([^"]+)"/g)].map(([, id, label]) => ({
-      id,
-      label,
-    }));
-    assert.deepEqual(pythonModels, CLAUDE_MODELS.map((model) => ({ ...model })));
-    assert.match(source, new RegExp(`DEFAULT_CLAUDE_MODEL = "${DEFAULT_CLAUDE_MODEL}"`));
-    assert.equal(DEFAULT_CLAUDE_MODEL, "claude-sonnet-5-6");
+    assert.equal(CLAUDE_MODEL, "claude-sonnet-5-6");
+    assert.match(source, new RegExp(`^CLAUDE_MODEL = "${CLAUDE_MODEL}"$`, "m"));
+    assert.equal(claudeModelLabel(CLAUDE_MODEL), "Claude Sonnet 5.6");
   });
 
-  it("accepts known models and rejects anything else", () => {
-    assert.equal(parseClaudeModel(undefined), null);
-    assert.equal(parseClaudeModel(null), null);
-    assert.equal(parseClaudeModel(""), null);
-    assert.equal(parseClaudeModel("claude-opus-5-6"), "claude-opus-5-6");
-    for (const bad of ["claude-unknown", "toString", 5, { id: "claude-opus-5-6" }]) {
-      assert.throws(() => parseClaudeModel(bad), ClaudeModelError);
+  it("accepts only Claude Sonnet 5.6 from a client", () => {
+    for (const ok of [undefined, null, "", "claude-sonnet-5-6", " claude-sonnet-5-6 "]) {
+      assert.doesNotThrow(() => checkClaudeModel(ok));
+    }
+    for (const bad of [
+      "claude-opus-5-6",
+      "claude-haiku-5-5",
+      "claude-fable-5-2",
+      "claude-unknown",
+      "toString",
+      5,
+      { id: "claude-sonnet-5-6" },
+    ]) {
+      assert.throws(() => checkClaudeModel(bad), ClaudeModelError);
     }
   });
 
-  it("keeps an invalid configured model unset", () => {
-    const health = toClaudeHealth({ configured: true, model: null, error: "bad CLAUDE_MODEL" });
-    assert.equal(health.model, null);
-    assert.equal(health.error, "bad CLAUDE_MODEL");
+  it("reports the locked model in health", () => {
+    assert.deepEqual(toClaudeHealth({ configured: true }), {
+      configured: true,
+      model: "claude-sonnet-5-6",
+    });
   });
 
   it("names Claude in the passage fallback", () => {
@@ -90,10 +93,10 @@ describe("Claude model selection", () => {
     try {
       const data = await (await getHealth()).json();
       assert.equal(data.python.claude.configured, true);
-      assert.equal(data.python.claude.model, "claude-opus-5-6");
-      assert.equal(data.python.claude.models.length, CLAUDE_MODELS.length);
+      assert.equal(data.python.claude.model, "claude-sonnet-5-6");
+      assert.equal(data.python.claude.models, undefined);
       assert.equal(data.python.chatProvider, "claude");
-      assert.equal(data.python.chatModel, "claude-opus-5-6");
+      assert.equal(data.python.chatModel, "claude-sonnet-5-6");
       assert.doesNotMatch(JSON.stringify(data), /should-not-leak/);
     } finally {
       await closePythonDispatchers();

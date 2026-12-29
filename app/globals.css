@@ -689,6 +689,16 @@ button:disabled {
   white-space: nowrap;
 }
 
+.chunk-size-label {
+  font-size: 0.84rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.chunk-size-note {
+  margin: 0.5rem 0 0;
+}
+
 /* Progress meters */
 .meter {
   margin-top: 0.7rem;
@@ -914,15 +924,6 @@ button:disabled {
   margin-bottom: 0.55rem;
   font-size: 0.9rem;
   color: var(--accent-text);
-}
-
-.claude-model-select {
-  flex: 1 1 16rem;
-  width: auto;
-  min-width: 0;
-  max-width: 30rem;
-  padding: 0.38rem 0.7rem;
-  font-size: 0.95rem;
 }
 
 .answer-model-badge {

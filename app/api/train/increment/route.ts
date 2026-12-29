@@ -3,7 +3,7 @@ import {
   BRITANNICA_CORPUS_LABEL,
   isProtectedCorpusId,
 } from "@/lib/corpus-sources";
-import { parseDocumentTypesFromForm } from "@/lib/document-types";
+import { parseChunkSizesFromForm, parseDocumentTypesFromForm } from "@/lib/document-types";
 import { UNSUPPORTED_FILE_MESSAGE, findUnsupportedFilenames } from "@/lib/limits";
 import { buildCollectionFormData } from "@/lib/python-service";
 import { newSessionToken, readSessionId } from "@/lib/session";
@@ -47,11 +47,13 @@ export async function POST(request: Request) {
   }
 
   let documentTypes;
+  let chunkSizes;
   try {
     documentTypes = parseDocumentTypesFromForm(form, files.length);
+    chunkSizes = parseChunkSizesFromForm(form, documentTypes);
   } catch (error) {
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : "Invalid document types." },
+      { error: error instanceof Error ? error.message : "Invalid document types or chunk sizes." },
       { status: 400 },
     );
   }
@@ -61,6 +63,7 @@ export async function POST(request: Request) {
     corpusId,
     files,
     documentTypes,
+    chunkSizes,
   });
 
   return proxyTrainingJob({

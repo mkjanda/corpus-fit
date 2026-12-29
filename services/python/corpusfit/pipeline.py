@@ -30,6 +30,7 @@ from corpusfit.chunk import (
     estimate_chunk_count,
     iter_chunks,
     max_tokens_for_document_type,
+    normalize_chunk_size,
     normalize_document_type,
 )
 from corpusfit.dedupe import DocumentPlan, DuplicateDetector, DuplicateReport
@@ -73,7 +74,6 @@ from corpusfit.pages import (
 from corpusfit.project import encoder_path
 from corpusfit.claude_chat import (
     claude_configured,
-    resolve_claude_model,
     rewrite_with_claude,
     validate_claude_model,
 )
@@ -204,6 +204,7 @@ def _estimate_file_chunks(
     path: Path,
     count: PageCount,
     doc_type: str | None,
+    max_tokens: int | None = None,
 ) -> int:
     chars = int(getattr(count, "characters", 0) or 0)
     if chars <= 0 and path.is_file():
@@ -211,7 +212,7 @@ def _estimate_file_chunks(
             chars = path.stat().st_size
         except OSError:
             chars = 0
-    return estimate_chunk_count(chars, document_type=doc_type)
+    return estimate_chunk_count(chars, max_tokens=max_tokens, document_type=doc_type)
 
 
 class _EmbeddingProgressTracker:
@@ -247,8 +248,9 @@ class _EmbeddingProgressTracker:
         index: int,
         char_count: int,
         doc_type: str | None,
+        max_tokens: int | None = None,
     ) -> None:
-        refined = estimate_chunk_count(char_count, document_type=doc_type)
+        refined = estimate_chunk_count(char_count, max_tokens=max_tokens, document_type=doc_type)
         self._per_file_estimates[index] = refined
         summed = sum(self._per_file_estimates)
         floor = self._completed + (1 if refined > 0 else 0)
@@ -383,18 +385,41 @@ def _resolve_document_types(
     return resolved
 
 
+def _resolve_chunk_sizes(
+    document_types: Sequence[str],
+    chunk_sizes: Sequence[int | None] | None,
+) -> list[int]:
+    if chunk_sizes is None:
+        return [max_tokens_for_document_type(doc_type) for doc_type in document_types]
+    if len(chunk_sizes) != len(document_types):
+        raise IngestError(
+            f"chunk_sizes count ({len(chunk_sizes)}) does not match file count ({len(document_types)})"
+        )
+    resolved: list[int] = []
+    for raw, doc_type in zip(chunk_sizes, document_types):
+        try:
+            resolved.append(
+                max_tokens_for_document_type(doc_type) if raw is None else normalize_chunk_size(raw)
+            )
+        except ValueError as exc:
+            raise IngestError(str(exc)) from exc
+    return resolved
+
+
 @dataclass
 class _PreparedDocument:
     filename: str
     markdown: str
     convert_ms: int
     plan: DocumentPlan
+    max_tokens: int
 
 
 def _prepare_documents(
     paths: Sequence[Path],
     counts: Sequence[PageCount],
     document_types: Sequence[str],
+    chunk_sizes: Sequence[int],
     on_progress: ProgressFn | None,
     *,
     stored: tuple[object, int] | None = None,
@@ -416,14 +441,14 @@ def _prepare_documents(
             detector.add_stored_document(row[1:] for row in group)
 
     prepared: list[_PreparedDocument] = []
-    for path, count, doc_type in zip(paths, counts, document_types):
+    for path, count, doc_type, size in zip(paths, counts, document_types, chunk_sizes):
         check_cancelled()
         convert_started = time.perf_counter()
         filename, markdown = _load_or_reuse_markdown(path, count)
         cleaned = markdown.replace("\r\n", "\n").replace("\r", "\n")
         convert_ms = int((time.perf_counter() - convert_started) * 1000)
-        plan = detector.plan_document(cleaned, doc_type)
-        prepared.append(_PreparedDocument(filename, cleaned, convert_ms, plan))
+        plan = detector.plan_document(cleaned, doc_type, max_tokens=size)
+        prepared.append(_PreparedDocument(filename, cleaned, convert_ms, plan, size))
 
     report = detector.report()
     if report.rejected:
@@ -442,7 +467,7 @@ def _prepare_documents(
 def _dedupe_ingest_kwargs(document: _PreparedDocument, doc_type: str) -> dict:
     if not document.plan.skipped:
         return {}
-    chunks = iter_chunks(document.markdown, document_type=doc_type)
+    chunks = iter_chunks(document.markdown, max_tokens=document.max_tokens, document_type=doc_type)
     return {"precomputed_chunks": document.plan.keep(chunks)}
 
 
@@ -471,6 +496,7 @@ def build_collection(
     *,
     session_id: str,
     document_types: Sequence[str | None] | None = None,
+    chunk_sizes: Sequence[int | None] | None = None,
     on_progress: ProgressFn | None = None,
 ) -> BuildResult:
     """Ingest uploaded files into one corpus, then train and project it."""
@@ -480,6 +506,7 @@ def build_collection(
     if not session_id:
         raise IngestError("a session id is required to train a user collection")
     resolved_types = _resolve_document_types(paths, document_types)
+    resolved_sizes = _resolve_chunk_sizes(resolved_types, chunk_sizes)
 
     _emit(
         on_progress,
@@ -519,7 +546,7 @@ def build_collection(
         message=f"Page check passed: {total_pages} of {PAGE_LIMIT} pages.",
     )
 
-    prepared, duplicates = _prepare_documents(paths, counts, resolved_types, on_progress)
+    prepared, duplicates = _prepare_documents(paths, counts, resolved_types, resolved_sizes, on_progress)
     skipped_pages = sum(
         int(counts[i].pages or 0) for i, doc in enumerate(prepared) if doc.plan.fully_duplicate
     )
@@ -539,7 +566,7 @@ def build_collection(
     chunk_count = 0
     try:
         per_file_estimates = [
-            _estimate_file_chunks(path, counts[i], resolved_types[i])
+            _estimate_file_chunks(path, counts[i], resolved_types[i], resolved_sizes[i])
             for i, path in enumerate(paths)
         ]
         tracker = _EmbeddingProgressTracker(per_file_estimates, on_progress)
@@ -570,7 +597,8 @@ def build_collection(
                 message=f"Converting and streaming {path.name} ({index + 1}/{len(paths)}).",
             )
             filename, cleaned, convert_ms = document.filename, document.markdown, document.convert_ms
-            tracker.refine_file_estimate(index, len(cleaned), doc_type)
+            target_tokens = document.max_tokens
+            tracker.refine_file_estimate(index, len(cleaned), doc_type, target_tokens)
             _emit(
                 on_progress,
                 type="log",
@@ -581,13 +609,13 @@ def build_collection(
                     f"in {convert_ms} ms."
                 ),
             )
-            target_tokens = max_tokens_for_document_type(doc_type)
             type_label = document_type_label(doc_type)
             embed_started = time.perf_counter()
             conn = ensure_connection(conn)
             result = ingest_markdown(
                 cleaned,
                 filename,
+                max_tokens=target_tokens,
                 document_type=doc_type,
                 connection=conn,
                 corpus_id=corpus_id,
@@ -693,6 +721,7 @@ def increment_collection(
     corpus_id: int,
     session_id: str,
     document_types: Sequence[str | None] | None = None,
+    chunk_sizes: Sequence[int | None] | None = None,
     on_progress: ProgressFn | None = None,
 ) -> BuildResult:
     """Add documents to a trained corpus and refit its PCA-256 projection.
@@ -710,6 +739,7 @@ def increment_collection(
         raise IngestError("a trained collection id is required for incremental training")
     assert_mutable_corpus_id(corpus_id, action="modified by incremental training")
     resolved_types = _resolve_document_types(paths, document_types)
+    resolved_sizes = _resolve_chunk_sizes(resolved_types, chunk_sizes)
 
     _emit(
         on_progress,
@@ -768,7 +798,7 @@ def increment_collection(
         )
 
         prepared, duplicates = _prepare_documents(
-            paths, counts, resolved_types, on_progress, stored=(conn, corpus_id)
+            paths, counts, resolved_types, resolved_sizes, on_progress, stored=(conn, corpus_id)
         )
         total_pages -= sum(
             int(counts[i].pages or 0) for i, doc in enumerate(prepared) if doc.plan.fully_duplicate
@@ -785,7 +815,7 @@ def increment_collection(
 
         new_chunks = 0
         per_file_estimates = [
-            _estimate_file_chunks(path, counts[i], resolved_types[i])
+            _estimate_file_chunks(path, counts[i], resolved_types[i], resolved_sizes[i])
             for i, path in enumerate(paths)
         ]
         tracker = _EmbeddingProgressTracker(per_file_estimates, on_progress)
@@ -819,7 +849,8 @@ def increment_collection(
                 ),
             )
             filename, cleaned, convert_ms = document.filename, document.markdown, document.convert_ms
-            tracker.refine_file_estimate(index, len(cleaned), doc_type)
+            target_tokens = document.max_tokens
+            tracker.refine_file_estimate(index, len(cleaned), doc_type, target_tokens)
             _emit(
                 on_progress,
                 type="log",
@@ -830,13 +861,13 @@ def increment_collection(
                     f"in {convert_ms} ms."
                 ),
             )
-            target_tokens = max_tokens_for_document_type(doc_type)
             type_label = document_type_label(doc_type)
             embed_started = time.perf_counter()
             conn = ensure_connection(conn)
             result = ingest_markdown(
                 cleaned,
                 filename,
+                max_tokens=target_tokens,
                 document_type=doc_type,
                 connection=conn,
                 corpus_id=corpus_id,
@@ -952,7 +983,8 @@ def ask_collection(
     """Retrieve passages and rewrite the answer with Claude or local Qwen chat.
 
     Claude answers when ``CLAUDE_API_KEY`` is set; otherwise local Qwen chat
-    is used. ``claude_model`` optionally overrides ``CLAUDE_MODEL``.
+    is used. Claude always runs on ``CLAUDE_MODEL``; any other ``claude_model``
+    is rejected.
 
     Supports querying either the caller's own session corpus (``corpus_source="user"``)
     or the read-only Encyclopedia Britannica (1911) preset (``corpus_source="britannica"``,
@@ -1010,12 +1042,9 @@ def ask_collection(
         resolved_corpus_id = corpus_id
         corpus_label = f"Collection {resolved_corpus_id}"
 
-    use_claude = claude_configured()
-    selected_claude_model: str | None = None
-    if use_claude:
-        selected_claude_model = resolve_claude_model(claude_model)
-    elif claude_model:
+    if claude_model:
         validate_claude_model(claude_model)
+    use_claude = claude_configured()
 
     embed_info = active_embedding_info(qwen_is_reachable=qwen_reachable)
     stub_used = bool(embed_info["stub"])
@@ -1063,8 +1092,8 @@ def ask_collection(
     payload["embedding_model"] = embed_model
     hits = payload.get("hits") or []
     answer_started = time.perf_counter()
-    if selected_claude_model is not None:
-        rewrite = rewrite_with_claude(question, hits, model=selected_claude_model)
+    if use_claude:
+        rewrite = rewrite_with_claude(question, hits)
     else:
         rewrite = rewrite_from_passages(question, hits)
     answer_ms = _stats_elapsed_ms(answer_started)

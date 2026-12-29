@@ -20,7 +20,7 @@ if str(ROOT) not in sys.path:
 
 from corpusfit import MANIFOLD_DIM, PCA_CANDIDATE_LIMIT  # noqa: E402
 from corpusfit.autoencoder import Autoencoder  # noqa: E402
-from corpusfit.chunk import max_tokens_for_document_type  # noqa: E402
+from corpusfit.chunk import CHUNK_SIZES, chunk_markdown, max_tokens_for_document_type  # noqa: E402
 from corpusfit.fit import (  # noqa: E402
     FitError,
     fine_tune_corpus,
@@ -284,9 +284,30 @@ class PCAFitTests(CorpusTestCase):
         self.assertEqual(PCAProjection.load_encoder(encoder_path(self.root, "2")).fitted_components, 3)
         self.assertEqual(self.retrieve(more[1]).hits[0].chunk_id, ids[1])
 
-    def test_chunk_size_options_are_unchanged(self) -> None:
+    def test_stored_256_token_chunks_still_retrieve_and_refit(self) -> None:
+        text = " ".join(f"word{i}" for i in range(1200))
+        legacy = chunk_markdown(text, max_tokens=256)
+        data = _vectors(len(legacy))
+        ids = self.db.add(2, data)
+        for cid, chunk in zip(ids, legacy):
+            self.db.sql.execute(
+                "UPDATE chunks SET body = ?, metadata = ? WHERE id = ?",
+                (chunk.body, json.dumps(chunk.metadata), cid),
+            )
+        fit_corpus(2, connection=self.db, encoder_root=self.root)
+        self.assertEqual(self.retrieve(data[1]).hits[0].body, legacy[1].body)
+
+        self.db.add(2, _vectors(3, seed=5))
+        fine_tune_corpus(2, connection=self.db, encoder_root=self.root)
+        hit = self.retrieve(data[1]).hits[0]
+        self.assertEqual(hit.chunk_id, ids[1])
+        self.assertEqual(hit.body, legacy[1].body)
+        self.assertEqual(legacy[1].token_count, 256)
+
+    def test_chunk_size_options_and_preset_defaults(self) -> None:
         sizes = [max_tokens_for_document_type(t) for t in ("narrative", "web_page", "analytical")]
-        self.assertEqual(sizes, [128, 256, 512])
+        self.assertEqual(sizes, [128, 128, 128])
+        self.assertEqual(CHUNK_SIZES, (128, 512))
 
     def test_http_train_saves_pca(self) -> None:
         from corpusfit import app

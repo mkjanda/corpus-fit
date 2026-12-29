@@ -5,7 +5,7 @@ import {
   type RequestInit as UndiciRequestInit,
 } from "undici";
 import type { NormalizedCrawlRequest } from "./crawl";
-import type { DocumentType } from "./document-types";
+import type { ChunkSize, DocumentType } from "./document-types";
 
 const DEFAULT_PYTHON_URL = "http://127.0.0.1:8000";
 
@@ -111,10 +111,14 @@ export function buildCollectionFormData(params: {
   sessionId: string;
   files: readonly File[];
   documentTypes: readonly DocumentType[];
+  chunkSizes?: readonly ChunkSize[];
   corpusId?: number;
 }): FormData {
   if (params.documentTypes.length !== params.files.length) {
     throw new Error("documentTypes length must match files length.");
+  }
+  if (params.chunkSizes && params.chunkSizes.length !== params.files.length) {
+    throw new Error("chunkSizes length must match files length.");
   }
   const outbound = new FormData();
   outbound.append("session_id", params.sessionId);
@@ -125,6 +129,9 @@ export function buildCollectionFormData(params: {
     outbound.append("files", file, file.name);
   }
   outbound.append("document_types", JSON.stringify(params.documentTypes));
+  if (params.chunkSizes) {
+    outbound.append("chunk_sizes", JSON.stringify(params.chunkSizes));
+  }
   return outbound;
 }
 

@@ -15,7 +15,7 @@ import {
 import { isLegacyEncoder } from "../lib/encoder-artifacts";
 import { restoreSessionCorpus } from "../lib/session-corpus";
 
-const counts = { narrative: 24_000, web_page: 10_001, analytical: 10_000 };
+const counts = { 128: 24_000, 512: 10_000 };
 
 describe("PCA-256 chunk threshold notice", () => {
   it("explains the default threshold", () => {
@@ -26,34 +26,38 @@ describe("PCA-256 chunk threshold notice", () => {
   });
 
   it("recomputes the estimate and status for each selected chunk size", () => {
-    const file = { pages: 100, chunkCounts: counts };
-    const notice = (documentType: "narrative" | "web_page" | "analytical") =>
-      buildChunkNotice({ pending: [{ ...file, documentType }], trainedCount: null, trained: false });
+    const file = { pages: 100, chunkCounts: counts, documentType: "narrative" as const };
+    const notice = (chunkSize: 128 | 512) =>
+      buildChunkNotice({ pending: [{ ...file, chunkSize }], trainedCount: null, trained: false });
 
-    const narrative = notice("narrative");
-    assert.equal(narrative.kind, "estimate");
-    assert.equal(narrative.count, 24_000);
-    assert.equal(narrative.exceeds, true);
-    assert.match(narrative.message, /^Estimated 24,000 chunks at 128 tokens per chunk\. This exceeds/);
+    const small = notice(128);
+    assert.equal(small.kind, "estimate");
+    assert.equal(small.count, 24_000);
+    assert.equal(small.exceeds, true);
+    assert.match(small.message, /^Estimated 24,000 chunks at 128 tokens per chunk\. This exceeds/);
 
-    const webPage = notice("web_page");
-    assert.equal(webPage.count, 10_001);
-    assert.equal(webPage.exceeds, true);
-    assert.match(webPage.message, /256 tokens per chunk/);
+    const large = notice(512);
+    assert.equal(large.count, 10_000);
+    assert.equal(large.exceeds, false);
+    assert.match(large.message, /512 tokens per chunk\. This does not exceed the 10,000-chunk threshold/);
 
-    const analytical = notice("analytical");
-    assert.equal(analytical.count, 10_000);
-    assert.equal(analytical.exceeds, false);
-    assert.match(analytical.message, /512 tokens per chunk\. This does not exceed the 10,000-chunk threshold/);
+    for (const documentType of ["narrative", "web_page", "analytical"] as const) {
+      const preset = buildChunkNotice({
+        pending: [{ ...file, documentType }],
+        trainedCount: null,
+        trained: false,
+      });
+      assert.equal(preset.count, 24_000);
+    }
   });
 
   it("falls back to a length-based estimate that also follows chunk size", () => {
     const characters = 4_000_000;
     assert.equal(fileChunkCount({ pages: 1, characters, documentType: "narrative" }), 10_417);
-    assert.equal(estimateChunksFromCharacters(characters, "web_page"), 5_208);
-    assert.equal(estimateChunksFromCharacters(characters, "analytical"), 2_604);
+    assert.equal(estimateChunksFromCharacters(characters, 512), 2_604);
+    assert.equal(fileChunkCount({ pages: 1, characters, documentType: "analytical", chunkSize: 512 }), 2_604);
     assert.equal(fileChunkCount({ pages: 1, documentType: "narrative" }), 8);
-    assert.equal(estimateChunksFromCharacters(0, "narrative"), 0);
+    assert.equal(estimateChunksFromCharacters(0, 128), 0);
   });
 
   it("adds new files to a trained collection and shows the actual count after training", () => {
@@ -66,7 +70,7 @@ describe("PCA-256 chunk threshold notice", () => {
     assert.match(small.message, /search the full embeddings directly/);
 
     const incremental = buildChunkNotice({
-      pending: [{ pages: 1, chunkCounts: counts, documentType: "analytical" }],
+      pending: [{ pages: 1, chunkCounts: counts, documentType: "analytical", chunkSize: 512 }],
       trainedCount: 12,
       trained: true,
     });
@@ -84,7 +88,7 @@ describe("PCA-256 chunk threshold notice", () => {
   it("rejects incomplete preview rows", () => {
     assert.deepEqual(parseChunkCounts(counts), counts);
     assert.equal(parseChunkCounts(null), null);
-    assert.equal(parseChunkCounts({ narrative: 3 }), null);
+    assert.equal(parseChunkCounts({ 128: 3 }), null);
   });
 
   it("restores the trained chunk count and legacy status on reload", async () => {

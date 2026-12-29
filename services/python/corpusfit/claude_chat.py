@@ -23,15 +23,9 @@ from corpusfit.qwen_chat import _clean_answer, _fallback, _rewrite_messages
 
 CLAUDE_API_URL = "https://api.anthropic.com/v1/messages"
 CLAUDE_API_VERSION = "2026-10-21"
-DEFAULT_CLAUDE_MODEL = "claude-sonnet-5-6"
-# Current Claude API model IDs from
+# Claude API model ID from
 # https://platform.claude.com/docs/en/about-claude/models/overview
-CLAUDE_MODELS: dict[str, str] = {
-    "claude-sonnet-5-6": "Claude Sonnet 5.6",
-    "claude-opus-5-6": "Claude Opus 5.6",
-    "claude-haiku-5-5": "Claude Haiku 5.5",
-    "claude-fable-5-2": "Claude Fable 5.2",
-}
+CLAUDE_MODEL = "claude-sonnet-5-6"
 # Adaptive thinking counts toward max_tokens, so leave room for both.
 CLAUDE_MAX_TOKENS = 16000
 DEFAULT_TIMEOUT_SECONDS = 300.0
@@ -45,7 +39,7 @@ class ClaudeChatError(RuntimeError):
 
 
 class ClaudeModelError(ValueError):
-    """Raised when a requested or configured Claude model is not allowed."""
+    """Raised when a requested Claude model is not ``CLAUDE_MODEL``."""
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -63,37 +57,13 @@ def claude_configured() -> bool:
     return bool(claude_api_key())
 
 
-def _allowed_models_text() -> str:
-    return ", ".join(CLAUDE_MODELS)
-
-
 def validate_claude_model(model: object) -> str:
-    """Return ``model`` when it is a known Claude model ID, else raise."""
-    if isinstance(model, str) and model.strip() in CLAUDE_MODELS:
-        return model.strip()
+    """Return ``CLAUDE_MODEL`` when ``model`` names it, else raise."""
+    if isinstance(model, str) and model.strip() == CLAUDE_MODEL:
+        return CLAUDE_MODEL
     raise ClaudeModelError(
-        f"Unsupported Claude model. Choose one of: {_allowed_models_text()}."
+        f"Unsupported Claude model. Answer generation only uses {CLAUDE_MODEL}."
     )
-
-
-def claude_model() -> str:
-    """Return the configured ``CLAUDE_MODEL`` (default ``claude-sonnet-5-6``)."""
-    configured = env_setting("CLAUDE_MODEL", DEFAULT_CLAUDE_MODEL).strip()
-    if not configured:
-        return DEFAULT_CLAUDE_MODEL
-    if configured not in CLAUDE_MODELS:
-        raise ClaudeModelError(
-            f"CLAUDE_MODEL is not a supported Claude model. "
-            f"Use one of: {_allowed_models_text()}."
-        )
-    return configured
-
-
-def resolve_claude_model(requested: str | None = None) -> str:
-    """Prefer a per-request model override, else the configured default."""
-    if requested is not None and requested != "":
-        return validate_claude_model(requested)
-    return claude_model()
 
 
 def claude_timeout_seconds() -> float | None:
@@ -112,58 +82,41 @@ def claude_timeout_seconds() -> float | None:
 
 def claude_info() -> dict[str, object]:
     """Return safe Claude configuration metadata. Never includes the API key."""
-    error: str | None = None
-    model: str | None
-    try:
-        model = claude_model()
-    except ClaudeModelError as exc:
-        model = None
-        error = str(exc)
     return {
         "configured": claude_configured(),
-        "model": model,
-        "default_model": DEFAULT_CLAUDE_MODEL,
-        "models": [{"id": key, "label": label} for key, label in CLAUDE_MODELS.items()],
-        "error": error,
+        "model": CLAUDE_MODEL,
     }
 
 
-def rewrite_with_claude(
-    question: str,
-    hits: Sequence[dict],
-    *,
-    model: str | None = None,
-) -> dict:
+def rewrite_with_claude(question: str, hits: Sequence[dict]) -> dict:
     """Answer ``question`` from retrieved ``hits`` with Claude.
 
     Returns the same fields as ``qwen_chat.rewrite_from_passages``.
     """
-    resolved = resolve_claude_model(model)
     if not hits:
         return {
             "rewritten_answer": None,
             "rewrite_used": False,
-            "rewrite_model": resolved,
+            "rewrite_model": CLAUDE_MODEL,
             "rewrite_fallback": None,
         }
     try:
-        text, answered_by = complete_claude(_rewrite_messages(question, hits), model=resolved)
+        text = complete_claude(_rewrite_messages(question, hits))
     except ClaudeChatError as exc:
-        return _fallback(resolved, str(exc))
+        return _fallback(CLAUDE_MODEL, str(exc))
     cleaned = _clean_answer(text)
     if not cleaned:
-        return _fallback(answered_by, "Claude returned an empty answer")
+        return _fallback(CLAUDE_MODEL, "Claude returned an empty answer")
     return {
         "rewritten_answer": cleaned,
         "rewrite_used": True,
-        "rewrite_model": answered_by,
+        "rewrite_model": CLAUDE_MODEL,
         "rewrite_fallback": None,
     }
 
 
-def complete_claude(messages: Sequence[dict], *, model: str) -> tuple[str, str]:
-    """Send one Messages API request and return ``(text, model)``."""
-    resolved = validate_claude_model(model)
+def complete_claude(messages: Sequence[dict]) -> str:
+    """Send one Messages API request and return the answer text."""
     api_key = claude_api_key()
     if not api_key:
         raise ClaudeChatError(
@@ -176,7 +129,7 @@ def complete_claude(messages: Sequence[dict], *, model: str) -> tuple[str, str]:
         if m.get("role") != "system"
     ]
     payload: dict[str, object] = {
-        "model": resolved,
+        "model": CLAUDE_MODEL,
         "max_tokens": CLAUDE_MAX_TOKENS,
         "messages": turns,
     }
@@ -199,9 +152,7 @@ def complete_claude(messages: Sequence[dict], *, model: str) -> tuple[str, str]:
     )
     if not text.strip() and stop_reason == "max_tokens":
         raise ClaudeChatError("Claude reached its output limit before answering")
-    reported = data.get("model")
-    answered_by = reported if isinstance(reported, str) and reported in CLAUDE_MODELS else resolved
-    return text, answered_by
+    return text
 
 
 def _sanitize(detail: str, api_key: str) -> str:

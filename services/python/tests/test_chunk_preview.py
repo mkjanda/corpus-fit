@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from corpusfit import chunk_preview
 from corpusfit.app import app
-from corpusfit.chunk import DOCUMENT_TYPE_TOKENS, chunk_markdown
+from corpusfit.chunk import CHUNK_SIZES, chunk_markdown
 
 
 class ChunkPreviewTests(unittest.TestCase):
@@ -25,12 +25,10 @@ class ChunkPreviewTests(unittest.TestCase):
     def test_counts_match_chunker_for_every_size(self) -> None:
         counts = chunk_preview.chunk_counts_for_markdown(self.text)
         cleaned = self.text.replace("\r\n", "\n")
-        for doc_type in DOCUMENT_TYPE_TOKENS:
-            self.assertEqual(
-                counts[doc_type], len(chunk_markdown(cleaned, document_type=doc_type))
-            )
-        self.assertGreater(counts["narrative"], counts["web_page"])
-        self.assertGreater(counts["web_page"], counts["analytical"])
+        self.assertEqual(set(counts), {"128", "512"})
+        for size in CHUNK_SIZES:
+            self.assertEqual(counts[str(size)], len(chunk_markdown(cleaned, max_tokens=size)))
+        self.assertGreater(counts["128"], counts["512"])
 
     def test_unreadable_and_oversized_files_have_no_counts(self) -> None:
         bad = self.root / "bad.xyz"
@@ -61,7 +59,7 @@ class ChunkPreviewTests(unittest.TestCase):
             body["files"][0]["chunk_counts"],
             chunk_preview.chunk_counts_for_markdown(self.text),
         )
-        self.assertEqual(body["files"][1]["chunk_counts"]["narrative"], 1)
+        self.assertEqual(body["files"][1]["chunk_counts"]["128"], 1)
         self.assertEqual(body["threshold"], 10_000)
 
     def test_health_reports_configured_threshold(self) -> None:

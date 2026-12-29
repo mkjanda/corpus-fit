@@ -1,16 +1,17 @@
-import { DOCUMENT_TYPE_OPTIONS, DOCUMENT_TYPE_PRESETS, type DocumentType } from "./document-types";
+import { CHUNK_SIZE_OPTIONS, DOCUMENT_TYPE_PRESETS, chunkOverlap, type ChunkSize, type DocumentType } from "./document-types";
 
 export const DEFAULT_PCA_CHUNK_THRESHOLD = 10_000;
 export const PCA_CANDIDATE_LIMIT = 200;
 const CHARS_PER_PAGE = 3000;
 const CHARS_PER_TOKEN = 4;
 
-export type ChunkCounts = Record<DocumentType, number>;
+export type ChunkCounts = Record<ChunkSize, number>;
 
 export type ChunkNoticeFile = {
   pages: number;
   characters?: number | null;
   documentType: DocumentType;
+  chunkSize?: ChunkSize;
   chunkCounts?: ChunkCounts | null;
 };
 
@@ -26,7 +27,7 @@ export function parseChunkCounts(value: unknown): ChunkCounts | null {
   }
   const source = value as Record<string, unknown>;
   const counts = {} as ChunkCounts;
-  for (const option of DOCUMENT_TYPE_OPTIONS) {
+  for (const option of CHUNK_SIZE_OPTIONS) {
     const count = source[option];
     if (typeof count !== "number" || !Number.isFinite(count) || count < 0) {
       return null;
@@ -37,11 +38,11 @@ export function parseChunkCounts(value: unknown): ChunkCounts | null {
 }
 
 /** Chunk estimate from a character count, matching the Python estimator. */
-export function estimateChunksFromCharacters(characters: number, documentType: DocumentType): number {
+export function estimateChunksFromCharacters(characters: number, tokens: ChunkSize): number {
   if (!(characters > 0)) {
     return 0;
   }
-  const { tokens, overlap } = DOCUMENT_TYPE_PRESETS[documentType];
+  const overlap = chunkOverlap(tokens);
   const estimatedTokens = Math.max(1, Math.ceil(characters / CHARS_PER_TOKEN));
   if (estimatedTokens <= tokens) {
     return 1;
@@ -49,13 +50,17 @@ export function estimateChunksFromCharacters(characters: number, documentType: D
   return 1 + Math.ceil((estimatedTokens - tokens) / Math.max(1, tokens - overlap));
 }
 
+function fileChunkSize(file: ChunkNoticeFile): ChunkSize {
+  return file.chunkSize ?? DOCUMENT_TYPE_PRESETS[file.documentType].tokens;
+}
+
 export function fileChunkCount(file: ChunkNoticeFile): number {
   if (file.chunkCounts) {
-    return file.chunkCounts[file.documentType];
+    return file.chunkCounts[fileChunkSize(file)];
   }
   const characters =
     file.characters && file.characters > 0 ? file.characters : Math.max(0, file.pages) * CHARS_PER_PAGE;
-  return estimateChunksFromCharacters(characters, file.documentType);
+  return estimateChunksFromCharacters(characters, fileChunkSize(file));
 }
 
 export type ChunkNotice = {
@@ -115,7 +120,7 @@ export function buildChunkNotice({
   const outcome = exceeds
     ? `This exceeds the ${limit}-chunk threshold, so questions will use PCA-256 retrieval.`
     : `This does not exceed the ${limit}-chunk threshold, so questions will search the full embeddings directly.`;
-  const sizes = [...new Set(pending.map((file) => DOCUMENT_TYPE_PRESETS[file.documentType].tokens))].sort(
+  const sizes = [...new Set(pending.map(fileChunkSize))].sort(
     (a, b) => a - b,
   );
   const sizeLabel = `${sizes.join("/")} tokens per chunk`;

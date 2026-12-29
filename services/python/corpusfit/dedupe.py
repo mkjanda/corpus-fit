@@ -362,7 +362,12 @@ class DuplicateDetector:
         if contiguous and spans:
             self._index_document("".join(spans))
 
-    def plan_document(self, markdown: str, document_type: str | None = None) -> DocumentPlan:
+    def plan_document(
+        self,
+        markdown: str,
+        document_type: str | None = None,
+        max_tokens: int | None = None,
+    ) -> DocumentPlan:
         """Decide which chunks of one new document duplicate kept content."""
         plan = DocumentPlan()
         check_cancelled()
@@ -381,7 +386,7 @@ class DuplicateDetector:
         previous_end = 0
         previous_entry = -1
         context: list[str] = []
-        for chunk in iter_chunks(markdown, document_type=document_type):
+        for chunk in iter_chunks(markdown, max_tokens=max_tokens, document_type=document_type):
             if chunk.index % _CANCEL_EVERY == 0:
                 check_cancelled()
             plan.chunk_count += 1

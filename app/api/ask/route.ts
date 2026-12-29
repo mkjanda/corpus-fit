@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { formatAskAnswer, isPcaRetrievalPath, type AskHit, type RetrievalStats } from "@/lib/ask-answer";
-import { ClaudeModelError, parseClaudeModel } from "@/lib/claude-models";
+import { ClaudeModelError, checkClaudeModel } from "@/lib/claude-models";
 import {
   AskTargetError,
   resolveAskTarget,
@@ -71,9 +71,9 @@ export async function POST(request: Request) {
     );
   }
 
-  let claudeModel;
   try {
-    claudeModel = parseClaudeModel(body.claudeModel ?? body.claude_model);
+    checkClaudeModel(body.claudeModel);
+    checkClaudeModel(body.claude_model);
   } catch (error) {
     if (error instanceof ClaudeModelError) {
       return attachSession(NextResponse.json({ error: error.message }, { status: 400 }));
@@ -103,7 +103,6 @@ export async function POST(request: Request) {
         corpus_id: target.corpusId,
         corpus_source: target.corpusSource,
         session_id: sessionId,
-        ...(claudeModel ? { claude_model: claudeModel } : {}),
       }),
     });
     const payload = (await response.json().catch(() => ({}))) as {
