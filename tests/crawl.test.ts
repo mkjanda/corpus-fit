@@ -31,7 +31,7 @@ describe("crawl request validation and helpers", () => {
       crawlSameDomain: true,
       maxPages: DEFAULT_CRAWL_MAX_PAGES,
       maxDepth: DEFAULT_CRAWL_MAX_DEPTH,
-      remainingPageBudget: 200,
+      remainingPageBudget: 2500,
     });
 
     const single = validateCrawlRequest({
@@ -42,7 +42,7 @@ describe("crawl request validation and helpers", () => {
       remainingPageBudget: 15,
     });
     assert.equal(single.crawlSameDomain, false);
-    assert.equal(single.maxPages, 1);
+    assert.equal(single.maxPages, 2500);
     assert.equal(single.maxDepth, 0);
     assert.equal(single.remainingPageBudget, 15);
 
@@ -50,13 +50,22 @@ describe("crawl request validation and helpers", () => {
       () => validateCrawlRequest({ url: "https://example.com/", maxPages: 0 }),
       /maxPages/,
     );
+    assert.equal(
+      validateCrawlRequest({ url: "https://example.com/", maxPages: 2500 }).maxPages,
+      2500,
+    );
     assert.throws(
-      () => validateCrawlRequest({ url: "https://example.com/", maxPages: 201 }),
+      () => validateCrawlRequest({ url: "https://example.com/", maxPages: 2501 }),
       /maxPages/,
+    );
+    assert.equal(defaults.maxDepth, 2500);
+    assert.throws(
+      () => validateCrawlRequest({ url: "https://example.com/", maxDepth: 2501 }),
+      /maxDepth/,
     );
     assert.throws(
       () => validateCrawlRequest({ url: "https://example.com/", remainingPageBudget: 0 }),
-      /200-page limit/,
+      /2500-page limit/,
     );
   });
 
@@ -217,7 +226,7 @@ describe("/api/crawl route validation and proxying", () => {
         url: "https://example.com/",
         crawl_same_domain: true,
         max_pages: 6,
-        max_depth: 2,
+        max_depth: 2500,
         remaining_page_budget: 40,
       });
       const okData = (await okRes.json()) as { engine?: string; pages?: unknown[] };

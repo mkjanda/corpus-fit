@@ -32,10 +32,17 @@ from corpusfit.pages import CHARS_PER_PAGE, PAGE_LIMIT, estimate_pages_from_text
 CrawlEngine = Literal["playwright", "html-fallback"]
 RequestedEngine = Literal["auto", "playwright", "html-fallback"]
 
+# Crawl limits count text pages (CHARS_PER_PAGE characters each, at least one
+# per web page), the same unit as the collection PAGE_LIMIT.
+CRAWL_PAGE_LIMIT = 2500
 DEFAULT_MAX_PAGES = 10
-DEFAULT_MAX_DEPTH = 2
+# Deep enough that a linear chain of one-page links can still fill the limit.
+MAX_DEPTH = CRAWL_PAGE_LIMIT
+DEFAULT_MAX_DEPTH = MAX_DEPTH
 DEFAULT_PAGE_TIMEOUT_S = 15.0
 DEFAULT_TOTAL_TIMEOUT_S = 45.0
+TIMEOUT_PER_TEXT_PAGE_S = 3.0
+MAX_TOTAL_TIMEOUT_S = CRAWL_PAGE_LIMIT * TIMEOUT_PER_TEXT_PAGE_S
 MAX_REDIRECTS = 5
 MAX_HTML_BYTES = 5 * 1024 * 1024
 USER_AGENT = "CorpusFitCrawler/1.0 (+https://github.com/mkjanda/corpus-fit)"
@@ -993,6 +1000,12 @@ class _PlaywrightSession:
                 pass
 
 
+def crawl_timeout_for(text_pages: int) -> float:
+    """Return a total crawl timeout sized for ``text_pages`` of text."""
+    scaled = max(0, int(text_pages)) * TIMEOUT_PER_TEXT_PAGE_S
+    return min(MAX_TOTAL_TIMEOUT_S, max(DEFAULT_TOTAL_TIMEOUT_S, scaled))
+
+
 def crawl_site(
     url: str,
     *,
@@ -1001,11 +1014,15 @@ def crawl_site(
     max_depth: int = DEFAULT_MAX_DEPTH,
     remaining_page_budget: int = PAGE_LIMIT,
     page_timeout_s: float = DEFAULT_PAGE_TIMEOUT_S,
-    total_timeout_s: float = DEFAULT_TOTAL_TIMEOUT_S,
+    total_timeout_s: float | None = None,
     engine: RequestedEngine = "auto",
     url_validator: Callable[[str], str] | None = None,
 ) -> CrawlResult:
     """Fetch a seed URL and optionally BFS-crawl same-domain links.
+
+    ``max_pages`` and ``remaining_page_budget`` count estimated text pages. The
+    number of web pages fetched is not capped separately. When
+    ``total_timeout_s`` is omitted it scales with the text pages requested.
 
     ``url_validator`` is an internal test hook; production callers always use
     ``validate_public_url`` which enforces full DNS + IP SSRF checks.
@@ -1018,11 +1035,21 @@ def crawl_site(
             f"No page budget remaining ({PAGE_LIMIT}-page collection limit reached)."
         )
 
-    effective_max_pages = 1 if not crawl_same_domain else max(1, min(int(max_pages), PAGE_LIMIT))
-    effective_max_depth = 0 if not crawl_same_domain else max(0, min(int(max_depth), 5))
+    effective_max_pages = (
+        max(1, min(int(max_pages), CRAWL_PAGE_LIMIT)) if crawl_same_domain else CRAWL_PAGE_LIMIT
+    )
+    effective_max_depth = max(0, min(int(max_depth), MAX_DEPTH)) if crawl_same_domain else 0
     effective_budget = min(int(remaining_page_budget), PAGE_LIMIT)
+    if effective_budget < effective_max_pages:
+        text_page_cap, cap_reason = effective_budget, "page_budget"
+    else:
+        text_page_cap, cap_reason = effective_max_pages, "max_pages"
     per_page_timeout = max(1.0, min(float(page_timeout_s), 30.0))
-    overall_timeout = max(per_page_timeout, min(float(total_timeout_s), 120.0))
+    if total_timeout_s is None:
+        total_timeout_s = (
+            crawl_timeout_for(text_page_cap) if crawl_same_domain else DEFAULT_TOTAL_TIMEOUT_S
+        )
+    overall_timeout = max(per_page_timeout, min(float(total_timeout_s), MAX_TOTAL_TIMEOUT_S))
 
     seed_url = validator(url)
     if is_non_html_asset(seed_url):
@@ -1064,11 +1091,8 @@ def crawl_site(
             if elapsed >= overall_timeout:
                 stopped_reason = "timeout"
                 break
-            if len(pages) >= effective_max_pages:
-                stopped_reason = "max_pages"
-                break
-            if budget_used >= effective_budget:
-                stopped_reason = "page_budget"
+            if budget_used >= text_page_cap:
+                stopped_reason = cap_reason
                 break
 
             current_url, depth = queue.popleft()
@@ -1119,19 +1143,17 @@ def crawl_site(
             document_md = format_page_markdown(title or final_url, final_url, body_md)
             est_pages = estimate_pages_from_text(document_md)
 
-            if budget_used + est_pages > effective_budget:
+            if budget_used + est_pages > text_page_cap:
                 skipped.append(
                     SkippedUrl(
                         url=final_url,
                         reason=(
-                            f"page_budget: {est_pages} estimated page(s) exceeds "
-                            f"{effective_budget - budget_used} remaining"
+                            f"{cap_reason}: {est_pages} estimated page(s) exceeds "
+                            f"{text_page_cap - budget_used} remaining"
                         ),
                     )
                 )
-                stopped_reason = "page_budget"
-                if is_seed:
-                    break
+                stopped_reason = cap_reason
                 break
 
             filename = url_to_filename(final_url, used_filenames)
@@ -1184,14 +1206,6 @@ def crawl_site(
                 queued.add(normalized_link)
                 queue.append((normalized_link, depth + 1))
 
-        if (
-            stopped_reason == "completed"
-            and queue
-            and len(pages) >= effective_max_pages
-        ):
-            stopped_reason = "max_pages"
-        elif stopped_reason == "completed" and queue and budget_used >= effective_budget:
-            stopped_reason = "page_budget"
     finally:
         if pw_session is not None:
             pw_session.__exit__(None, None, None)

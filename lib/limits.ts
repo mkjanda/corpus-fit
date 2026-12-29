@@ -1,6 +1,6 @@
 /** Upload and question limits for the CorpusFit résumé page. */
 
-export const PAGE_LIMIT = 200;
+export const PAGE_LIMIT = 2500;
 export const QUESTION_DAILY_LIMIT = 20;
 /** Word, Markdown, plain-text, and .tab files are estimated at this many characters per page. */
 export const CHARS_PER_PAGE = 3000;
