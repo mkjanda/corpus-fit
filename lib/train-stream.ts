@@ -34,6 +34,45 @@ export type TrainStreamEvent = {
   stats?: Record<string, unknown>;
 };
 
+export const EMBEDDING_JOB_BUSY_MESSAGE =
+  "Another embedding job is already running for this browser session or network. " +
+  "Wait for it to finish, or close the tab running it, and then try again.";
+
+/** Message for a training request that did not start a progress stream. */
+export function trainStartErrorMessage(
+  status: number,
+  payload: { error?: unknown } | null | undefined,
+  label: string,
+): string {
+  const error = typeof payload?.error === "string" ? payload.error : "";
+  if (status === 409) {
+    return error || EMBEDDING_JOB_BUSY_MESSAGE;
+  }
+  if (status === 429 && !error) {
+    return (
+      "The server is busy with another training or crawl job. " +
+      "Wait for it to finish and try again."
+    );
+  }
+  return error || `${label} failed with HTTP ${status}.`;
+}
+
+/**
+ * Abort a training request when the page is closed or navigated away from,
+ * so the server stops the embedding job.
+ */
+export function abortOnPageHide(
+  controller: AbortController,
+  target: Pick<EventTarget, "addEventListener" | "removeEventListener"> = window,
+): () => void {
+  const abort = () => controller.abort();
+  target.addEventListener("pagehide", abort);
+  return () => {
+    target.removeEventListener("pagehide", abort);
+    controller.abort();
+  };
+}
+
 export function parseTrainStreamLine(line: string): TrainStreamEvent | null {
   const trimmed = line.trim();
   if (!trimmed) {

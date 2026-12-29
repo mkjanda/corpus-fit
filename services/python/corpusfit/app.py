@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Literal
 
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -47,6 +47,15 @@ from corpusfit.ingest import (
     connect,
     is_protected_corpus_id,
     load_session_corpus,
+)
+from corpusfit.jobs import (
+    JOB_IN_PROGRESS_MESSAGE,
+    EmbeddingJob,
+    JobCancelled,
+    cancel_grace_seconds,
+    is_loopback,
+    job_registry,
+    use_cancel_token,
 )
 from corpusfit.pca import PCAProjection
 from corpusfit.pages import PAGE_LIMIT, PageLimitError
@@ -123,6 +132,126 @@ def _stream_ndjson_events(
         if item is None:
             break
         yield json.dumps(item) + "\n"
+
+
+CLIENT_IP_HEADER = "x-corpusfit-client-ip"
+_STREAM_POLL_SECONDS = 0.05
+
+
+def _client_ip(request: Request) -> str | None:
+    """Return the client IP resolved by the Next.js server on this host."""
+    peer = request.client.host if request.client else None
+    if not is_loopback(peer):
+        return peer
+    return request.headers.get(CLIENT_IP_HEADER) or None
+
+
+def _acquire_job(request: Request, session_id: str) -> EmbeddingJob:
+    job = job_registry.acquire(session_id, _client_ip(request))
+    if job is None:
+        raise HTTPException(status_code=409, detail=JOB_IN_PROGRESS_MESSAGE)
+    return job
+
+
+async def _async_ndjson_events(events: queue.Queue[dict | None]):
+    interval = stream_heartbeat_seconds()
+    started = last_sent = time.monotonic()
+    while True:
+        lines: list[str] = []
+        done = False
+        while len(lines) < 256:
+            try:
+                item = events.get_nowait()
+            except queue.Empty:
+                break
+            if item is None:
+                done = True
+                break
+            lines.append(json.dumps(item) + "\n")
+        now = time.monotonic()
+        if lines:
+            last_sent = now
+            yield "".join(lines)
+        if done:
+            return
+        if lines:
+            continue
+        if interval > 0 and now - last_sent >= interval:
+            last_sent = now
+            yield json.dumps({"type": "heartbeat", "elapsed_ms": int((now - started) * 1000)}) + "\n"
+            continue
+        wait = _STREAM_POLL_SECONDS
+        if interval > 0:
+            wait = min(wait, max(0.001, interval - (now - last_sent)))
+        await asyncio.sleep(wait)
+
+
+class _JobStreamResponse(StreamingResponse):
+    """Stream job events and cancel the job if the client disconnects early."""
+
+    def __init__(self, events: queue.Queue[dict | None], job: EmbeddingJob) -> None:
+        super().__init__(
+            _async_ndjson_events(events),
+            media_type="application/x-ndjson",
+            headers=_STREAM_HEADERS,
+        )
+        self.job = job
+
+    async def __call__(self, scope, receive, send) -> None:
+        completed = False
+
+        async def _stream() -> None:
+            nonlocal completed
+            await self.stream_response(send)
+            completed = True
+
+        stream_task = asyncio.ensure_future(_stream())
+        disconnect_task = asyncio.ensure_future(self.listen_for_disconnect(receive))
+        try:
+            await asyncio.wait({stream_task, disconnect_task}, return_when=asyncio.FIRST_COMPLETED)
+            if stream_task.done() and not stream_task.cancelled():
+                error = stream_task.exception()
+                if error is not None and not isinstance(error, OSError):
+                    raise error
+        finally:
+            for task in (stream_task, disconnect_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(stream_task, disconnect_task, return_exceptions=True)
+            if not completed:
+                self.job.schedule_cancel(cancel_grace_seconds())
+
+
+def _start_job(job: EmbeddingJob, run, events: queue.Queue[dict | None], tmp) -> _JobStreamResponse:
+    def worker() -> None:
+        try:
+            with use_cancel_token(job.token):
+                run()
+        finally:
+            try:
+                tmp.cleanup()
+            finally:
+                job_registry.release(job)
+                events.put(None)
+
+    thread = threading.Thread(target=worker, daemon=True)
+    try:
+        thread.start()
+    except BaseException:
+        tmp.cleanup()
+        job_registry.release(job)
+        raise
+    job_registry.start_renewal(job, thread)
+    return _JobStreamResponse(events, job)
+
+
+def _cancelled_event() -> dict:
+    return {
+        "type": "error",
+        "stage": "train",
+        "level": "warn",
+        "message": "Embedding job cancelled because the client disconnected.",
+    }
 
 
 class EmbedRequest(BaseModel):
@@ -383,6 +512,7 @@ def collections_session(session_id: str = "") -> dict:
 
 @app.post("/collections/build")
 async def collections_build(
+    request: Request,
     session_id: str = Form(...),
     files: list[UploadFile] = File(...),
     document_types: list[str] | None = Form(default=None),
@@ -392,11 +522,16 @@ async def collections_build(
         raise HTTPException(status_code=400, detail="upload at least one file")
     resolved_types = _parse_document_types_form(document_types, len(files))
 
-    tmp = tempfile.TemporaryDirectory(prefix="corpusfit-build-")
+    job = _acquire_job(request, session_id)
     try:
-        paths = await _save_uploads(files, Path(tmp.name))
-    except Exception:
-        tmp.cleanup()
+        tmp = tempfile.TemporaryDirectory(prefix="corpusfit-build-")
+        try:
+            paths = await _save_uploads(files, Path(tmp.name))
+        except BaseException:
+            tmp.cleanup()
+            raise
+    except BaseException:
+        job_registry.release(job)
         raise
 
     events: queue.Queue[dict | None] = queue.Queue()
@@ -404,7 +539,7 @@ async def collections_build(
     def on_progress(event: dict) -> None:
         events.put(event)
 
-    def worker() -> None:
+    def run() -> None:
         try:
             result = build_collection(
                 paths,
@@ -432,6 +567,8 @@ async def collections_build(
                     "elapsed_ms": result.elapsed_ms,
                 }
             )
+        except JobCancelled:
+            events.put(_cancelled_event())
         except (PageLimitError, IngestError, EmbeddingError, FitError, RetrieveError) as exc:
             events.put(
                 {
@@ -450,21 +587,13 @@ async def collections_build(
                     "message": f"training failed: {exc}",
                 }
             )
-        finally:
-            events.put(None)
-            tmp.cleanup()
 
-    threading.Thread(target=worker, daemon=True).start()
-
-    return StreamingResponse(
-        _stream_ndjson_events(events),
-        media_type="application/x-ndjson",
-        headers=_STREAM_HEADERS,
-    )
+    return _start_job(job, run, events, tmp)
 
 
 @app.post("/collections/increment")
 async def collections_increment(
+    request: Request,
     session_id: str = Form(...),
     corpus_id: int = Form(...),
     files: list[UploadFile] = File(...),
@@ -485,11 +614,16 @@ async def collections_increment(
         )
     resolved_types = _parse_document_types_form(document_types, len(files))
 
-    tmp = tempfile.TemporaryDirectory(prefix="corpusfit-increment-")
+    job = _acquire_job(request, session_id)
     try:
-        paths = await _save_uploads(files, Path(tmp.name))
-    except Exception:
-        tmp.cleanup()
+        tmp = tempfile.TemporaryDirectory(prefix="corpusfit-increment-")
+        try:
+            paths = await _save_uploads(files, Path(tmp.name))
+        except BaseException:
+            tmp.cleanup()
+            raise
+    except BaseException:
+        job_registry.release(job)
         raise
 
     events: queue.Queue[dict | None] = queue.Queue()
@@ -497,7 +631,7 @@ async def collections_increment(
     def on_progress(event: dict) -> None:
         events.put(event)
 
-    def worker() -> None:
+    def run() -> None:
         try:
             result = increment_collection(
                 paths,
@@ -528,6 +662,8 @@ async def collections_increment(
                     "elapsed_ms": result.elapsed_ms,
                 }
             )
+        except JobCancelled:
+            events.put(_cancelled_event())
         except (PageLimitError, IngestError, EmbeddingError, FitError, RetrieveError) as exc:
             events.put(
                 {
@@ -546,17 +682,8 @@ async def collections_increment(
                     "message": f"incremental training failed: {exc}",
                 }
             )
-        finally:
-            events.put(None)
-            tmp.cleanup()
 
-    threading.Thread(target=worker, daemon=True).start()
-
-    return StreamingResponse(
-        _stream_ndjson_events(events),
-        media_type="application/x-ndjson",
-        headers=_STREAM_HEADERS,
-    )
+    return _start_job(job, run, events, tmp)
 
 
 @app.post("/retrieve")

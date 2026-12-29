@@ -4,6 +4,12 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Embedding cancellation and job lock
+
+- Closing the browser or disconnecting cancels an in-progress build or incremental training job after a short grace period. The job stops before the next embedding batch. A cancelled build deletes its partial corpus; a cancelled increment removes only the documents it added.
+- Only one embedding job may run per session and per client IP. Extra requests get HTTP 409 and a message in the training panel. The lock is a renewed lease released on completion, failure, cancellation, or expiry.
+- `X-Real-IP` and `X-Forwarded-For` are trusted only when the request comes from the local nginx proxy on loopback.
+
 ### PCA-256 projection
 
 - Replaced the 256-d autoencoder with a mean-centered PCA-256 projection of the full embeddings. Collections with fewer than 257 chunks keep the available components and zero-pad the rest.

@@ -56,7 +56,9 @@ import {
   type ChunkCounts,
 } from "@/lib/chunk-notice";
 import {
+  abortOnPageHide,
   createEmbeddingProgressStore,
+  trainStartErrorMessage,
   isEmbeddingProgressEvent,
   isHeartbeatEvent,
   isTrainStatsSummary,
@@ -844,6 +846,8 @@ export default function HomePage() {
     embeddingProgressStore.reset();
     append("info", "train", `Train started for ${files.length} file(s), ${pageTotal} pages.`);
     const started = performance.now();
+    const controller = new AbortController();
+    const releaseStream = abortOnPageHide(controller);
 
     try {
       const form = new FormData();
@@ -851,11 +855,15 @@ export default function HomePage() {
         form.append("files", item.file, item.file.name);
         form.append("document_types", item.documentType);
       }
-      const response = await fetch(withBasePath("/api/train"), { method: "POST", body: form });
+      const response = await fetch(withBasePath("/api/train"), {
+        method: "POST",
+        body: form,
+        signal: controller.signal,
+      });
       const contentType = response.headers.get("content-type") || "";
       if (!response.ok || !contentType.includes("ndjson")) {
         const payload = await response.json().catch(() => ({}));
-        const message = payload.error || `Training failed with HTTP ${response.status}.`;
+        const message = trainStartErrorMessage(response.status, payload, "Training");
         embeddingProgressStore.reset();
         setTrainError(message);
         setProgressMessage(message);
@@ -949,6 +957,7 @@ export default function HomePage() {
       setProgressMessage(message);
       append("error", "train", message);
     } finally {
+      releaseStream();
       setTraining(false);
     }
   }
@@ -990,6 +999,8 @@ export default function HomePage() {
       `Incremental train started for collection ${trainedCorpusId}: ${pendingFiles.length} new file(s), ${pageTotal} pages in the combined collection.`,
     );
     const started = performance.now();
+    const controller = new AbortController();
+    const releaseStream = abortOnPageHide(controller);
 
     try {
       const form = new FormData();
@@ -998,11 +1009,19 @@ export default function HomePage() {
         form.append("files", item.file, item.file.name);
         form.append("document_types", item.documentType);
       }
-      const response = await fetch(withBasePath("/api/train/increment"), { method: "POST", body: form });
+      const response = await fetch(withBasePath("/api/train/increment"), {
+        method: "POST",
+        body: form,
+        signal: controller.signal,
+      });
       const contentType = response.headers.get("content-type") || "";
       if (!response.ok || !contentType.includes("ndjson")) {
         const payload = await response.json().catch(() => ({}));
-        const message = payload.error || `Incremental training failed with HTTP ${response.status}.`;
+        const message = trainStartErrorMessage(
+          response.status,
+          payload,
+          "Incremental training",
+        );
         embeddingProgressStore.reset();
         setTrainError(message);
         setProgressMessage(message);
@@ -1097,6 +1116,7 @@ export default function HomePage() {
       setProgressMessage(message);
       append("error", "train", message);
     } finally {
+      releaseStream();
       setTraining(false);
     }
   }

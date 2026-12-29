@@ -7,6 +7,7 @@ another session's documents.
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from dataclasses import dataclass, field
@@ -39,6 +40,8 @@ from corpusfit.ingest import (
     corpus_document_count,
     corpus_session_id,
     corpus_stored_page_count,
+    delete_documents,
+    delete_session_corpus,
     touch_corpus_last_access,
     ensure_chunks_vector_full,
     ensure_connection,
@@ -48,6 +51,7 @@ from corpusfit.ingest import (
     load_cleaned_markdown,
     pipeline_embed_texts,
 )
+from corpusfit.jobs import JobCancelled, check_cancelled
 from corpusfit.metrics import (
     elapsed_ms as _stats_elapsed_ms,
     ready_suffix,
@@ -80,6 +84,17 @@ from corpusfit.retrieve import (
 )
 
 ProgressFn = Callable[[dict], None]
+logger = logging.getLogger(__name__)
+
+
+def _discard_cancelled_work(conn, cleanup: Callable[[object], None]):
+    """Run ``cleanup`` on a live connection and return the connection used."""
+    try:
+        conn = ensure_connection(conn)
+        cleanup(conn)
+    except Exception:
+        logger.exception("could not clean up a cancelled embedding job")
+    return conn
 
 
 @dataclass(frozen=True)
@@ -447,6 +462,7 @@ def build_collection(
 
         last_filename: str | None = None
         for index, path in enumerate(paths):
+            check_cancelled()
             doc_type = resolved_types[index]
             _emit(
                 on_progress,
@@ -504,6 +520,7 @@ def build_collection(
             )
             del markdown, cleaned
         tracker.finish(chunk_count, last_filename)
+        check_cancelled()
         if corpus_id is None:
             raise IngestError("ingestion produced no corpus")
         if chunk_count == 0:
@@ -559,6 +576,16 @@ def build_collection(
             embedding_dim=embed_dim,
             stats=fit_stats,
         )
+    except JobCancelled:
+        if corpus_id is not None:
+            partial_id = corpus_id
+            conn = _discard_cancelled_work(
+                conn,
+                lambda active: delete_session_corpus(
+                    active, partial_id, session_id=session_id, encoder_dir=encoder_dir()
+                ),
+            )
+        raise
     finally:
         conn.close()
 
@@ -605,6 +632,7 @@ def increment_collection(
             message=f"{item.filename}: {item.detail}",
         )
 
+    added_document_ids: list[int] = []
     conn = connect()
     try:
         ensure_document_page_count(conn)
@@ -670,6 +698,7 @@ def increment_collection(
 
         last_filename: str | None = None
         for index, path in enumerate(paths):
+            check_cancelled()
             doc_type = resolved_types[index]
             _emit(
                 on_progress,
@@ -715,6 +744,7 @@ def increment_collection(
             embed_ms = int((time.perf_counter() - embed_started) * 1000)
             if result.corpus_id != corpus_id:
                 raise IngestError("incremental ingest started a new corpus")
+            added_document_ids.append(result.document_id)
             new_chunks += result.chunk_count
             last_filename = filename
             tracker.record_file_done(index, result.chunk_count)
@@ -731,6 +761,7 @@ def increment_collection(
             )
             del markdown, cleaned
         tracker.finish(new_chunks, last_filename)
+        check_cancelled()
         if new_chunks == 0:
             raise IngestError("new documents produced no chunks to train on")
 
@@ -791,6 +822,13 @@ def increment_collection(
             embedding_dim=embed_dim,
             stats=fit_stats,
         )
+    except JobCancelled:
+        if added_document_ids:
+            conn = _discard_cancelled_work(
+                conn,
+                lambda active: delete_documents(active, corpus_id, added_document_ids),
+            )
+        raise
     finally:
         conn.close()
 

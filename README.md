@@ -91,6 +91,8 @@ No accounts. A long random token is stored in an httpOnly cookie (`corpusfit_ses
 
 User collections expire two weeks after `corpus.last_access`, not two weeks after the corpus was created. Asking a question, training, or restoring the collection refreshes `last_access`. A non-Britannica corpus is deleted only when `last_access` is more than 14 days old. Expired corpora and their documents, chunks, and encoder files are deleted. Corpus `#1` never expires and is never deleted, pruned, claimed, overwritten, or reassigned by session cleanup. Search engines are discouraged; the instance is linked only from the author’s résumé, LinkedIn, and GitHub profile.
 
+Each session and each client IP may run one embedding job at a time. Closing the tab or losing the connection cancels the job before its next embedding batch and discards the partial work. Behind nginx, keep Next.js bound to `127.0.0.1` and forward `X-Real-IP`; forwarded headers from any non-loopback peer are ignored. People who share one public IP share this limit.
+
 ## Status
 
 Résumé project. User-collection training, incremental training, webpage URL extraction and same-domain crawling, retrieval, Claude and local Qwen answer rewrite, the training page, and the synthetic known-item evaluator are implemented on this branch. The Britannica encoder and index are not included.
@@ -106,6 +108,8 @@ Copy `.env.example` to `.env.local` and fill in local values. Do not commit secr
 - `PYTHON_SERVICE_URL`: Python service URL, default `http://127.0.0.1:8000`
 - `PYTHON_SERVICE_TIMEOUT_MS`: Next.js `undici` headers/body timeout in milliseconds for Python service requests, default `0` (unlimited so long-running embedding and training streams do not hit Node's 5-minute `UND_ERR_BODY_TIMEOUT`)
 - `CORPUSFIT_STREAM_HEARTBEAT_SECONDS`: interval in seconds between NDJSON keep-alive heartbeats emitted by `/collections/build` and `/collections/increment` while embedding or training runs silently, default `15` (`0` disables)
+- `CORPUSFIT_CANCEL_GRACE_SECONDS`: delay before an embedding job is cancelled after its client disconnects, default `3`
+- `CORPUSFIT_JOB_LEASE_SECONDS`: lease length for the one-job-per-user embedding lock, default `60`
 - `CORPUSFIT_DOCUMENT_MARKDOWN_MAX_BYTES`: max UTF-8 byte length stored in `documents.markdown` before truncating cleanly to a bounded preview (default `4194304` / 4 MiB, hard-capped at 15 MiB to stay under MariaDB's 16 MiB `MEDIUMTEXT` and default `max_allowed_packet` limits; every chunk is still stored in full in `chunks.body`)
 - `CORPUSFIT_EMBED_PROVIDER`: embedding provider override (`auto` default, `voyage`, `qwen`, or `stub`). In `auto` mode, setting `VOYAGE_API_KEY` selects Voyage AI automatically
 - `VOYAGE_API_KEY`: Voyage AI API key (sent only as `Authorization: Bearer <key>` to `https://api.voyageai.com/v1/embeddings`; never logged or returned by `/health`)

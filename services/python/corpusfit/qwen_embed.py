@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 
 from corpusfit import EMBEDDING_DIM
 from corpusfit.envfile import env_setting
+from corpusfit.jobs import check_cancelled
 
 QWEN_BASE_URL = "http://127.0.0.1:11434"
 QWEN_EMBED_PATH = "/v1/embeddings"
@@ -137,6 +138,7 @@ def _embed_batch(
     *,
     on_single: Callable[[], None] | None = None,
 ) -> list[list[float]]:
+    check_cancelled()
     payload = {
         "model": qwen_model(),
         "input": list(texts),
