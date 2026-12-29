@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -51,6 +51,12 @@ from corpusfit.ingest import (
     load_cleaned_markdown,
     pipeline_embed_texts,
 )
+from corpusfit.metrics import (
+    elapsed_ms as _stats_elapsed_ms,
+    ready_suffix,
+    refresh_retrieval_summary,
+    stats_of,
+)
 from corpusfit.pages import (
     PAGE_LIMIT,
     PageCount,
@@ -90,6 +96,7 @@ class BuildResult:
     embedding_provider: str = "stub"
     embedding_model: str = "stub"
     embedding_dim: int = EMBEDDING_DIM
+    stats: dict = field(default_factory=dict, repr=False, compare=False)
 
 
 def _voyage_project_suffix(voyage: object) -> str:
@@ -151,6 +158,40 @@ def _emit_embed_provider_status(
 def _emit(on_progress: ProgressFn | None, **event) -> None:
     if on_progress is not None:
         on_progress(event)
+
+
+def _emit_fit_event(on_progress: ProgressFn | None, event: dict) -> None:
+    epoch = event.get("epoch")
+    epochs = event.get("epochs")
+    stage = event.get("stage") or "train"
+    if stage == "train_32":
+        percent = 88
+        if isinstance(epoch, int) and isinstance(epochs, int) and epochs:
+            percent = 88 + int(8 * epoch / epochs)
+    elif stage == "project_32":
+        percent = 98
+    elif stage == "project":
+        percent = 87
+    else:
+        percent = 55
+        if isinstance(epoch, int) and isinstance(epochs, int) and epochs:
+            percent = 55 + int(30 * epoch / epochs)
+    level = event.get("level")
+    if level not in ("error", "warn", "info", "debug"):
+        level = "info" if epoch else "debug"
+    extra = {"stats": event["stats"]} if isinstance(event.get("stats"), dict) else {}
+    _emit(
+        on_progress,
+        type="progress" if epoch else "log",
+        stage="project" if stage == "project_32" else ("train" if stage == "train_32" else stage),
+        level=level,
+        percent=percent,
+        message=str(event.get("message") or "Training…"),
+        epoch=epoch,
+        epochs=epochs,
+        loss=event.get("loss"),
+        **extra,
+    )
 
 
 def _embed_chunks(texts: Sequence[str]) -> list[list[float]]:
@@ -505,32 +546,7 @@ def build_collection(
         )
 
         def on_fit(event: dict) -> None:
-            epoch = event.get("epoch")
-            epochs = event.get("epochs")
-            stage = event.get("stage") or "train"
-            if stage == "train_32":
-                percent = 88
-                if isinstance(epoch, int) and isinstance(epochs, int) and epochs:
-                    percent = 88 + int(8 * epoch / epochs)
-            elif stage == "project_32":
-                percent = 98
-            elif stage == "project":
-                percent = 87
-            else:
-                percent = 55
-                if isinstance(epoch, int) and isinstance(epochs, int) and epochs:
-                    percent = 55 + int(30 * epoch / epochs)
-            _emit(
-                on_progress,
-                type="progress" if epoch else "log",
-                stage="project" if stage == "project_32" else ("train" if stage == "train_32" else stage),
-                level="info" if epoch else "debug",
-                percent=percent,
-                message=str(event.get("message") or "Training…"),
-                epoch=epoch,
-                epochs=epochs,
-                loss=event.get("loss"),
-            )
+            _emit_fit_event(on_progress, event)
 
         fit_started = time.perf_counter()
         conn = ensure_connection(conn)
@@ -542,6 +558,7 @@ def build_collection(
         )
         fit_ms = int((time.perf_counter() - fit_started) * 1000)
         elapsed_ms = int((time.perf_counter() - started) * 1000)
+        fit_stats = stats_of(fit_result)
         _emit(
             on_progress,
             type="progress",
@@ -551,6 +568,7 @@ def build_collection(
             message=(
                 f"Collection {corpus_id} is ready. Reconstruction loss "
                 f"{fit_result.reconstruction_loss:.6f}. Train and project took {fit_ms} ms."
+                f"{ready_suffix(fit_stats)}"
             ),
         )
         return BuildResult(
@@ -564,6 +582,7 @@ def build_collection(
             embedding_provider=embed_provider,
             embedding_model=embed_model,
             embedding_dim=embed_dim,
+            stats=fit_stats,
         )
     finally:
         conn.close()
@@ -755,32 +774,7 @@ def increment_collection(
         )
 
         def on_fit(event: dict) -> None:
-            epoch = event.get("epoch")
-            epochs = event.get("epochs")
-            stage = event.get("stage") or "train"
-            if stage == "train_32":
-                percent = 88
-                if isinstance(epoch, int) and isinstance(epochs, int) and epochs:
-                    percent = 88 + int(8 * epoch / epochs)
-            elif stage == "project_32":
-                percent = 98
-            elif stage == "project":
-                percent = 87
-            else:
-                percent = 55
-                if isinstance(epoch, int) and isinstance(epochs, int) and epochs:
-                    percent = 55 + int(30 * epoch / epochs)
-            _emit(
-                on_progress,
-                type="progress" if epoch else "log",
-                stage="project" if stage == "project_32" else ("train" if stage == "train_32" else stage),
-                level="info" if epoch else "debug",
-                percent=percent,
-                message=str(event.get("message") or "Training…"),
-                epoch=epoch,
-                epochs=epochs,
-                loss=event.get("loss"),
-            )
+            _emit_fit_event(on_progress, event)
 
         fit_started = time.perf_counter()
         conn = ensure_connection(conn)
@@ -792,6 +786,7 @@ def increment_collection(
         )
         fit_ms = int((time.perf_counter() - fit_started) * 1000)
         elapsed_ms = int((time.perf_counter() - started) * 1000)
+        fit_stats = stats_of(fit_result)
         document_count = existing_docs + len(paths)
         changed = (
             "Encoder changed; every chunk was re-projected to 256-d."
@@ -808,6 +803,7 @@ def increment_collection(
                 f"Collection {corpus_id} is ready after incremental training. "
                 f"Reconstruction loss {fit_result.reconstruction_loss:.6f}. "
                 f"{changed} Fine-tune and project took {fit_ms} ms."
+                f"{ready_suffix(fit_stats)}"
             ),
         )
         return BuildResult(
@@ -821,6 +817,7 @@ def increment_collection(
             embedding_provider=embed_provider,
             embedding_model=embed_model,
             embedding_dim=embed_dim,
+            stats=fit_stats,
         )
     finally:
         conn.close()
@@ -938,7 +935,9 @@ def ask_collection(
         vectors, _stub = pipeline_embed_texts(texts, input_type="query")
         return vectors
 
+    retrieve_started = time.perf_counter()
     result = retrieve(question, resolved_corpus_id, embed_fn=embed_fn)
+    retrieval_ms = _stats_elapsed_ms(retrieve_started)
     payload = result_to_dict(result)
     payload["corpus_source"] = normalized_source
     payload["corpus_label"] = corpus_label
@@ -946,11 +945,22 @@ def ask_collection(
     payload["embedding_provider"] = embed_provider
     payload["embedding_model"] = embed_model
     hits = payload.get("hits") or []
+    answer_started = time.perf_counter()
     if selected_claude_model is not None:
         rewrite = rewrite_with_claude(question, hits, model=selected_claude_model)
     else:
         rewrite = rewrite_from_passages(question, hits)
+    answer_ms = _stats_elapsed_ms(answer_started)
+    stats = dict(payload.get("stats") or {})
+    stage_timings = dict(stats.get("timings_ms") or {})
+    stage_timings.pop("total", None)
+    stats["timings_ms"] = {
+        **stage_timings,
+        "retrieval": retrieval_ms,
+        "answer": answer_ms,
+    }
     payload.update(rewrite)
+    payload["stats"] = refresh_retrieval_summary(stats)
     payload["rewrite_provider"] = "claude" if use_claude else "qwen"
     elapsed_ms = int((time.perf_counter() - started) * 1000)
     payload["elapsed_ms"] = elapsed_ms

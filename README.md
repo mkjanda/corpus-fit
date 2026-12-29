@@ -66,6 +66,15 @@ Incremental training continues from the saved autoencoder weights for that corpu
 
 The interface includes a developer log that records uploads, webpage crawls (engine used: headless Chromium vs HTML fallback, pages extracted, same-domain links discovered and followed, skipped URLs or budget stops), removals, page-limit checks, training progress, incremental training, retrieval steps, question counts, timings, and errors. Training records the reconstruction loss from comparing the forward-pass input matrix with the decoder reconstruction. A question records the nearest-neighbor 256-d candidate count and each kept hit's 256-d and 1500-d scores. On laptop and desktop widths (`960px` and wider), the log stays open in a bottom dock sized so 8–12 entries remain visible alongside the two-column workspace while long answers and cited passages scroll inside the answer panel. On phone widths (`<= 700px`), the log collapses by default into a compact bottom bar with a live latest-entry preview and expands into a scrollable drawer on demand. Verbosity is selectable (`error`, `warn`, `info`, `debug`). Choosing a level shows that level and every stricter one. Entries are color-coded by level. The log can be cleared.
 
+### Training and retrieval statistics
+
+`services/python/corpusfit/metrics.py` records read-only statistics and writes them to the `corpusfit.metrics` logger. The same statistics appear in the developer log and in the `corpusfit.fit` and `corpusfit.retrieve` CLI output.
+
+- **Training** reports the run configuration, per-epoch and final variance explained, the PCA ceiling at the same rank, relative weight change, dead and active ReLU units, how much the projected vectors share one direction, neighbor-preservation recall@10 and @100, and training and projection time. A warning is shown when variance explained is below 80% of PCA's or neighbor recall@100 is below 0.9.
+- **Retrieval** reports each filter's pass fraction, stage timings, 256-d score spread, each kept hit's margin above the 256-d cutoff and its rank in the 256-d ordering, the rank correlation between 256-d and full-vector scores, full-vector score percentiles, the keep cutoff, nonzero 256-d units in the question, and separate retrieval and answer times. A warning is shown when a filter stage returns nothing or a kept hit ranks in the bottom 10% of the 256-d candidates.
+
+Training statistics use fixed-size samples. They contain only aggregate numbers and configuration, and they do not change training or retrieval results.
+
 ## Stack
 
 - Next.js (React) frontend and API routes

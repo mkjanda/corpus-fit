@@ -31,6 +31,7 @@ export type TrainStreamEvent = {
   chunk_count?: number;
   elapsed_ms?: number;
   reconstruction_loss?: number;
+  stats?: Record<string, unknown>;
 };
 
 export function parseTrainStreamLine(line: string): TrainStreamEvent | null {
@@ -64,6 +65,11 @@ export function shouldLogTrainEvent(event: TrainStreamEvent): boolean {
     return false;
   }
   return Boolean(event.message);
+}
+
+/** The long fit-statistics summary belongs in the log, not the progress label. */
+export function isTrainStatsSummary(event: TrainStreamEvent): boolean {
+  return event.type === "log" && Boolean(event.stats);
 }
 
 export function embeddingProgressPercent(completed: number, total: number): number {
