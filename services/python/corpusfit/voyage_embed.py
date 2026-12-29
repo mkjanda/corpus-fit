@@ -30,6 +30,7 @@ from urllib.parse import urlparse
 
 from corpusfit.chunk import count_tokens
 from corpusfit.envfile import env_setting
+from corpusfit.jobs import cancellable_sleep, check_cancelled
 from corpusfit.qwen_embed import EmbeddingError
 
 VOYAGE_API_URL = "https://api.voyageai.com/v1/embeddings"
@@ -388,6 +389,7 @@ def _request_voyage_json(
 
     attempt = 0
     while True:
+        check_cancelled()
         request = urllib.request.Request(
             url,
             data=body,
@@ -413,7 +415,7 @@ def _request_voyage_json(
                         DEFAULT_INITIAL_BACKOFF_SECONDS * (2**attempt),
                     )
                 )
-                sleep_fn(delay)
+                cancellable_sleep(delay, sleep_fn)
                 attempt += 1
                 continue
             raise VoyageEmbeddingError(
@@ -425,7 +427,7 @@ def _request_voyage_json(
                     MAX_BACKOFF_SECONDS,
                     DEFAULT_INITIAL_BACKOFF_SECONDS * (2**attempt),
                 )
-                sleep_fn(delay)
+                cancellable_sleep(delay, sleep_fn)
                 attempt += 1
                 continue
             reason = _sanitize_error_detail(str(exc), api_key)

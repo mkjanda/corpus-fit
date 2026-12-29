@@ -43,6 +43,7 @@ from corpusfit.embed import (
     stub_embed_texts,
 )
 from corpusfit.envfile import env_setting
+from corpusfit.jobs import JobCancelled, check_cancelled
 from corpusfit.qwen_embed import (
     EmbeddingError,
     embed_batch_size,
@@ -278,6 +279,7 @@ def ingest_markdown(
             batch_chunks = list(islice(chunk_iter, batch_size))
             if not batch_chunks:
                 break
+            check_cancelled()
             batch_vectors = embedder([chunk.body for chunk in batch_chunks])
             if len(batch_chunks) != len(batch_vectors):
                 raise IngestError("chunk and embedding counts do not match")
@@ -293,11 +295,17 @@ def ingest_markdown(
             chunk_count=persisted_chunks,
             markdown_truncated=markdown_truncated,
         )
-    except Exception:
+    except Exception as exc:
         _safe_rollback(conn)
         # Clean up empty header rows if embedding failed before any chunk was persisted.
         # When chunks were already committed, keep them durably (vector_256 stays NULL).
-        if persisted_chunks == 0 and document_id is not None:
+        # A cancelled job always discards its partial document.
+        if (persisted_chunks == 0 or isinstance(exc, JobCancelled)) and document_id is not None:
+            if isinstance(exc, JobCancelled):
+                try:
+                    _refresh_conn()
+                except Exception:
+                    logger.warning("could not reconnect to discard cancelled document")
             _cleanup_empty_document(
                 conn,
                 document_id,
@@ -670,6 +678,22 @@ def _cleanup_empty_document(
         conn.commit()
     except Exception:
         _safe_rollback(conn)
+
+
+def delete_documents(conn, corpus_id: int, document_ids: Sequence[int]) -> None:
+    """Delete documents (and their chunks) from one user corpus."""
+    assert_mutable_corpus_id(corpus_id, action="modified")
+    if not document_ids:
+        return
+    mark = _param(conn)
+    placeholders = ", ".join(mark for _ in document_ids)
+    with conn.cursor() as cursor:
+        cursor.execute(
+            f"DELETE FROM documents WHERE corpus_id = {mark} "
+            f"AND corpus_id != {BRITANNICA_CORPUS_ID} AND id IN ({placeholders})",
+            (corpus_id, *document_ids),
+        )
+    conn.commit()
 
 
 def encoder_root() -> Path:
