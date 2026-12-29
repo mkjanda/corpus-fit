@@ -500,7 +500,7 @@ class IngestHelperTests(unittest.TestCase):
                     ],
                     3,
                 )
-                load_md.side_effect = [(p.name, "# Doc\n\nBody.\n") for p in (a, b, c)]
+                load_md.side_effect = [(p.name, f"# Doc\n\nBody of {p.stem}.\n") for p in (a, b, c)]
                 ingest.side_effect = [
                     IngestResult(corpus_id=7, document_id=1, filename="novel.md", chunk_count=3),
                     IngestResult(corpus_id=7, document_id=2, filename="notes.md", chunk_count=2),

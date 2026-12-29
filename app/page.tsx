@@ -58,6 +58,9 @@ import {
 import {
   abortOnPageHide,
   createEmbeddingProgressStore,
+  formatDuplicateReport,
+  parseDuplicateReport,
+  type DuplicateReport,
   trainStartErrorMessage,
   isEmbeddingProgressEvent,
   isHeartbeatEvent,
@@ -250,6 +253,7 @@ export default function HomePage() {
   const [hitEmbeddingDim, setHitEmbeddingDim] = useState<number | null>(null);
   const [askError, setAskError] = useState("");
   const [trainError, setTrainError] = useState("");
+  const [duplicateReport, setDuplicateReport] = useState<DuplicateReport | null>(null);
   const [fileError, setFileError] = useState("");
   const [health, setHealth] = useState<Health | null>(null);
   const [quota, setQuota] = useState<Quota>({
@@ -844,6 +848,7 @@ export default function HomePage() {
     setProgress(2);
     setProgressMessage("Starting training…");
     embeddingProgressStore.reset();
+    setDuplicateReport(null);
     append("info", "train", `Train started for ${files.length} file(s), ${pageTotal} pages.`);
     const started = performance.now();
     const controller = new AbortController();
@@ -907,6 +912,10 @@ export default function HomePage() {
           if (typeof event.percent === "number") {
             const nextPct = event.percent;
             setProgress((prev) => (prev === nextPct ? prev : nextPct));
+          }
+          const duplicates = parseDuplicateReport(event.duplicates);
+          if (duplicates) {
+            setDuplicateReport(duplicates);
           }
           if (shouldLogTrainEvent(event) && event.message) {
             if (!isTrainStatsSummary(event)) {
@@ -993,6 +1002,7 @@ export default function HomePage() {
     setProgress(2);
     setProgressMessage("Starting incremental training…");
     embeddingProgressStore.reset();
+    setDuplicateReport(null);
     append(
       "info",
       "train",
@@ -1065,6 +1075,10 @@ export default function HomePage() {
           if (typeof event.percent === "number") {
             const nextPct = event.percent;
             setProgress((prev) => (prev === nextPct ? prev : nextPct));
+          }
+          const duplicates = parseDuplicateReport(event.duplicates);
+          if (duplicates) {
+            setDuplicateReport(duplicates);
           }
           if (shouldLogTrainEvent(event) && event.message) {
             if (!isTrainStatsSummary(event)) {
@@ -1673,6 +1687,11 @@ export default function HomePage() {
                   )}
                 </div>
                 <EmbeddingProgressBar store={embeddingProgressStore} />
+                {duplicateReport && duplicateReport.removedChunks > 0 && !trainError ? (
+                  <p className="banner duplicate-report" role="status" data-duplicate-report="">
+                    {formatDuplicateReport(duplicateReport)}
+                  </p>
+                ) : null}
                 <div className="progress-block" aria-live="polite">
                   <div className="meter-label">
                     <span>Training progress</span>

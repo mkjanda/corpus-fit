@@ -32,7 +32,60 @@ export type TrainStreamEvent = {
   elapsed_ms?: number;
   reconstruction_loss?: number;
   stats?: Record<string, unknown>;
+  duplicates?: unknown;
 };
+
+export type DuplicateReport = {
+  totalChunks: number;
+  removedChunks: number;
+  exactChunks: number;
+  nearChunks: number;
+  skippedDocuments: number;
+};
+
+function countOf(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0
+    ? Math.trunc(value)
+    : null;
+}
+
+/** Read the duplicate-chunk report attached to a training event. */
+export function parseDuplicateReport(value: unknown): DuplicateReport | null {
+  if (!value || typeof value !== "object") {
+    return null;
+  }
+  const raw = value as Record<string, unknown>;
+  const totalChunks = countOf(raw.total_chunks);
+  const removedChunks = countOf(raw.removed_chunks);
+  if (totalChunks === null || removedChunks === null || removedChunks > totalChunks) {
+    return null;
+  }
+  return {
+    totalChunks,
+    removedChunks,
+    exactChunks: countOf(raw.exact_chunks) ?? 0,
+    nearChunks: countOf(raw.near_chunks) ?? 0,
+    skippedDocuments: countOf(raw.skipped_documents) ?? 0,
+  };
+}
+
+/** Describe how many duplicate chunks were skipped before embedding. */
+export function formatDuplicateReport(report: DuplicateReport): string {
+  const n = (value: number) => value.toLocaleString("en-US");
+  if (report.removedChunks === 0) {
+    return `No duplicate chunks found in ${n(report.totalChunks)} ${report.totalChunks === 1 ? "chunk" : "chunks"}.`;
+  }
+  const share = report.totalChunks > 0 ? (report.removedChunks / report.totalChunks) * 100 : 0;
+  const percent = share > 0 && share < 1 ? "<1" : String(Math.round(share));
+  const unit = report.removedChunks === 1 ? "duplicate chunk" : "duplicate chunks";
+  let text =
+    `Removed ${n(report.removedChunks)} ${unit} of ${n(report.totalChunks)} (${percent}%) before embedding: ` +
+    `${n(report.exactChunks)} exact, ${n(report.nearChunks)} near.`;
+  if (report.skippedDocuments > 0) {
+    text += ` ${n(report.skippedDocuments)} fully duplicated ${report.skippedDocuments === 1 ? "document was" : "documents were"} skipped.`;
+  }
+  return text;
+}
 
 export const EMBEDDING_JOB_BUSY_MESSAGE =
   "Another embedding job is already running for this browser session or network. " +

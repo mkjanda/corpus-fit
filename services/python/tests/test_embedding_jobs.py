@@ -203,7 +203,10 @@ class CancellationTests(unittest.TestCase):
             patch("corpusfit.pipeline.ensure_document_page_count"),
             patch("corpusfit.pipeline.ensure_chunks_vector_full"),
             patch("corpusfit.pipeline.encoder_dir", return_value=root),
-            patch("corpusfit.pipeline.measure_files", return_value=([count, count], 2)),
+            patch(
+                "corpusfit.pipeline.measure_files",
+                return_value=([count, SimpleNamespace(**{**vars(count), "markdown": "# B\n\nOther."})], 2),
+            ),
             patch("corpusfit.pipeline.ingest_markdown", side_effect=ingest),
             patch("corpusfit.pipeline.corpus_session_id", return_value="s1"),
             patch("corpusfit.pipeline.corpus_stored_page_count", return_value=1),

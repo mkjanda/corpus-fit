@@ -816,6 +816,13 @@ button:disabled {
   color: var(--error);
 }
 
+.banner.duplicate-report {
+  background: var(--bg-inset);
+  border-color: var(--border);
+  border-left: 3px solid var(--accent);
+  color: var(--fg);
+}
+
 .banner.warn {
   background: rgba(233, 185, 99, 0.1);
   border-color: rgba(233, 185, 99, 0.35);

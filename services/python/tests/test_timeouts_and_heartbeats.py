@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import random
 import sys
 import tempfile
 import threading
@@ -386,7 +387,11 @@ class PerChunkEmbeddingProgressTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tab = Path(tmp) / "entries.tab"
             # Dense 1-char tokens separated by tabs so actual chunks exceed the char/4 estimate.
-            rows = ["k\tv"] + [f"{i}\t" + " ".join(["x"] * 40) for i in range(40)]
+            rng = random.Random(7)
+            rows = ["k\tv"] + [
+                f"{i}\t" + " ".join(rng.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(40))
+                for i in range(40)
+            ]
             tab.write_text("\n".join(rows) + "\n", encoding="utf-8")
 
             convert_calls = 0
