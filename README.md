@@ -63,6 +63,16 @@ New documents are converted, chunked, and embedded, then stored under the existi
 
 Incremental training refits the PCA-256 projection on all old and new chunk embeddings for that corpus. If the projection changes, every chunk in that corpus is re-projected to 256 dimensions so retrieval stays consistent. A collection still fitted with a legacy autoencoder is converted to PCA-256.
 
+## Duplicate detection
+
+Before embedding, every upload is checked for repeated content within and across its documents. Incremental training also compares against the chunks already stored in the collection.
+
+- Exact duplicates match on a hash of the normalized words (case, spacing, and punctuation are ignored).
+- Near duplicates are found with MinHash over 3-word shingles and confirmed when the shingle sets have a Jaccard similarity of at least 0.8, or when at least 90% of a chunk's shingles occur in a short run of neighboring chunks. Chunks with fewer than 20 new words are only checked for exact matches.
+- Each chunk is compared on the text it adds after the previous chunk, so the chunker's 25% overlap is not treated as duplication.
+- Duplicate chunks are skipped and the training panel reports how many were removed. A document whose chunks are all duplicates is not stored.
+- An upload is rejected before embedding when more than 50% of its chunks are duplicates.
+
 ## Developer log
 
 The interface includes a developer log that records uploads, webpage crawls (engine used: headless Chromium vs HTML fallback, pages extracted, same-domain links discovered and followed, skipped URLs or budget stops), removals, page-limit checks, training progress, incremental training, retrieval steps, question counts, timings, and errors. Training records the PCA reconstruction loss. A question records the retrieval path, the candidate count, and each kept hit's 256-d and full-vector scores. On laptop and desktop widths (`960px` and wider), the log stays open in a bottom dock sized so 8–12 entries remain visible alongside the two-column workspace while long answers and cited passages scroll inside the answer panel. On phone widths (`<= 700px`), the log collapses by default into a compact bottom bar with a live latest-entry preview and expands into a scrollable drawer on demand. Verbosity is selectable (`error`, `warn`, `info`, `debug`). Choosing a level shows that level and every stricter one. Entries are color-coded by level. The log can be cleared.

@@ -4,6 +4,11 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Duplicate detection
+
+- Build and incremental training skip exact and near-duplicate chunks before embedding, using normalized hashes and MinHash over word shingles. Incremental training also checks against stored chunks. The chunker's overlap is excluded from the comparison.
+- The training panel reports how many duplicate chunks were removed. Uploads with more than 50% duplicate chunks are rejected.
+
 ### Embedding cancellation and job lock
 
 - Closing the browser or disconnecting cancels an in-progress build or incremental training job after a short grace period. The job stops before the next embedding batch. A cancelled build deletes its partial corpus; a cancelled increment removes only the documents it added.

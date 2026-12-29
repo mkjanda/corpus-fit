@@ -544,6 +544,38 @@ def corpus_document_count(conn, corpus_id: int) -> int:
     return int(row[0] if row else 0)
 
 
+def iter_corpus_chunk_texts(conn, corpus_id: int, *, batch_size: int = 1000):
+    """Yield ``(document_id, body, start_char, end_char)`` for a corpus in order."""
+    mark = _param(conn)
+    last_id = 0
+    while True:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT chunks.id, chunks.document_id, chunks.body, chunks.metadata FROM chunks "
+                "INNER JOIN documents ON documents.id = chunks.document_id "
+                f"WHERE documents.corpus_id = {mark} AND chunks.id > {mark} "
+                f"ORDER BY chunks.id LIMIT {int(batch_size)}",
+                (corpus_id, last_id),
+            )
+            rows = cursor.fetchall()
+        rows = list(rows or ())
+        for chunk_id, document_id, body, metadata in rows:
+            last_id = int(chunk_id)
+            if isinstance(body, (bytes, bytearray)):
+                body = body.decode("utf-8", "replace")
+            start = end = None
+            if metadata:
+                try:
+                    parsed = json.loads(metadata) if isinstance(metadata, (str, bytes, bytearray)) else metadata
+                    start, end = int(parsed["start_char"]), int(parsed["end_char"])
+                except (ValueError, TypeError, KeyError):
+                    start = end = None
+            yield int(document_id), str(body or ""), start, end
+        if len(rows) < batch_size:
+            break
+    conn.commit()
+
+
 def corpus_session_id(conn, corpus_id: int) -> str | None:
     """Return the session token stored on ``corpus_id``, or None."""
     mark = _param(conn)

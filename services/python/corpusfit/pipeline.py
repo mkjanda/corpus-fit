@@ -7,6 +7,7 @@ another session's documents.
 
 from __future__ import annotations
 
+from itertools import groupby
 import logging
 import math
 import time
@@ -27,9 +28,11 @@ from corpusfit.chunk import (
     DEFAULT_DOCUMENT_TYPE,
     document_type_label,
     estimate_chunk_count,
+    iter_chunks,
     max_tokens_for_document_type,
     normalize_document_type,
 )
+from corpusfit.dedupe import DocumentPlan, DuplicateDetector, DuplicateReport
 from corpusfit.embed import active_embedding_info
 from corpusfit.fit import FitError, encoder_dir, fine_tune_corpus, fit_corpus
 from corpusfit.ingest import (
@@ -48,6 +51,7 @@ from corpusfit.ingest import (
     ensure_document_page_count,
     ingest_markdown,
     is_protected_corpus_id,
+    iter_corpus_chunk_texts,
     load_cleaned_markdown,
     pipeline_embed_texts,
 )
@@ -110,6 +114,7 @@ class BuildResult:
     embedding_model: str = "stub"
     embedding_dim: int = EMBEDDING_DIM
     stats: dict = field(default_factory=dict, repr=False, compare=False)
+    duplicates: dict = field(default_factory=dict, repr=False, compare=False)
 
 
 def _voyage_project_suffix(voyage: object) -> str:
@@ -378,6 +383,89 @@ def _resolve_document_types(
     return resolved
 
 
+@dataclass
+class _PreparedDocument:
+    filename: str
+    markdown: str
+    convert_ms: int
+    plan: DocumentPlan
+
+
+def _prepare_documents(
+    paths: Sequence[Path],
+    counts: Sequence[PageCount],
+    document_types: Sequence[str],
+    on_progress: ProgressFn | None,
+    *,
+    stored: tuple[object, int] | None = None,
+) -> tuple[list[_PreparedDocument], DuplicateReport]:
+    """Convert every upload and mark duplicate chunks before any embedding."""
+    _emit(
+        on_progress,
+        type="progress",
+        stage="dedupe",
+        level="info",
+        percent=10,
+        message=f"Checking {len(paths)} file(s) for duplicate content.",
+    )
+    detector = DuplicateDetector()
+    if stored is not None:
+        conn, corpus_id = stored
+        rows = iter_corpus_chunk_texts(conn, corpus_id)
+        for _document_id, group in groupby(rows, key=lambda row: row[0]):
+            detector.add_stored_document(row[1:] for row in group)
+
+    prepared: list[_PreparedDocument] = []
+    for path, count, doc_type in zip(paths, counts, document_types):
+        check_cancelled()
+        convert_started = time.perf_counter()
+        filename, markdown = _load_or_reuse_markdown(path, count)
+        cleaned = markdown.replace("\r\n", "\n").replace("\r", "\n")
+        convert_ms = int((time.perf_counter() - convert_started) * 1000)
+        plan = detector.plan_document(cleaned, doc_type)
+        prepared.append(_PreparedDocument(filename, cleaned, convert_ms, plan))
+
+    report = detector.report()
+    if report.rejected:
+        raise IngestError(report.rejection_message())
+    _emit(
+        on_progress,
+        type="log",
+        stage="dedupe",
+        level="info",
+        message=report.summary(),
+        duplicates=report.to_dict(),
+    )
+    return prepared, report
+
+
+def _dedupe_ingest_kwargs(document: _PreparedDocument, doc_type: str) -> dict:
+    if not document.plan.skipped:
+        return {}
+    chunks = iter_chunks(document.markdown, document_type=doc_type)
+    return {"precomputed_chunks": document.plan.keep(chunks)}
+
+
+def _skip_duplicate_document(
+    document: _PreparedDocument,
+    index: int,
+    tracker: _EmbeddingProgressTracker,
+    on_progress: ProgressFn | None,
+) -> bool:
+    if not document.plan.fully_duplicate:
+        return False
+    tracker.record_file_done(index, 0)
+    _emit(
+        on_progress,
+        type="log",
+        stage="dedupe",
+        level="info",
+        message=f"Skipped {document.filename}: all {document.plan.chunk_count} chunks are duplicates.",
+    )
+    document.markdown = ""
+    return True
+
+
 def build_collection(
     paths: Sequence[Path],
     *,
@@ -431,6 +519,12 @@ def build_collection(
         message=f"Page check passed: {total_pages} of {PAGE_LIMIT} pages.",
     )
 
+    prepared, duplicates = _prepare_documents(paths, counts, resolved_types, on_progress)
+    skipped_pages = sum(
+        int(counts[i].pages or 0) for i, doc in enumerate(prepared) if doc.plan.fully_duplicate
+    )
+    total_pages -= skipped_pages
+
     embed_info = active_embedding_info(qwen_is_reachable=qwen_reachable)
     stub_used = bool(embed_info["stub"])
     embed_dim = int(embed_info["dim"])
@@ -464,6 +558,9 @@ def build_collection(
         for index, path in enumerate(paths):
             check_cancelled()
             doc_type = resolved_types[index]
+            document = prepared[index]
+            if _skip_duplicate_document(document, index, tracker, on_progress):
+                continue
             _emit(
                 on_progress,
                 type="progress",
@@ -472,10 +569,7 @@ def build_collection(
                 percent=10,
                 message=f"Converting and streaming {path.name} ({index + 1}/{len(paths)}).",
             )
-            convert_started = time.perf_counter()
-            filename, markdown = _load_or_reuse_markdown(path, counts[index])
-            cleaned = markdown.replace("\r\n", "\n").replace("\r", "\n")
-            convert_ms = int((time.perf_counter() - convert_started) * 1000)
+            filename, cleaned, convert_ms = document.filename, document.markdown, document.convert_ms
             tracker.refine_file_estimate(index, len(cleaned), doc_type)
             _emit(
                 on_progress,
@@ -501,6 +595,7 @@ def build_collection(
                 embed_fn=tracker.make_embed_fn(filename),
                 page_count=counts[index].pages,
                 on_log=_on_ingest_log,
+                **_dedupe_ingest_kwargs(document, doc_type),
             )
             embed_ms = int((time.perf_counter() - embed_started) * 1000)
             corpus_id = result.corpus_id
@@ -518,7 +613,8 @@ def build_collection(
                     f"embedded in {embed_ms} ms."
                 ),
             )
-            del markdown, cleaned
+            document.markdown = ""
+            del cleaned
         tracker.finish(chunk_count, last_filename)
         check_cancelled()
         if corpus_id is None:
@@ -565,7 +661,7 @@ def build_collection(
         )
         return BuildResult(
             corpus_id=corpus_id,
-            document_count=len(paths),
+            document_count=len(paths) - duplicates.skipped_documents,
             chunk_count=fit_result.chunk_count,
             page_count=total_pages,
             reconstruction_loss=fit_result.reconstruction_loss,
@@ -575,6 +671,7 @@ def build_collection(
             embedding_model=embed_model,
             embedding_dim=embed_dim,
             stats=fit_stats,
+            duplicates=duplicates.to_dict(),
         )
     except JobCancelled:
         if corpus_id is not None:
@@ -670,6 +767,13 @@ def increment_collection(
             ),
         )
 
+        prepared, duplicates = _prepare_documents(
+            paths, counts, resolved_types, on_progress, stored=(conn, corpus_id)
+        )
+        total_pages -= sum(
+            int(counts[i].pages or 0) for i, doc in enumerate(prepared) if doc.plan.fully_duplicate
+        )
+
         embed_info = active_embedding_info(qwen_is_reachable=qwen_reachable)
         stub_used = bool(embed_info["stub"])
         embed_dim = int(embed_info["dim"])
@@ -700,6 +804,9 @@ def increment_collection(
         for index, path in enumerate(paths):
             check_cancelled()
             doc_type = resolved_types[index]
+            document = prepared[index]
+            if _skip_duplicate_document(document, index, tracker, on_progress):
+                continue
             _emit(
                 on_progress,
                 type="progress",
@@ -711,10 +818,7 @@ def increment_collection(
                     f"({index + 1}/{len(paths)}) for collection {corpus_id}."
                 ),
             )
-            convert_started = time.perf_counter()
-            filename, markdown = _load_or_reuse_markdown(path, counts[index])
-            cleaned = markdown.replace("\r\n", "\n").replace("\r", "\n")
-            convert_ms = int((time.perf_counter() - convert_started) * 1000)
+            filename, cleaned, convert_ms = document.filename, document.markdown, document.convert_ms
             tracker.refine_file_estimate(index, len(cleaned), doc_type)
             _emit(
                 on_progress,
@@ -740,6 +844,7 @@ def increment_collection(
                 embed_fn=tracker.make_embed_fn(filename),
                 page_count=counts[index].pages,
                 on_log=_on_ingest_log,
+                **_dedupe_ingest_kwargs(document, doc_type),
             )
             embed_ms = int((time.perf_counter() - embed_started) * 1000)
             if result.corpus_id != corpus_id:
@@ -759,7 +864,8 @@ def increment_collection(
                     f"in {embed_ms} ms."
                 ),
             )
-            del markdown, cleaned
+            document.markdown = ""
+            del cleaned
         tracker.finish(new_chunks, last_filename)
         check_cancelled()
         if new_chunks == 0:
@@ -790,7 +896,7 @@ def increment_collection(
         fit_ms = int((time.perf_counter() - fit_started) * 1000)
         elapsed_ms = int((time.perf_counter() - started) * 1000)
         fit_stats = stats_of(fit_result)
-        document_count = existing_docs + len(paths)
+        document_count = existing_docs + len(paths) - duplicates.skipped_documents
         changed = (
             "PCA projection updated; every chunk was re-projected to 256-d."
             if fit_result.encoder_changed
@@ -821,6 +927,7 @@ def increment_collection(
             embedding_model=embed_model,
             embedding_dim=embed_dim,
             stats=fit_stats,
+            duplicates=duplicates.to_dict(),
         )
     except JobCancelled:
         if added_document_ids:
