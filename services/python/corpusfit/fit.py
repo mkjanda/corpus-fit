@@ -33,7 +33,7 @@ import argparse
 import json
 import os
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator, Sequence
 
@@ -56,6 +56,7 @@ from corpusfit.ingest import (
     ensure_chunks_vector_32,
     ensure_connection,
 )
+from corpusfit.metrics import FitMetrics, epoch_suffix, format_fit_stats, stats_of
 from corpusfit.project import (
     checkpoint_path,
     encoder_path,
@@ -99,6 +100,7 @@ class FitResult:
     stage: str = "256"
     vector_32_loss: float | None = None
     vector_32_encoder_path: Path | None = None
+    stats: dict = field(default_factory=dict, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -680,8 +682,20 @@ def fit_vector_32_corpus(
             )
 
         model = make_stepdown_32_autoencoder()
+        metrics = FitMetrics(
+            model,
+            vectors_256,
+            corpus_id=corpus_id,
+            corpus_chunks=len(chunk_ids),
+            epochs=epochs,
+            lr=lr,
+            batch_size=batch_size,
+            stage="32",
+            on_progress=on_progress,
+        )
 
         def _on_epoch(epoch: int, total: int, loss: float) -> None:
+            metrics.log_epoch(epoch, total, loss)
             if on_progress is None:
                 return
             on_progress(
@@ -692,7 +706,7 @@ def fit_vector_32_corpus(
                     "loss": loss,
                     "message": (
                         f"Stepdown 32-d epoch {epoch}/{total}: "
-                        f"reconstruction loss {loss:.6f}."
+                        f"reconstruction loss {loss:.6f}{epoch_suffix(model)}."
                     ),
                 }
             )
@@ -704,6 +718,7 @@ def fit_vector_32_corpus(
             batch_size=batch_size,
             on_epoch=_on_epoch,
         )
+        metrics.after_train()
         root = Path(encoder_root) if encoder_root is not None else encoder_dir()
         path_32 = stepdown_encoder_path(root, str(corpus_id), COARSE_DIM)
         model.save_checkpoint(stepdown_checkpoint_path(root, str(corpus_id), COARSE_DIM))
@@ -720,10 +735,12 @@ def fit_vector_32_corpus(
                     ),
                 }
             )
+        metrics.start_project()
         projected_32 = model.encode(vectors_256)
         write_conn = ensure_connection(conn)
         write_vector_32(write_conn, chunk_ids, projected_32, commit_every=commit_every)
         write_conn.commit()
+        stats = metrics.finish(vectors_256, projected_32)
         return FitResult(
             corpus_id=corpus_id,
             chunk_count=len(chunk_ids),
@@ -735,6 +752,7 @@ def fit_vector_32_corpus(
             stage="32",
             vector_32_loss=loss,
             vector_32_encoder_path=path_32,
+            stats=stats,
         )
     except Exception:
         _safe_rollback(write_conn)
@@ -846,8 +864,22 @@ def fine_tune_vector_32_corpus(
             normalize_input=model.normalize_input,
         )
         before.restore_encoder_weights(model)
+        metrics = FitMetrics(
+            model,
+            train_vectors,
+            corpus_id=corpus_id,
+            corpus_chunks=len(chunk_ids),
+            epochs=epochs,
+            lr=lr,
+            batch_size=batch_size,
+            stage="32",
+            incremental=True,
+            before=before,
+            on_progress=on_progress,
+        )
 
         def _on_epoch(epoch: int, total: int, loss: float) -> None:
+            metrics.log_epoch(epoch, total, loss)
             if on_progress is None:
                 return
             on_progress(
@@ -858,7 +890,7 @@ def fine_tune_vector_32_corpus(
                     "loss": loss,
                     "message": (
                         f"Incremental 32-d stepdown epoch {epoch}/{total}: "
-                        f"reconstruction loss {loss:.6f}."
+                        f"reconstruction loss {loss:.6f}{epoch_suffix(model)}."
                     ),
                 }
             )
@@ -870,6 +902,7 @@ def fine_tune_vector_32_corpus(
             batch_size=batch_size,
             on_epoch=_on_epoch,
         )
+        metrics.after_train()
         changed = encoder_weights_changed(before, model)
         path_32 = stepdown_encoder_path(root, str(corpus_id), COARSE_DIM)
         model.save_checkpoint(stepdown_checkpoint_path(root, str(corpus_id), COARSE_DIM))
@@ -894,10 +927,14 @@ def fine_tune_vector_32_corpus(
                     ),
                 }
             )
+        metrics.start_project()
         projected_32 = model.encode(project_vectors_256)
         write_conn = ensure_connection(conn)
         write_vector_32(write_conn, project_ids, projected_32, commit_every=commit_every)
         write_conn.commit()
+        stats = metrics.finish(
+            vectors_256, projected_32 if reproject_all or changed else None
+        )
         return FitResult(
             corpus_id=corpus_id,
             chunk_count=len(chunk_ids),
@@ -909,6 +946,7 @@ def fine_tune_vector_32_corpus(
             stage="32",
             vector_32_loss=loss,
             vector_32_encoder_path=path_32,
+            stats=stats,
         )
     except Exception:
         _safe_rollback(write_conn)
@@ -1162,7 +1200,21 @@ def fine_tune_corpus(
                 }
             )
 
+        metrics = FitMetrics(
+            model,
+            train_vectors,
+            corpus_id=corpus_id,
+            corpus_chunks=len(chunk_ids),
+            epochs=epochs,
+            lr=lr,
+            batch_size=batch_size,
+            incremental=True,
+            before=before,
+            on_progress=on_progress,
+        )
+
         def _on_epoch(epoch: int, total: int, loss: float) -> None:
+            metrics.log_epoch(epoch, total, loss)
             if on_progress is None:
                 return
             on_progress(
@@ -1173,7 +1225,7 @@ def fine_tune_corpus(
                     "loss": loss,
                     "message": (
                         f"Incremental epoch {epoch}/{total}: "
-                        f"reconstruction loss {loss:.6f}."
+                        f"reconstruction loss {loss:.6f}{epoch_suffix(model)}."
                     ),
                 }
             )
@@ -1185,6 +1237,7 @@ def fine_tune_corpus(
             batch_size=batch_size,
             on_epoch=_on_epoch,
         )
+        metrics.after_train()
         changed = encoder_weights_changed(before, model)
         path = encoder_path(root, str(corpus_id))
         model.save_checkpoint(checkpoint_path(root, str(corpus_id)))
@@ -1207,10 +1260,12 @@ def fine_tune_corpus(
             )
         if on_progress is not None:
             on_progress({"stage": "project", "message": project_message})
+        metrics.start_project()
         projected = model.encode(project_vectors_1500)
         write_conn = ensure_connection(conn)
         write_vector_256(write_conn, project_ids, projected, commit_every=commit_every)
         write_conn.commit()
+        stats = metrics.finish(vectors, projected if changed else None)
 
         vector_32_loss: float | None = None
         vector_32_path: Path | None = None
@@ -1230,6 +1285,7 @@ def fine_tune_corpus(
             )
             vector_32_loss = step32.reconstruction_loss
             vector_32_path = step32.encoder_path
+            stats["vector_32"] = stats_of(step32)
             stage = "both"
 
         return FitResult(
@@ -1243,6 +1299,7 @@ def fine_tune_corpus(
             stage=stage,
             vector_32_loss=vector_32_loss,
             vector_32_encoder_path=vector_32_path,
+            stats=stats,
         )
     except Exception:
         _safe_rollback(write_conn)
@@ -1303,8 +1360,19 @@ def fit_corpus(
                 }
             )
         model = Autoencoder(input_dim=input_dim)
+        metrics = FitMetrics(
+            model,
+            vectors,
+            corpus_id=corpus_id,
+            corpus_chunks=len(chunk_ids),
+            epochs=epochs,
+            lr=lr,
+            batch_size=batch_size,
+            on_progress=on_progress,
+        )
 
         def _on_epoch(epoch: int, total: int, loss: float) -> None:
+            metrics.log_epoch(epoch, total, loss)
             if on_progress is None:
                 return
             on_progress(
@@ -1315,7 +1383,7 @@ def fit_corpus(
                     "loss": loss,
                     "message": (
                         f"Training epoch {epoch}/{total}: "
-                        f"reconstruction loss {loss:.6f}."
+                        f"reconstruction loss {loss:.6f}{epoch_suffix(model)}."
                     ),
                 }
             )
@@ -1328,6 +1396,7 @@ def fit_corpus(
             batch_size=batch_size,
             on_epoch=_on_epoch,
         )
+        metrics.after_train()
         root = Path(encoder_root) if encoder_root is not None else encoder_dir()
         path = encoder_path(root, str(corpus_id))
         # Keep a trainable checkpoint so a later incremental run can resume.
@@ -1345,10 +1414,12 @@ def fit_corpus(
                     ),
                 }
             )
+        metrics.start_project()
         projected = model.encode(vectors)
         write_conn = ensure_connection(conn)
         write_vector_256(write_conn, chunk_ids, projected, commit_every=commit_every)
         write_conn.commit()
+        stats = metrics.finish(vectors, projected)
 
         vector_32_loss: float | None = None
         vector_32_path: Path | None = None
@@ -1367,6 +1438,7 @@ def fit_corpus(
             )
             vector_32_loss = step32.reconstruction_loss
             vector_32_path = step32.encoder_path
+            stats["vector_32"] = stats_of(step32)
             stage = "both"
 
         return FitResult(
@@ -1380,6 +1452,7 @@ def fit_corpus(
             stage=stage,
             vector_32_loss=vector_32_loss,
             vector_32_encoder_path=vector_32_path,
+            stats=stats,
         )
     except Exception:
         _safe_rollback(write_conn)
@@ -1658,7 +1731,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f" vector_32_loss={result.vector_32_loss:.6f}"
                 f" encoder_32={result.vector_32_encoder_path}"
             )
+        stats = stats_of(result)
+        if stats:
+            line += f" {format_fit_stats(stats)}"
         print(line)
+        stage_stats = [(result.stage if result.stage != "both" else "256", stats)]
+        if stats.get("vector_32"):
+            step_stats = stats["vector_32"]
+            print(f"corpus_id={result.corpus_id} stage=32 {format_fit_stats(step_stats)}")
+            stage_stats.append(("32", step_stats))
+        for stage_name, item in stage_stats:
+            for warning in item.get("warnings") or []:
+                print(f"warning: corpus_id={result.corpus_id} stage={stage_name} {warning}")
     return 0
 
 

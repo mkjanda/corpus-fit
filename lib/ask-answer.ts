@@ -85,3 +85,47 @@ export function formatAskAnswer(input: AskAnswerInput): string {
     : `${writer} was unavailable, so the answer is the re-ranked passage set.`;
   return `${passages}\n\n${fallback}`;
 }
+
+/** Retrieval diagnostics from the Python service's `stats` payload. */
+export type RetrievalStats = {
+  summary?: string;
+  warnings?: string[];
+  timings_ms?: Record<string, number>;
+  empty_reason?: string | null;
+  pass_fraction_32?: number | null;
+  pass_fraction_256?: number | null;
+  question_nonzero_256_units?: number;
+  scored_candidates?: number;
+  score_256_min?: number | null;
+  score_256_median?: number | null;
+  score_256_max?: number | null;
+  kept_margin_256?: (number | null)[];
+  kept_margin_256_min?: number | null;
+  kept_rank_256?: number[];
+  worst_kept_rank_256?: number | null;
+  rank_correlation?: number | null;
+  full_score_median?: number | null;
+  full_score_p99?: number | null;
+  keep_cutoff?: number | null;
+};
+
+/** Developer Log entries for one question's retrieval statistics. */
+export function retrievalStatsLogs(
+  stats: RetrievalStats | null | undefined,
+): { level: "info" | "warn"; message: string }[] {
+  if (!stats || typeof stats !== "object") {
+    return [];
+  }
+  const entries: { level: "info" | "warn"; message: string }[] = [];
+  if (typeof stats.summary === "string" && stats.summary.trim()) {
+    entries.push({ level: "info", message: `Retrieval stats: ${stats.summary.trim()}` });
+  }
+  if (Array.isArray(stats.warnings)) {
+    for (const warning of stats.warnings) {
+      if (typeof warning === "string" && warning.trim()) {
+        entries.push({ level: "warn", message: `Retrieval stats warning: ${warning.trim()}.` });
+      }
+    }
+  }
+  return entries;
+}

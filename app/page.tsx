@@ -47,10 +47,12 @@ import {
   type ClaudeModelId,
 } from "@/lib/claude-models";
 import type { LogEntry, LogLevel } from "@/lib/log";
+import { retrievalStatsLogs } from "@/lib/ask-answer";
 import {
   createEmbeddingProgressStore,
   isEmbeddingProgressEvent,
   isHeartbeatEvent,
+  isTrainStatsSummary,
   parseTrainStreamLine,
   shouldLogTrainEvent,
   type EmbeddingProgressStore,
@@ -814,7 +816,9 @@ export default function HomePage() {
             setProgress((prev) => (prev === nextPct ? prev : nextPct));
           }
           if (shouldLogTrainEvent(event) && event.message) {
-            setProgressMessage(event.message);
+            if (!isTrainStatsSummary(event)) {
+              setProgressMessage(event.message);
+            }
             append(event.level || "info", event.stage || "train", event.message);
           }
           if (event.type === "error") {
@@ -957,7 +961,9 @@ export default function HomePage() {
             setProgress((prev) => (prev === nextPct ? prev : nextPct));
           }
           if (shouldLogTrainEvent(event) && event.message) {
-            setProgressMessage(event.message);
+            if (!isTrainStatsSummary(event)) {
+              setProgressMessage(event.message);
+            }
             append(event.level || "info", event.stage || "train", event.message);
           }
           if (event.type === "error") {
@@ -1103,6 +1109,9 @@ export default function HomePage() {
         "retrieve",
         `Retrieval [${targetLabel}] (${retrievalPath}) — ${stageSummary}, kept ${retrieval.kept ?? "?"}, provider=${retrieval.embeddingProvider || (retrieval.stubEmbeddings ? "stub" : "qwen")} (${retrievedDim}-d), stub=${Boolean(retrieval.stubEmbeddings)} in ${Math.round(performance.now() - started)} ms.`,
       );
+      for (const entry of retrievalStatsLogs(retrieval.stats)) {
+        append(entry.level, "retrieve", entry.message);
+      }
       for (const hit of payload.hits || []) {
         const coarsePart =
           typeof hit.similarity_32 === "number"

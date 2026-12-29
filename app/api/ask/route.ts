@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { cookies } from "next/headers";
-import { formatAskAnswer, type AskHit } from "@/lib/ask-answer";
+import { formatAskAnswer, type AskHit, type RetrievalStats } from "@/lib/ask-answer";
 import { ClaudeModelError, parseClaudeModel } from "@/lib/claude-models";
 import {
   AskTargetError,
@@ -131,6 +131,7 @@ export async function POST(request: Request) {
       rewrite_model?: string | null;
       rewrite_provider?: string;
       rewrite_fallback?: string | null;
+      stats?: RetrievalStats | null;
     };
     if (!response.ok) {
       return attachSession(
@@ -200,6 +201,7 @@ export async function POST(request: Request) {
           rewriteModel: payload.rewrite_model || null,
           rewriteFallback: payload.rewrite_fallback || null,
           elapsedMs: payload.elapsed_ms ?? Date.now() - embedStarted,
+          stats: payload.stats && typeof payload.stats === "object" ? payload.stats : null,
         },
       }),
     );

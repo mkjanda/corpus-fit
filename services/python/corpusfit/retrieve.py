@@ -50,7 +50,8 @@ import argparse
 import json
 import logging
 import sys
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Sequence
 
@@ -79,6 +80,15 @@ from corpusfit.fit import (
     parse_vector,
 )
 from corpusfit.ingest import IngestError, _param, connect
+from corpusfit.metrics import (
+    finalize_retrieval_stats,
+    format_retrieval_stats,
+    new_retrieval_stats,
+    ranking_stats,
+    safely,
+    stats_of,
+    timed,
+)
 from corpusfit.project import (
     encoder_input_dim,
     encoder_output_dim,
@@ -241,6 +251,7 @@ class RetrieveResult:
     coarse_threshold: float | None = None
     manifold_threshold: float = MANIFOLD_COSINE_MIN
     fallback_reason: str | None = None
+    stats: dict = field(default_factory=dict, repr=False, compare=False)
 
 
 def normalize_question(question: str) -> str:
@@ -847,6 +858,7 @@ def embed_and_project_question(
     chunks: Sequence[MarkdownChunk],
     encoder_file: Path,
     embed_fn=None,
+    stats: dict | None = None,
 ) -> list[QuestionChunk]:
     """Embed question chunks with the active provider and project them to 256-d.
 
@@ -864,7 +876,8 @@ def embed_and_project_question(
         raise RetrieveError(str(exc)) from exc
     embedder = embed_fn or embed_texts
     try:
-        raw_vectors = embedder([chunk.body for chunk in chunks])
+        with timed(stats, "embed"):
+            raw_vectors = embedder([chunk.body for chunk in chunks])
     except EmbeddingError as exc:
         raise RetrieveError(str(exc)) from exc
     matrix_1500 = np.asarray(raw_vectors, dtype=np.float64)
@@ -874,11 +887,16 @@ def embed_and_project_question(
             f"expected ({len(chunks)}, {expected_dim}) to match this collection's saved encoder"
         )
     try:
-        matrix_256 = project_vectors(encoder_file, matrix_1500)
+        with timed(stats, "project_256"):
+            matrix_256 = project_vectors(encoder_file, matrix_1500)
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         raise RetrieveError(str(exc)) from exc
     if matrix_256.shape != (len(chunks), MANIFOLD_DIM):
         raise RetrieveError("encoder projection is not 256-dimensional")
+    if stats is not None:
+        stats["question_nonzero_256_units"] = float(
+            np.count_nonzero(matrix_256, axis=1).mean()
+        )
     projected: list[QuestionChunk] = []
     for chunk, vector_1500, vector_256 in zip(chunks, matrix_1500, matrix_256):
         projected.append(
@@ -1003,9 +1021,13 @@ def _rank_candidates_full(
     coarse_threshold: float | None = None,
     similarity_32_by_id: dict[int, float] | None = None,
     fallback_reason: str | None = None,
+    stats: dict | None = None,
 ) -> RetrieveResult:
     """Score surviving 256-d candidates on their full vectors and apply dropoff."""
+    if stats is None:
+        stats = new_retrieval_stats()
     if not candidates_256:
+        stats["empty_reason"] = "no_256d_candidates"
         return RetrieveResult(
             corpus_id=corpus_id,
             question=question,
@@ -1019,27 +1041,43 @@ def _rank_candidates_full(
             coarse_threshold=coarse_threshold,
             manifold_threshold=manifold_threshold,
             fallback_reason=fallback_reason,
+            stats=stats,
         )
 
     candidate_ids = [chunk_id for chunk_id, _score in candidates_256]
     question_dim = int(question_chunks[0].vector_1500.shape[0])
-    vectors_1500 = load_chunk_vectors_1500(
-        conn, candidate_ids, expected_dim=question_dim
-    )
-    question_1500 = np.vstack([chunk.vector_1500 for chunk in question_chunks])
-    candidate_matrix = np.asarray(
-        [vectors_1500[chunk_id] for chunk_id in candidate_ids], dtype=np.float64
-    )
+    with timed(stats, "load_full"):
+        vectors_1500 = load_chunk_vectors_1500(
+            conn, candidate_ids, expected_dim=question_dim
+        )
+        question_1500 = np.vstack([chunk.vector_1500 for chunk in question_chunks])
+        candidate_matrix = np.asarray(
+            [vectors_1500[chunk_id] for chunk_id in candidate_ids], dtype=np.float64
+        )
     del vectors_1500
-    scores_1500 = _refine_top_scores(
-        batched_max_cosine_against_questions(candidate_matrix, question_1500),
-        candidate_matrix,
-        question_1500,
+    with timed(stats, "score_full"):
+        scores_1500 = _refine_top_scores(
+            batched_max_cosine_against_questions(candidate_matrix, question_1500),
+            candidate_matrix,
+            question_1500,
+        )
+        del candidate_matrix
+        # Highest full-vector cosine first. Chunk id breaks ties so order is stable.
+        order = np.lexsort((np.asarray(candidate_ids, dtype=np.int64), -scores_1500))
+        keep = keep_count_from_dropoff(scores_1500[order].tolist())
+    stats.update(
+        safely(
+            "ranking",
+            lambda: ranking_stats(
+                candidate_ids,
+                np.asarray([score for _cid, score in candidates_256], dtype=np.float64),
+                scores_1500,
+                order[:keep],
+                manifold_threshold,
+            ),
+            {},
+        )
     )
-    del candidate_matrix
-    # Highest full-vector cosine first. Chunk id breaks ties so order is stable.
-    order = np.lexsort((np.asarray(candidate_ids, dtype=np.int64), -scores_1500))
-    keep = keep_count_from_dropoff(scores_1500[order].tolist())
     similarity_256 = {chunk_id: score for chunk_id, score in candidates_256}
     kept: list[RetrievedChunk] = []
     for row in order[:keep].tolist():
@@ -1074,6 +1112,7 @@ def _rank_candidates_full(
         coarse_threshold=coarse_threshold,
         manifold_threshold=manifold_threshold,
         fallback_reason=fallback_reason,
+        stats=stats,
     )
 
 
@@ -1133,6 +1172,7 @@ def retrieve(
         else default_tiered_manifold_cosine_min()
     )
 
+    started = time.perf_counter()
     cleaned = normalize_question(question)
     markdown_chunks = chunk_question(
         cleaned,
@@ -1155,14 +1195,16 @@ def retrieve(
             f"in this environment yet (missing encoder {resolved_encoder.name} or indexed "
             "passages in corpus #1). Load the Britannica corpus and encoder files to query it."
         )
+    stats = new_retrieval_stats()
     question_chunks = embed_and_project_question(
-        markdown_chunks, resolved_encoder, embed_fn=embed_fn
+        markdown_chunks, resolved_encoder, embed_fn=embed_fn, stats=stats
     )
 
     owns_connection = connection is None
     conn = connection or connect()
     try:
-        total_256, total_32, has_vector_32_col = count_corpus_chunks(conn, corpus_id)
+        with timed(stats, "count_chunks"):
+            total_256, total_32, has_vector_32_col = count_corpus_chunks(conn, corpus_id)
         if total_256 == 0:
             if corpus_id == BRITANNICA_CORPUS_ID:
                 raise RetrieveError(
@@ -1206,9 +1248,10 @@ def retrieve(
 
             if fallback_reason is None:
                 try:
-                    question_chunks_32 = project_question_to_32(
-                        question_chunks, resolved_stepdown_encoder
-                    )
+                    with timed(stats, "project_32"):
+                        question_chunks_32 = project_question_to_32(
+                            question_chunks, resolved_stepdown_encoder
+                        )
                 except RetrieveError as exc:
                     fallback_reason = (
                         f"corpus {corpus_id} has {total_256} chunks "
@@ -1217,16 +1260,18 @@ def retrieve(
                         f"256-d retrieval (>= {resolved_manifold_threshold:.2f})"
                     )
                 else:
-                    coarse_candidates = filter_corpus_vector_32_sql(
-                        conn,
-                        corpus_id,
-                        question_chunks_32,
-                        threshold=resolved_coarse_threshold,
-                    )
+                    with timed(stats, "filter_32"):
+                        coarse_candidates = filter_corpus_vector_32_sql(
+                            conn,
+                            corpus_id,
+                            question_chunks_32,
+                            threshold=resolved_coarse_threshold,
+                        )
                     coarse_ids = [cid for cid, _score in coarse_candidates]
                     similarity_32_by_id = {cid: score for cid, score in coarse_candidates}
                     if not coarse_ids:
-                        return RetrieveResult(
+                        stats["empty_reason"] = "no_32d_candidates"
+                        result = RetrieveResult(
                             corpus_id=corpus_id,
                             question=cleaned,
                             question_chunks=tuple(question_chunks_32),
@@ -1239,14 +1284,18 @@ def retrieve(
                             coarse_threshold=resolved_coarse_threshold,
                             manifold_threshold=resolved_tiered_manifold_threshold,
                             fallback_reason=None,
+                            stats=stats,
                         )
-                    candidates_256, by_id = filter_candidates_vector_256_sql(
-                        conn,
-                        coarse_ids,
-                        question_chunks_32,
-                        threshold=resolved_tiered_manifold_threshold,
-                    )
-                    return _rank_candidates_full(
+                        finalize_retrieval_stats(stats, result, started)
+                        return result
+                    with timed(stats, "filter_256"):
+                        candidates_256, by_id = filter_candidates_vector_256_sql(
+                            conn,
+                            coarse_ids,
+                            question_chunks_32,
+                            threshold=resolved_tiered_manifold_threshold,
+                        )
+                    result = _rank_candidates_full(
                         conn,
                         corpus_id=corpus_id,
                         question=cleaned,
@@ -1260,16 +1309,20 @@ def retrieve(
                         coarse_threshold=resolved_coarse_threshold,
                         similarity_32_by_id=similarity_32_by_id,
                         fallback_reason=None,
+                        stats=stats,
                     )
+                    finalize_retrieval_stats(stats, result, started)
+                    return result
 
             LOGGER.warning("%s", fallback_reason)
-            candidates_256, by_id = filter_corpus_vector_256_sql(
-                conn,
-                corpus_id,
-                question_chunks,
-                threshold=resolved_manifold_threshold,
-            )
-            return _rank_candidates_full(
+            with timed(stats, "filter_256"):
+                candidates_256, by_id = filter_corpus_vector_256_sql(
+                    conn,
+                    corpus_id,
+                    question_chunks,
+                    threshold=resolved_manifold_threshold,
+                )
+            result = _rank_candidates_full(
                 conn,
                 corpus_id=corpus_id,
                 question=cleaned,
@@ -1282,29 +1335,33 @@ def retrieve(
                 coarse_candidate_count=None,
                 coarse_threshold=None,
                 fallback_reason=fallback_reason,
+                stats=stats,
             )
+            finalize_retrieval_stats(stats, result, started)
+            return result
 
         # chunk_count <= tiered_chunk_threshold: skip 32-d, use 256-d (>= 0.45) -> full.
-        (
-            chunk_ids,
-            document_ids,
-            bodies,
-            metadata_rows,
-            corpus_256,
-        ) = load_corpus_vector_256(conn, corpus_id)
-        by_id = {
-            chunk_id: (document_id, body, metadata)
-            for chunk_id, document_id, body, metadata in zip(
-                chunk_ids, document_ids, bodies, metadata_rows
+        with timed(stats, "filter_256"):
+            (
+                chunk_ids,
+                document_ids,
+                bodies,
+                metadata_rows,
+                corpus_256,
+            ) = load_corpus_vector_256(conn, corpus_id)
+            by_id = {
+                chunk_id: (document_id, body, metadata)
+                for chunk_id, document_id, body, metadata in zip(
+                    chunk_ids, document_ids, bodies, metadata_rows
+                )
+            }
+            candidates_256 = filter_manifold_candidates(
+                question_chunks,
+                chunk_ids,
+                corpus_256,
+                threshold=resolved_manifold_threshold,
             )
-        }
-        candidates_256 = filter_manifold_candidates(
-            question_chunks,
-            chunk_ids,
-            corpus_256,
-            threshold=resolved_manifold_threshold,
-        )
-        return _rank_candidates_full(
+        result = _rank_candidates_full(
             conn,
             corpus_id=corpus_id,
             question=cleaned,
@@ -1317,7 +1374,10 @@ def retrieve(
             coarse_candidate_count=None,
             coarse_threshold=None,
             fallback_reason=None,
+            stats=stats,
         )
+        finalize_retrieval_stats(stats, result, started)
+        return result
     finally:
         if owns_connection:
             conn.close()
@@ -1370,6 +1430,7 @@ def result_to_dict(result: RetrieveResult) -> dict:
             }
             for hit in result.hits
         ],
+        "stats": stats_of(result),
     }
 
 
@@ -1456,6 +1517,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"corpus_chunks={result.corpus_chunk_count} "
         f"{stage_summary} keep={result.keep_count}"
     )
+    stats = stats_of(result)
+    if stats:
+        print(f"stats {format_retrieval_stats(stats)}")
+        for warning in stats.get("warnings") or []:
+            print(f"warning: {warning}", file=sys.stderr)
     for rank, hit in enumerate(result.hits, start=1):
         preview = " ".join(hit.body.split())
         if len(preview) > 120:

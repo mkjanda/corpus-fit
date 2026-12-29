@@ -4,6 +4,12 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Training and retrieval statistics
+
+- Added `services/python/corpusfit/metrics.py` and the `corpusfit.metrics` logger. Every 256-d and 32-d fit records run configuration, variance explained per epoch and at the end, the PCA baseline, weight changes, ReLU activity, projected-vector anisotropy, neighbor-preservation recall, and timings in `FitResult.stats`.
+- `RetrieveResult.stats` records filter pass fractions, stage timings, candidate score summaries, kept-hit 256-d ranks and margins, rank correlation, full-vector score percentiles, and the reason for an empty result. `/ask` adds separate retrieval and answer times.
+- Statistics appear in the developer log, the `/collections/build` and `/collections/increment` done events, and the fit and retrieve CLI output, with warnings for weak encoders and empty or strained filters.
+
 ### Claude answer generation
 
 - Added `services/python/corpusfit/claude_chat.py`. When `CLAUDE_API_KEY` is set in the process environment or repo-root `.env.local`, the ask path sends the existing answer prompt to Claude's Messages API. Local Qwen chat remains the provider when the key is absent. The key is never logged or returned.
