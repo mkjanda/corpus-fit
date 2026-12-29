@@ -4,6 +4,13 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### 2500-page upload limit and text-based crawl limit
+
+- Raised the per-collection upload limit from `200` to `2500` pages in `lib/limits.ts` and `services/python/corpusfit/pages.py`. The page UI, Python progress messages, and `/pages` response follow those constants.
+- Raised the multipart limits on `/pages`, `/chunk-counts`, `/collections/build`, and `/collections/increment` from Starlette's default of 1,000 files to 2,500.
+- The web crawler's limit now counts pages of text (3,000 characters each, at least one per web page) and accepts up to `2500`. `remaining_page_budget` still follows the `2500`-page collection limit.
+- Raised the default and maximum crawl depth from `2` and `5` to `2500`. The total crawl timeout now scales at 3 seconds per text page, from `45` seconds up to `7500` seconds (previously `45`, at most `120`).
+
 ### Duplicate detection
 
 - Build and incremental training skip exact and near-duplicate chunks before embedding, using normalized hashes and MinHash over word shingles. Incremental training also checks against stored chunks. The chunker's overlap is excluded from the comparison.

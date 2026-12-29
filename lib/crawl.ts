@@ -1,7 +1,10 @@
 import { PAGE_LIMIT } from "./limits";
 
+/** Crawl page counts are estimated text pages, the same unit as PAGE_LIMIT. */
+export const CRAWL_PAGE_LIMIT = 2500;
 export const DEFAULT_CRAWL_MAX_PAGES = 10;
-export const DEFAULT_CRAWL_MAX_DEPTH = 2;
+export const CRAWL_MAX_DEPTH = CRAWL_PAGE_LIMIT;
+export const DEFAULT_CRAWL_MAX_DEPTH = CRAWL_MAX_DEPTH;
 
 export type CrawlEngine = "playwright" | "html-fallback";
 
@@ -90,20 +93,24 @@ export function validateCrawlRequest(raw: unknown): NormalizedCrawlRequest {
   const crawlSameDomain =
     body.crawlSameDomain === undefined ? true : Boolean(body.crawlSameDomain);
 
-  let maxPages = crawlSameDomain ? DEFAULT_CRAWL_MAX_PAGES : 1;
+  let maxPages = crawlSameDomain ? DEFAULT_CRAWL_MAX_PAGES : CRAWL_PAGE_LIMIT;
   if (body.maxPages !== undefined && body.maxPages !== null && body.maxPages !== "") {
     const parsed = Number(body.maxPages);
-    if (!Number.isInteger(parsed) || parsed < 1 || parsed > PAGE_LIMIT) {
-      throw new CrawlValidationError(`maxPages must be an integer between 1 and ${PAGE_LIMIT}.`);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > CRAWL_PAGE_LIMIT) {
+      throw new CrawlValidationError(
+        `maxPages must be an integer between 1 and ${CRAWL_PAGE_LIMIT}.`,
+      );
     }
-    maxPages = crawlSameDomain ? parsed : 1;
+    maxPages = crawlSameDomain ? parsed : CRAWL_PAGE_LIMIT;
   }
 
   let maxDepth = crawlSameDomain ? DEFAULT_CRAWL_MAX_DEPTH : 0;
   if (body.maxDepth !== undefined && body.maxDepth !== null && body.maxDepth !== "") {
     const parsed = Number(body.maxDepth);
-    if (!Number.isInteger(parsed) || parsed < 0 || parsed > 5) {
-      throw new CrawlValidationError("maxDepth must be an integer between 0 and 5.");
+    if (!Number.isInteger(parsed) || parsed < 0 || parsed > CRAWL_MAX_DEPTH) {
+      throw new CrawlValidationError(
+        `maxDepth must be an integer between 0 and ${CRAWL_MAX_DEPTH}.`,
+      );
     }
     maxDepth = crawlSameDomain ? parsed : 0;
   }

@@ -14,11 +14,18 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from pydantic import ValidationError  # noqa: E402
+
 from corpusfit.app import CrawlRequest, crawl_http  # noqa: E402
 from corpusfit.crawl import (  # noqa: E402
+    CRAWL_PAGE_LIMIT,
+    DEFAULT_MAX_DEPTH,
+    DEFAULT_TOTAL_TIMEOUT_S,
+    MAX_TOTAL_TIMEOUT_S,
     CrawlError,
     SSRFError,
     crawl_site,
+    crawl_timeout_for,
     extract_from_html,
     format_page_markdown,
     is_non_html_asset,
@@ -27,7 +34,7 @@ from corpusfit.crawl import (  # noqa: E402
     url_to_filename,
     validate_public_url,
 )
-from corpusfit.pages import CHARS_PER_PAGE  # noqa: E402
+from corpusfit.pages import CHARS_PER_PAGE, PAGE_LIMIT  # noqa: E402
 
 
 def _playwright_chromium_available() -> bool:
@@ -473,6 +480,55 @@ class CrawlBehaviorTests(unittest.TestCase):
             crawl_http(CrawlRequest(url="http://127.0.0.1:8000/health"))
         self.assertEqual(ctx.exception.status_code, 400)
         self.assertIn("loopback", str(ctx.exception.detail).lower())
+
+    def _fake_crawl(self, body_chars: int, **kwargs):
+        def fetch(url: str, **_ignored):
+            index = int(url.rstrip("/").rsplit("/", 1)[-1])
+            return url, f"Page {index}", "x" * body_chars, [f"https://example.com/{index + 1}"]
+
+        with patch("corpusfit.crawl._fetch_html_fallback", side_effect=fetch):
+            return crawl_site(
+                "https://example.com/0",
+                engine="html-fallback",
+                url_validator=normalize_url,
+                **kwargs,
+            )
+
+    def test_max_pages_counts_text_pages(self) -> None:
+        # Each web page is about three text pages.
+        result = self._fake_crawl(CHARS_PER_PAGE * 2 + 100, max_pages=10)
+        self.assertEqual(len(result.pages), 3)
+        self.assertEqual(result.total_estimated_pages, 9)
+        self.assertEqual(result.stopped_reason, "max_pages")
+        self.assertTrue(result.skipped[-1].reason.startswith("max_pages:"))
+
+    def test_full_text_page_limit_is_reachable_on_a_link_chain(self) -> None:
+        result = self._fake_crawl(10, max_pages=CRAWL_PAGE_LIMIT)
+        self.assertEqual(result.total_estimated_pages, 2500)
+        self.assertEqual(len(result.pages), 2500)
+        self.assertEqual(result.pages[-1].depth, 2499)
+        self.assertEqual(result.stopped_reason, "max_pages")
+        self.assertEqual(result.remaining_page_budget, PAGE_LIMIT)
+
+    def test_single_page_mode_keeps_multi_text_page_document(self) -> None:
+        result = self._fake_crawl(CHARS_PER_PAGE * 3, crawl_same_domain=False, max_pages=1)
+        self.assertEqual(len(result.pages), 1)
+        self.assertEqual(result.total_estimated_pages, 4)
+
+    def test_crawl_request_bounds_and_scaled_timeout(self) -> None:
+        request = CrawlRequest(url="https://example.com/", max_pages=2500)
+        self.assertEqual(request.max_depth, 2500)
+        self.assertEqual(DEFAULT_MAX_DEPTH, CRAWL_PAGE_LIMIT)
+        self.assertIsNone(request.total_timeout_s)
+        self.assertEqual(request.remaining_page_budget, 2500)
+        with self.assertRaises(ValidationError):
+            CrawlRequest(url="https://example.com/", max_pages=2501)
+        with self.assertRaises(ValidationError):
+            CrawlRequest(url="https://example.com/", max_depth=2501)
+        self.assertEqual(crawl_timeout_for(10), DEFAULT_TOTAL_TIMEOUT_S)
+        self.assertEqual(crawl_timeout_for(100), 300.0)
+        self.assertEqual(crawl_timeout_for(2500), MAX_TOTAL_TIMEOUT_S)
+        self.assertEqual(MAX_TOTAL_TIMEOUT_S, 7500.0)
 
     def test_zero_budget_raises_crawl_error(self) -> None:
         with self.assertRaises(CrawlError):

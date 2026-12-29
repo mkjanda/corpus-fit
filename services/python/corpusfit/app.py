@@ -13,9 +13,11 @@ from pathlib import Path
 from typing import Literal
 
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import APIRouter, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
+from fastapi.routing import APIRoute
 from pydantic import BaseModel, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from corpusfit import (
     BRITANNICA_CORPUS_ID,
@@ -29,11 +31,13 @@ from corpusfit.chunk import parse_document_types_values
 from corpusfit.chunk_preview import preview_chunk_counts
 from corpusfit.claude_chat import ClaudeModelError, claude_info, validate_claude_model
 from corpusfit.crawl import (
+    CRAWL_PAGE_LIMIT,
     CrawlError,
     DEFAULT_MAX_DEPTH,
     DEFAULT_MAX_PAGES,
     DEFAULT_PAGE_TIMEOUT_S,
-    DEFAULT_TOTAL_TIMEOUT_S,
+    MAX_DEPTH,
+    MAX_TOTAL_TIMEOUT_S,
     SSRFError,
     crawl_site,
 )
@@ -84,6 +88,39 @@ _STREAM_HEADERS = {
 }
 
 app = FastAPI(title="CorpusFit Python service", version="0.1.0")
+
+# Starlette stops parsing at 1,000 files or fields; allow one file per page,
+# plus one document_types field each and a few routing fields.
+MAX_UPLOAD_FILES = PAGE_LIMIT
+MAX_UPLOAD_FIELDS = MAX_UPLOAD_FILES + 16
+
+
+class _UploadRoute(APIRoute):
+    """Parse multipart bodies with the upload limits before FastAPI reads them."""
+
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def upload_handler(request: Request) -> Response:
+            try:
+                form = await request.form(
+                    max_files=MAX_UPLOAD_FILES, max_fields=MAX_UPLOAD_FIELDS
+                )
+            except StarletteHTTPException:
+                raise
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=400, detail="There was an error parsing the body"
+                ) from exc
+            try:
+                return await handler(request)
+            finally:
+                await form.close()
+
+        return upload_handler
+
+
+upload_router = APIRouter(route_class=_UploadRoute)
 
 
 def stream_heartbeat_seconds() -> float:
@@ -280,11 +317,12 @@ class AskRequest(BaseModel):
 class CrawlRequest(BaseModel):
     url: str
     crawl_same_domain: bool = True
-    max_pages: int = Field(default=DEFAULT_MAX_PAGES, ge=1, le=PAGE_LIMIT)
-    max_depth: int = Field(default=DEFAULT_MAX_DEPTH, ge=0, le=5)
+    # Estimated text pages, as counted for PAGE_LIMIT.
+    max_pages: int = Field(default=DEFAULT_MAX_PAGES, ge=1, le=CRAWL_PAGE_LIMIT)
+    max_depth: int = Field(default=DEFAULT_MAX_DEPTH, ge=0, le=MAX_DEPTH)
     remaining_page_budget: int = Field(default=PAGE_LIMIT, ge=0, le=PAGE_LIMIT)
     page_timeout_s: float = Field(default=DEFAULT_PAGE_TIMEOUT_S, ge=1.0, le=30.0)
-    total_timeout_s: float = Field(default=DEFAULT_TOTAL_TIMEOUT_S, ge=5.0, le=120.0)
+    total_timeout_s: float | None = Field(default=None, ge=5.0, le=MAX_TOTAL_TIMEOUT_S)
 
 
 def _as_matrix(vectors: list[list[float]]) -> np.ndarray:
@@ -435,7 +473,7 @@ def project(payload: ProjectRequest) -> dict:
     }
 
 
-@app.post("/pages")
+@upload_router.post("/pages")
 async def pages(files: list[UploadFile] = File(...)) -> dict:
     """Count PDF pages and estimate pages for Word, text, and .tab uploads."""
     if not files:
@@ -448,7 +486,7 @@ async def pages(files: list[UploadFile] = File(...)) -> dict:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@app.post("/chunk-counts")
+@upload_router.post("/chunk-counts")
 async def chunk_counts(files: list[UploadFile] = File(...)) -> dict:
     """Count the chunks each uploaded document would produce at every chunk size."""
     if not files:
@@ -510,7 +548,7 @@ def collections_session(session_id: str = "") -> dict:
     return {"ok": True, "has_session": True, "corpus": corpus}
 
 
-@app.post("/collections/build")
+@upload_router.post("/collections/build")
 async def collections_build(
     request: Request,
     session_id: str = Form(...),
@@ -592,7 +630,7 @@ async def collections_build(
     return _start_job(job, run, events, tmp)
 
 
-@app.post("/collections/increment")
+@upload_router.post("/collections/increment")
 async def collections_increment(
     request: Request,
     session_id: str = Form(...),
@@ -720,3 +758,6 @@ def retrieve_http(payload: AskRequest) -> dict:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"retrieval failed: {exc}") from exc
+
+
+app.include_router(upload_router)

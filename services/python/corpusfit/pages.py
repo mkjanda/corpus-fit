@@ -1,4 +1,4 @@
-"""Count or estimate document pages for the 200-page upload limit.
+"""Count or estimate document pages for the 2500-page upload limit.
 
 PDF page counts come from the PDF page tree via pdfplumber. Word, Markdown,
 plain-text, and .tab files do not carry a reliable printed page count, so those
@@ -14,7 +14,7 @@ from pathlib import Path
 
 from corpusfit.convert import ConversionError, convert_file
 
-PAGE_LIMIT = 200
+PAGE_LIMIT = 2500
 CHARS_PER_PAGE = 3000
 SUPPORTED_SUFFIXES = {".pdf", ".docx", ".txt", ".text", ".md", ".tab"}
 _TEXT_SUFFIXES = {".md", ".markdown", ".txt", ".text", ".tab"}
@@ -22,7 +22,7 @@ _MEASURE_CHUNK_BYTES = 1024 * 1024
 
 
 class PageLimitError(ValueError):
-    """Raised when a file cannot be measured or the collection exceeds 200 pages."""
+    """Raised when a file cannot be measured or the collection exceeds 2500 pages."""
 
 
 @dataclass(frozen=True)
@@ -213,7 +213,7 @@ def enforce_combined_page_limit(
 ) -> int:
     """Reject an incremental upload when trained pages plus new pages exceed the cap.
 
-    The 200-page limit covers the whole collection, not only the files added
+    The 2500-page limit covers the whole collection, not only the files added
     after the first train.
     """
     total = int(existing_pages) + int(new_pages)

@@ -26,6 +26,7 @@ import {
   type CorpusSource,
 } from "@/lib/corpus-sources";
 import {
+  CRAWL_PAGE_LIMIT,
   DEFAULT_CRAWL_MAX_PAGES,
   crawledPageToFile,
   summarizeSkippedUrls,
@@ -675,14 +676,14 @@ export default function HomePage() {
     }
 
     const requestedMaxPages = crawlSameDomain
-      ? Math.max(1, Math.min(crawlMaxPages || DEFAULT_CRAWL_MAX_PAGES, PAGE_LIMIT))
-      : 1;
+      ? Math.max(1, Math.min(crawlMaxPages || DEFAULT_CRAWL_MAX_PAGES, CRAWL_PAGE_LIMIT))
+      : CRAWL_PAGE_LIMIT;
 
     setCrawling(true);
     append(
       "info",
       "crawl",
-      `Crawling ${normalizedUrl} (same-domain=${crawlSameDomain ? "on" : "off"}, maxPages=${requestedMaxPages}, budget=${remainingBudget} pages)…`,
+      `Crawling ${normalizedUrl} (same-domain=${crawlSameDomain ? "on" : "off"}, maxTextPages=${requestedMaxPages}, budget=${remainingBudget} pages)…`,
     );
 
     try {
@@ -748,7 +749,7 @@ export default function HomePage() {
         append(
           "debug",
           "crawl",
-          `Crawl reached max-pages limit (${payload.max_pages ?? requestedMaxPages}).`,
+          `Crawl reached its limit of ${payload.max_pages ?? requestedMaxPages} pages of text.`,
         );
       }
 
@@ -770,7 +771,9 @@ export default function HomePage() {
         const message =
           payload.stopped_reason === "page_budget"
             ? `Page exceeded the remaining ${remainingBudget}-page collection budget.`
-            : "No readable text could be staged from that URL.";
+            : payload.stopped_reason === "max_pages"
+              ? `That webpage has more than ${requestedMaxPages} pages of text. Raise Max text pages and try again.`
+              : "No readable text could be staged from that URL.";
         setFileError(message);
         append("warn", "crawl", message);
         return;
@@ -1502,22 +1505,23 @@ export default function HomePage() {
                     </label>
                     {crawlSameDomain ? (
                       <label className="crawl-limit">
-                        <span>Max pages</span>
+                        <span>Max text pages</span>
                         <input
                           type="number"
                           min={1}
-                          max={PAGE_LIMIT}
+                          max={CRAWL_PAGE_LIMIT}
                           value={crawlMaxPages}
                           onChange={(event) => {
                             const val = Number(event.target.value);
                             if (Number.isFinite(val)) {
                               setCrawlMaxPages(
-                                Math.max(1, Math.min(PAGE_LIMIT, Math.trunc(val))),
+                                Math.max(1, Math.min(CRAWL_PAGE_LIMIT, Math.trunc(val))),
                               );
                             }
                           }}
                           disabled={crawling || training}
-                          aria-label="Maximum pages to crawl"
+                          aria-label="Maximum text pages to crawl"
+                          title={`Up to ${CRAWL_PAGE_LIMIT} pages of text per crawl, estimated at 3,000 characters per page.`}
                         />
                       </label>
                     ) : null}

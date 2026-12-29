@@ -1,4 +1,4 @@
-"""Tests for Encyclopedia Britannica (1911) querying, corpus auth, protection, and 200-page limit."""
+"""Tests for Encyclopedia Britannica (1911) querying, corpus auth, protection, and 2500-page limit."""
 
 from __future__ import annotations
 
@@ -323,12 +323,12 @@ class CorpusOneProtectionTests(unittest.TestCase):
         self.assertIn("read-only", res_inc.json()["detail"].lower())
 
 
-class TwoHundredPageLimitTests(unittest.TestCase):
-    def test_page_limit_is_200_across_helpers_and_api(self) -> None:
-        self.assertEqual(PAGE_LIMIT, 200)
-        enforce_page_limit(200)
+class PageLimitTests(unittest.TestCase):
+    def test_page_limit_is_2500_across_helpers_and_api(self) -> None:
+        self.assertEqual(PAGE_LIMIT, 2500)
+        enforce_page_limit(2500)
         with self.assertRaises(PageLimitError):
-            enforce_page_limit(201)
+            enforce_page_limit(2501)
 
         client = TestClient(app)
         res = client.post(
@@ -336,7 +336,7 @@ class TwoHundredPageLimitTests(unittest.TestCase):
             files={"files": ("notes.txt", b"hello world", "text/plain")},
         )
         self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.json()["limit"], 200)
+        self.assertEqual(res.json()["limit"], 2500)
 
 
 if __name__ == "__main__":

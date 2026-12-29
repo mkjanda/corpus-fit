@@ -135,7 +135,7 @@ class IncrementCollectionTests(unittest.TestCase):
                 patch("corpusfit.pipeline.connect", return_value=conn),
                 patch("corpusfit.pipeline.encoder_dir", return_value=root),
                 patch("corpusfit.pipeline.corpus_session_id", return_value="sess-1"),
-                patch("corpusfit.pipeline.corpus_stored_page_count", return_value=198),
+                patch("corpusfit.pipeline.corpus_stored_page_count", return_value=2498),
                 patch("corpusfit.pipeline.corpus_document_count", return_value=2),
                 patch("corpusfit.pipeline.ensure_document_page_count"),
                 patch("corpusfit.pipeline.measure_files") as measure,

@@ -1,4 +1,4 @@
-"""Tests for PDF page counts and the 200-page upload estimate."""
+"""Tests for PDF page counts and the 2500-page upload estimate."""
 
 from __future__ import annotations
 
@@ -75,22 +75,72 @@ class PageCountTests(unittest.TestCase):
             tab_path = Path(tmp) / "items.tab"
             tab_path.write_text("Item\tValue\nAlpha\t1\nBeta\t2\n", encoding="utf-8")
             payload = page_counts_payload([tab_path])
-        self.assertEqual(payload["limit"], 200)
+        self.assertEqual(payload["limit"], 2500)
         self.assertEqual(payload["total_pages"], 1)
         self.assertFalse(payload["over_limit"])
         self.assertEqual(payload["files"][0]["filename"], "items.tab")
         self.assertEqual(payload["files"][0]["method"], "character-estimate")
 
     def test_limit(self) -> None:
-        self.assertEqual(PAGE_LIMIT, 200)
-        enforce_page_limit(200)
+        self.assertEqual(PAGE_LIMIT, 2500)
+        enforce_page_limit(2500)
         with self.assertRaises(PageLimitError):
-            enforce_page_limit(201)
+            enforce_page_limit(2501)
+
+    def test_upload_routes_accept_one_file_per_page(self) -> None:
+        from unittest.mock import patch
+
+        from fastapi.testclient import TestClient
+
+        from corpusfit.app import app
+        from corpusfit.pipeline import BuildResult
+
+        files = [("files", (f"{i}.txt", b"a", "text/plain")) for i in range(PAGE_LIMIT)]
+        types = ["narrative"] * PAGE_LIMIT
+        built = BuildResult(
+            corpus_id=99,
+            document_count=PAGE_LIMIT,
+            chunk_count=PAGE_LIMIT,
+            page_count=PAGE_LIMIT,
+            reconstruction_loss=0.01,
+            stub_embeddings=True,
+            elapsed_ms=1,
+        )
+        client = TestClient(app)
+
+        counted = client.post("/pages", files=files)
+        self.assertEqual(counted.status_code, 200)
+        self.assertEqual(counted.json()["total_pages"], PAGE_LIMIT)
+        self.assertFalse(counted.json()["over_limit"])
+
+        preview = client.post("/chunk-counts", files=files)
+        self.assertEqual(preview.status_code, 200)
+        self.assertEqual(len(preview.json()["files"]), PAGE_LIMIT)
+
+        with (
+            patch("corpusfit.app.build_collection", return_value=built) as build,
+            patch("corpusfit.app.increment_collection", return_value=built) as increment,
+        ):
+            for route, extra, mock in (
+                ("/collections/build", {}, build),
+                ("/collections/increment", {"corpus_id": "99"}, increment),
+            ):
+                response = client.post(
+                    route,
+                    data={"session_id": "sess-1", "document_types": types, **extra},
+                    files=files,
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(len(mock.call_args.args[0]), PAGE_LIMIT)
+                self.assertEqual(len(mock.call_args.kwargs["document_types"]), PAGE_LIMIT)
+
+        too_many = client.post("/pages", files=[*files, ("files", ("x.txt", b"a"))])
+        self.assertEqual(too_many.status_code, 400)
 
     def test_combined_limit_includes_trained_pages(self) -> None:
-        self.assertEqual(enforce_combined_page_limit(198, 2), 200)
+        self.assertEqual(enforce_combined_page_limit(2498, 2), 2500)
         with self.assertRaises(PageLimitError) as raised:
-            enforce_combined_page_limit(198, 3)
+            enforce_combined_page_limit(2498, 3)
         self.assertIn("already trained", str(raised.exception))
 
     def test_measure_file_streams_text_and_tab_without_running_convert_file(self) -> None:
