@@ -536,7 +536,7 @@ async def pages(files: list[UploadFile] = File(...)) -> dict:
 
 @upload_router.post("/chunk-counts")
 async def chunk_counts(files: list[UploadFile] = File(...)) -> dict:
-    """Count the chunks each uploaded document would produce at every chunk size."""
+    """Count the chunks each uploaded document would produce at 128 tokens."""
     if not files:
         raise HTTPException(status_code=400, detail="upload at least one file")
     with tempfile.TemporaryDirectory(prefix="corpusfit-chunks-") as tmp:

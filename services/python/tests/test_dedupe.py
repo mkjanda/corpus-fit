@@ -271,12 +271,12 @@ class PipelineDedupeTests(unittest.TestCase):
         result = build_collection(
             self.files(a, mixed), session_id="s1", chunk_sizes=[512, 512]
         )
-        total = len(chunk_markdown(a, max_tokens=512)) + len(chunk_markdown(mixed, max_tokens=512))
+        total = len(chunk_markdown(a, max_tokens=128)) + len(chunk_markdown(mixed, max_tokens=128))
         removed = result.duplicates["removed_chunks"]
         self.assertGreater(removed, 0)
         self.assertEqual(result.duplicates["total_chunks"], total)
         self.assertEqual(len(self.embedded), total - removed)
-        self.assertEqual(self.embedded[0], chunk_markdown(a, max_tokens=512)[0].body)
+        self.assertEqual(self.embedded[0], chunk_markdown(a, max_tokens=128)[0].body)
         self.assertIn("precomputed_chunks", self.ingest.call_args.kwargs)
 
     def test_increment_keeps_stored_256_token_chunks(self) -> None:
@@ -289,7 +289,7 @@ class PipelineDedupeTests(unittest.TestCase):
             self.files(fresh), corpus_id=12, session_id="s1", chunk_sizes=[512]
         )
         self.assertEqual(result.corpus_id, 12)
-        self.assertEqual(self.embedded, [c.body for c in chunk_markdown(fresh, max_tokens=512)])
+        self.assertEqual(self.embedded, [c.body for c in chunk_markdown(fresh, max_tokens=128)])
         self.assertEqual(result.duplicates["removed_chunks"], 0)
 
         with self.assertRaises(IngestError):
@@ -325,12 +325,12 @@ class StorageAndEndpointTests(unittest.TestCase):
             ("/collections/increment", "increment_collection", {"session_id": "s", "corpus_id": "99"}),
         ):
             with patch(f"corpusfit.app.{name}", return_value=built) as job:
-                bad = client.post(path, data={**data, "chunk_sizes": "[256]"}, files=files)
-                self.assertEqual(bad.status_code, 400)
-                job.assert_not_called()
-                good = client.post(path, data={**data, "chunk_sizes": "[512]"}, files=files)
+                ignored = client.post(path, data={**data, "chunk_sizes": "[512]"}, files=files)
+                self.assertEqual(ignored.status_code, 200)
+                self.assertEqual(job.call_args.kwargs["chunk_sizes"], [128])
+                good = client.post(path, data={**data, "chunk_sizes": "[128]"}, files=files)
                 self.assertEqual(good.status_code, 200)
-                self.assertEqual(job.call_args.kwargs["chunk_sizes"], [512])
+                self.assertEqual(job.call_args.kwargs["chunk_sizes"], [128])
 
     def test_done_events_include_duplicates(self) -> None:
         from fastapi.testclient import TestClient

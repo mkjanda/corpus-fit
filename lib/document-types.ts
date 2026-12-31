@@ -8,14 +8,13 @@ export const DOCUMENT_TYPE_OPTIONS: readonly DocumentType[] = [
   "analytical",
 ] as const;
 
-// Keep in sync with CHUNK_SIZES in services/python/corpusfit/chunk.py.
-export const CHUNK_SIZE_OPTIONS = [128, 512] as const;
+// New user documents always train at this size. Stored 512-token chunks remain
+// readable for retrieval and incremental training of existing collections.
+export const CHUNK_SIZE_OPTIONS = [128] as const;
 
 export type ChunkSize = (typeof CHUNK_SIZE_OPTIONS)[number];
 
 export const DEFAULT_CHUNK_SIZE: ChunkSize = 128;
-
-export const CHUNK_SIZE_NOTE = "512-token chunks work better with large, analytical works.";
 
 export const DOCUMENT_TYPE_PRESETS = {
   narrative: { label: "Narrative", tokens: DEFAULT_CHUNK_SIZE, overlap: 32 },
@@ -23,7 +22,7 @@ export const DOCUMENT_TYPE_PRESETS = {
   analytical: { label: "Analytical", tokens: DEFAULT_CHUNK_SIZE, overlap: 32 },
 } as const;
 
-export function chunkOverlap(size: ChunkSize): number {
+export function chunkOverlap(size: ChunkSize = DEFAULT_CHUNK_SIZE): number {
   return size / 4;
 }
 
@@ -78,35 +77,33 @@ export function chunkWindowSummary(
   return `${preset.label} · ${size} tokens · 25% overlap`;
 }
 
-/** Parse per-file chunk sizes; omitted sizes use each document type's preset. */
+/** New user documents always train at 128 tokens, ignoring any client chunk_sizes. */
 export function parseChunkSizesFromForm(
   form: FormData,
   documentTypes: readonly DocumentType[],
 ): ChunkSize[] {
-  const defaults = documentTypes.map((type) => DOCUMENT_TYPE_PRESETS[type].tokens);
   const entries = form.getAll("chunk_sizes");
-  if (entries.length === 0) {
-    return defaults;
-  }
-  let rawItems: unknown[] = entries;
-  if (entries.length === 1 && typeof entries[0] === "string" && entries[0].trimStart().startsWith("[")) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(entries[0]);
-    } catch {
-      throw new Error("Invalid chunk_sizes JSON payload.");
+  if (entries.length > 0) {
+    let count = entries.length;
+    if (entries.length === 1 && typeof entries[0] === "string" && entries[0].trimStart().startsWith("[")) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(entries[0]);
+      } catch {
+        throw new Error("Invalid chunk_sizes JSON payload.");
+      }
+      if (!Array.isArray(parsed)) {
+        throw new Error("chunk_sizes payload must be an array.");
+      }
+      count = parsed.length;
     }
-    if (!Array.isArray(parsed)) {
-      throw new Error("chunk_sizes payload must be an array.");
+    if (count !== documentTypes.length) {
+      throw new Error(
+        `chunk_sizes count (${count}) must match uploaded file count (${documentTypes.length}).`,
+      );
     }
-    rawItems = parsed;
   }
-  if (rawItems.length !== documentTypes.length) {
-    throw new Error(
-      `chunk_sizes count (${rawItems.length}) must match uploaded file count (${documentTypes.length}).`,
-    );
-  }
-  return rawItems.map((item, index) => (item === null ? defaults[index] : normalizeChunkSize(item)));
+  return documentTypes.map(() => DEFAULT_CHUNK_SIZE);
 }
 
 export function parseDocumentTypesFromForm(

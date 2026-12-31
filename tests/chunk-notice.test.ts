@@ -15,7 +15,7 @@ import {
 import { isLegacyEncoder } from "../lib/encoder-artifacts";
 import { restoreSessionCorpus } from "../lib/session-corpus";
 
-const counts = { 128: 24_000, 512: 10_000 };
+const counts = { 128: 24_000 };
 
 describe("PCA-256 chunk threshold notice", () => {
   it("explains the default threshold", () => {
@@ -25,21 +25,14 @@ describe("PCA-256 chunk threshold notice", () => {
     assert.equal(resolvePcaChunkThreshold(50), 50);
   });
 
-  it("recomputes the estimate and status for each selected chunk size", () => {
+  it("estimates pending files at 128 tokens per chunk", () => {
     const file = { pages: 100, chunkCounts: counts, documentType: "narrative" as const };
-    const notice = (chunkSize: 128 | 512) =>
-      buildChunkNotice({ pending: [{ ...file, chunkSize }], trainedCount: null, trained: false });
+    const notice = buildChunkNotice({ pending: [file], trainedCount: null, trained: false });
 
-    const small = notice(128);
-    assert.equal(small.kind, "estimate");
-    assert.equal(small.count, 24_000);
-    assert.equal(small.exceeds, true);
-    assert.match(small.message, /^Estimated 24,000 chunks at 128 tokens per chunk\. This exceeds/);
-
-    const large = notice(512);
-    assert.equal(large.count, 10_000);
-    assert.equal(large.exceeds, false);
-    assert.match(large.message, /512 tokens per chunk\. This does not exceed the 10,000-chunk threshold/);
+    assert.equal(notice.kind, "estimate");
+    assert.equal(notice.count, 24_000);
+    assert.equal(notice.exceeds, true);
+    assert.match(notice.message, /^Estimated 24,000 chunks at 128 tokens per chunk\. This exceeds/);
 
     for (const documentType of ["narrative", "web_page", "analytical"] as const) {
       const preset = buildChunkNotice({
@@ -51,11 +44,10 @@ describe("PCA-256 chunk threshold notice", () => {
     }
   });
 
-  it("falls back to a length-based estimate that also follows chunk size", () => {
+  it("falls back to a length-based estimate at 128 tokens", () => {
     const characters = 4_000_000;
     assert.equal(fileChunkCount({ pages: 1, characters, documentType: "narrative" }), 10_417);
-    assert.equal(estimateChunksFromCharacters(characters, 512), 2_604);
-    assert.equal(fileChunkCount({ pages: 1, characters, documentType: "analytical", chunkSize: 512 }), 2_604);
+    assert.equal(estimateChunksFromCharacters(characters, 128), 10_417);
     assert.equal(fileChunkCount({ pages: 1, documentType: "narrative" }), 8);
     assert.equal(estimateChunksFromCharacters(0, 128), 0);
   });
@@ -70,13 +62,13 @@ describe("PCA-256 chunk threshold notice", () => {
     assert.match(small.message, /search the full embeddings directly/);
 
     const incremental = buildChunkNotice({
-      pending: [{ pages: 1, chunkCounts: counts, documentType: "analytical", chunkSize: 512 }],
+      pending: [{ pages: 1, chunkCounts: counts, documentType: "analytical" }],
       trainedCount: 12,
       trained: true,
     });
-    assert.equal(incremental.count, 10_012);
+    assert.equal(incremental.count, 24_012);
     assert.equal(incremental.exceeds, true);
-    assert.match(incremental.message, /12 chunks trained plus 10,000 new/);
+    assert.match(incremental.message, /12 chunks trained plus 24,000 new at 128 tokens per chunk/);
 
     assert.match(
       buildChunkNotice({ pending: [], trainedCount: 12, trained: true, legacy: true }).message,
@@ -85,10 +77,11 @@ describe("PCA-256 chunk threshold notice", () => {
     assert.equal(buildChunkNotice({ pending: [], trainedCount: null, trained: false }).kind, "empty");
   });
 
-  it("rejects incomplete preview rows", () => {
+  it("accepts a 128-token preview and rejects incomplete rows", () => {
     assert.deepEqual(parseChunkCounts(counts), counts);
+    assert.deepEqual(parseChunkCounts({ 128: 3, 512: 1 }), { 128: 3 });
     assert.equal(parseChunkCounts(null), null);
-    assert.equal(parseChunkCounts({ 128: 3 }), null);
+    assert.equal(parseChunkCounts({ 512: 3 }), null);
   });
 
   it("restores the trained chunk count and legacy status on reload", async () => {

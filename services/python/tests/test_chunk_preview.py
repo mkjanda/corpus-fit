@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from corpusfit import chunk_preview
 from corpusfit.app import app
-from corpusfit.chunk import CHUNK_SIZES, chunk_markdown
+from corpusfit.chunk import DEFAULT_MAX_TOKENS, chunk_markdown
 
 
 class ChunkPreviewTests(unittest.TestCase):
@@ -22,13 +22,14 @@ class ChunkPreviewTests(unittest.TestCase):
     def tearDown(self) -> None:
         self._tmp.cleanup()
 
-    def test_counts_match_chunker_for_every_size(self) -> None:
+    def test_counts_match_chunker_at_128_tokens(self) -> None:
         counts = chunk_preview.chunk_counts_for_markdown(self.text)
         cleaned = self.text.replace("\r\n", "\n")
-        self.assertEqual(set(counts), {"128", "512"})
-        for size in CHUNK_SIZES:
-            self.assertEqual(counts[str(size)], len(chunk_markdown(cleaned, max_tokens=size)))
-        self.assertGreater(counts["128"], counts["512"])
+        self.assertEqual(set(counts), {"128"})
+        self.assertEqual(
+            counts["128"],
+            len(chunk_markdown(cleaned, max_tokens=DEFAULT_MAX_TOKENS)),
+        )
 
     def test_unreadable_and_oversized_files_have_no_counts(self) -> None:
         bad = self.root / "bad.xyz"

@@ -4,6 +4,14 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Fixed 128-token training for new user documents
+
+- Removed the Narrative, Web Page, and Analytical radios and the 128/512 chunk-size radios from the upload panel. New user documents train at 128 tokens with the existing 25% overlap.
+- Removed the note that 512-token chunks work better with large, analytical works.
+- The PCA threshold notice estimates new uploads at 128 tokens per chunk.
+- Collections already trained at 512 tokens stay searchable. Incremental training leaves stored chunks in place and chunks only the new documents at 128.
+- Question chunking is unchanged: every question, including Britannica, is still split at 128 tokens.
+
 ### Ask elapsed-time counter
 
 - The ask panel shows a visible elapsed-time counter while a question is being answered. It starts when **Ask** is pressed, updates about once a second, and is removed when the answer arrives or the request fails. The counter stays in the ask area when the app is served under `/corpusfit`.

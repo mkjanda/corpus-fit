@@ -309,7 +309,7 @@ class PCAFitTests(CorpusTestCase):
     def test_chunk_size_options_and_preset_defaults(self) -> None:
         sizes = [max_tokens_for_document_type(t) for t in ("narrative", "web_page", "analytical")]
         self.assertEqual(sizes, [128, 128, 128])
-        self.assertEqual(CHUNK_SIZES, (128, 512))
+        self.assertEqual(CHUNK_SIZES, (128,))
 
     def test_http_train_saves_pca(self) -> None:
         from corpusfit import app

@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Sequence
 
-from corpusfit.chunk import CHUNK_SIZES, iter_chunks
+from corpusfit.chunk import DEFAULT_MAX_TOKENS, iter_chunks
 from corpusfit.ingest import load_cleaned_markdown
 from corpusfit.pages import (
     CHARS_PER_PAGE,
@@ -20,12 +20,10 @@ MAX_PREVIEW_CHARACTERS = PAGE_LIMIT * CHARS_PER_PAGE * 4
 
 
 def chunk_counts_for_markdown(markdown: str) -> dict[str, int]:
-    """Chunk counts per chunk size, using the same chunker as ingest."""
+    """Chunk counts at the 128-token training size, using the same chunker as ingest."""
     cleaned = markdown.replace("\r\n", "\n").replace("\r", "\n")
-    return {
-        str(size): sum(1 for _ in iter_chunks(cleaned, max_tokens=size))
-        for size in CHUNK_SIZES
-    }
+    size = DEFAULT_MAX_TOKENS
+    return {str(size): sum(1 for _ in iter_chunks(cleaned, max_tokens=size))}
 
 
 def preview_chunk_counts(paths: Sequence[Path]) -> list[dict]:
