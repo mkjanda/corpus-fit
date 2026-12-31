@@ -26,11 +26,10 @@ from corpusfit import (
 )
 from corpusfit.chunk import (
     DEFAULT_DOCUMENT_TYPE,
+    DEFAULT_MAX_TOKENS,
     document_type_label,
     estimate_chunk_count,
     iter_chunks,
-    max_tokens_for_document_type,
-    normalize_chunk_size,
     normalize_document_type,
 )
 from corpusfit.dedupe import DocumentPlan, DuplicateDetector, DuplicateReport
@@ -390,21 +389,17 @@ def _resolve_chunk_sizes(
     document_types: Sequence[str],
     chunk_sizes: Sequence[int | None] | None,
 ) -> list[int]:
-    if chunk_sizes is None:
-        return [max_tokens_for_document_type(doc_type) for doc_type in document_types]
-    if len(chunk_sizes) != len(document_types):
+    """Train every new user document at 128 tokens with the existing 25% overlap.
+
+    Incoming ``chunk_sizes`` are ignored so leftover 512-token requests cannot
+    create new 512-token documents. Stored 512-token chunks on existing
+    collections are left unchanged and remain searchable.
+    """
+    if chunk_sizes is not None and len(chunk_sizes) != len(document_types):
         raise IngestError(
             f"chunk_sizes count ({len(chunk_sizes)}) does not match file count ({len(document_types)})"
         )
-    resolved: list[int] = []
-    for raw, doc_type in zip(chunk_sizes, document_types):
-        try:
-            resolved.append(
-                max_tokens_for_document_type(doc_type) if raw is None else normalize_chunk_size(raw)
-            )
-        except ValueError as exc:
-            raise IngestError(str(exc)) from exc
-    return resolved
+    return [DEFAULT_MAX_TOKENS for _doc_type in document_types]
 
 
 @dataclass

@@ -5,7 +5,6 @@ import { describe, it } from "node:test";
 import { POST as postIncrement } from "../app/api/train/increment/route";
 import { POST as postTrain } from "../app/api/train/route";
 import {
-  CHUNK_SIZE_NOTE,
   CHUNK_SIZE_OPTIONS,
   DEFAULT_CHUNK_SIZE,
   chunkOverlap,
@@ -46,7 +45,7 @@ describe("document type chunking presets", () => {
     assert.equal(chunkWindowSummary("narrative"), "Narrative · 128 tokens · 25% overlap");
     assert.equal(chunkWindowSummary("web_page"), "Web Page · 128 tokens · 25% overlap");
     assert.equal(chunkWindowSummary("analytical"), "Analytical · 128 tokens · 25% overlap");
-    assert.equal(chunkWindowSummary("analytical", 512), "Analytical · 512 tokens · 25% overlap");
+    assert.equal(chunkWindowSummary("analytical", 128), "Analytical · 128 tokens · 25% overlap");
   });
 
   it("normalizes canonical ids, defaults to narrative, and accepts backwards-compatible aliases", () => {
@@ -131,38 +130,36 @@ describe("document type chunking presets", () => {
 });
 
 describe("chunk sizes", () => {
-  it("offers only 128 and 512 tokens and defaults to 128", () => {
-    assert.deepEqual(CHUNK_SIZE_OPTIONS, [128, 512]);
+  it("trains new user documents at 128 tokens with 25% overlap", () => {
+    assert.deepEqual(CHUNK_SIZE_OPTIONS, [128]);
     assert.equal(DEFAULT_CHUNK_SIZE, 128);
     assert.equal(chunkOverlap(128), 32);
-    assert.equal(chunkOverlap(512), 128);
-    assert.match(CHUNK_SIZE_NOTE, /512-token chunks work better with large, analytical works/);
-    assert.equal(normalizeChunkSize("512"), 512);
-    for (const bad of [256, "256", "", "abc", 0, null]) {
-      assert.throws(() => normalizeChunkSize(bad), /Chunk size must be 128 or 512 tokens/);
+    assert.equal(normalizeChunkSize("128"), 128);
+    for (const bad of [256, 512, "256", "512", "", "abc", 0, null]) {
+      assert.throws(() => normalizeChunkSize(bad), /Chunk size must be 128 tokens/);
     }
   });
 
-  it("parses omitted, repeated, and JSON chunk_sizes from FormData", () => {
+  it("ignores client chunk_sizes and always trains at 128", () => {
     const types = ["narrative", "analytical"] as const;
     assert.deepEqual(parseChunkSizesFromForm(new FormData(), types), [128, 128]);
 
     const repeated = new FormData();
     repeated.append("chunk_sizes", "512");
     repeated.append("chunk_sizes", "128");
-    assert.deepEqual(parseChunkSizesFromForm(repeated, types), [512, 128]);
+    assert.deepEqual(parseChunkSizesFromForm(repeated, types), [128, 128]);
 
     const encoded = new FormData();
     encoded.append("chunk_sizes", JSON.stringify([null, 512]));
-    assert.deepEqual(parseChunkSizesFromForm(encoded, types), [128, 512]);
+    assert.deepEqual(parseChunkSizesFromForm(encoded, types), [128, 128]);
 
     const retired = new FormData();
     retired.append("chunk_sizes", JSON.stringify([128, 256]));
-    assert.throws(() => parseChunkSizesFromForm(retired, types), /128 or 512/);
+    assert.deepEqual(parseChunkSizesFromForm(retired, types), [128, 128]);
     assert.throws(() => parseChunkSizesFromForm(repeated, ["narrative"]), /must match uploaded file count/);
   });
 
-  it("forwards chunk sizes from both training routes and rejects 256", async () => {
+  it("forwards 128-token chunk sizes from both training routes", async () => {
     const bodies: string[] = [];
     const server = http.createServer((req, res) => {
       const parts: Buffer[] = [];
@@ -194,14 +191,12 @@ describe("chunk sizes", () => {
     try {
       for (const post of [postTrain, postIncrement]) {
         bodies.length = 0;
-        const rejected = await post(request("256"));
-        assert.equal(rejected.status, 400);
-        assert.equal(bodies.length, 0);
-
         await (await post(request("512"))).text();
         await (await post(request())).text();
-        assert.match(bodies[0], /name="chunk_sizes"\r\n\r\n\[512\]/);
+        await (await post(request("256"))).text();
+        assert.match(bodies[0], /name="chunk_sizes"\r\n\r\n\[128\]/);
         assert.match(bodies[1], /name="chunk_sizes"\r\n\r\n\[128\]/);
+        assert.match(bodies[2], /name="chunk_sizes"\r\n\r\n\[128\]/);
       }
     } finally {
       await closePythonDispatchers();

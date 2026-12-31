@@ -10,9 +10,9 @@ from dataclasses import dataclass
 
 DEFAULT_DOCUMENT_TYPE = "narrative"
 DEFAULT_MAX_TOKENS = 128
-# Chunk sizes offered for new uploads. Stored chunks of any other size, such
-# as the retired 256-token preset, are read as they are.
-CHUNK_SIZES: tuple[int, ...] = (128, 512)
+# New user uploads train at 128 tokens. Stored chunks of any other size, such
+# as 512 or the retired 256-token preset, are read as they are.
+CHUNK_SIZES: tuple[int, ...] = (128,)
 DEFAULT_OVERLAP_RATIO = 0.25
 DEFAULT_CHARS_PER_TOKEN = 4.0
 
@@ -152,10 +152,7 @@ def parse_chunk_sizes_values(
         raise ValueError(
             f"chunk_sizes count ({len(items)}) must match uploaded file count ({len(document_types)})"
         )
-    return [
-        max_tokens_for_document_type(doc_type) if item is None else normalize_chunk_size(item)
-        for item, doc_type in zip(items, document_types)
-    ]
+    return [DEFAULT_MAX_TOKENS for _item in items]
 
 
 def parse_document_types_values(

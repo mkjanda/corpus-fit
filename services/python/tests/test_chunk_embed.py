@@ -174,7 +174,7 @@ class ChunkMarkdownTests(unittest.TestCase):
     def test_document_type_presets_use_expected_windows_and_25_percent_overlap(self) -> None:
         self.assertEqual(DEFAULT_DOCUMENT_TYPE, "narrative")
         self.assertEqual(DEFAULT_MAX_TOKENS, 128)
-        self.assertEqual(CHUNK_SIZES, (128, 512))
+        self.assertEqual(CHUNK_SIZES, (128,))
         for doc_type in (None, "narrative", "fiction", "web_page", "webpage", "web-page", "analytical", "nonfiction"):
             self.assertEqual(max_tokens_for_document_type(doc_type), 128)
         self.assertEqual(document_type_label(None), "Narrative")
@@ -513,7 +513,7 @@ class IngestHelperTests(unittest.TestCase):
             [call.kwargs["document_type"] for call in ingest.call_args_list],
             ["narrative", "web_page", "analytical"],
         )
-        self.assertEqual([call.kwargs["max_tokens"] for call in ingest.call_args_list], [128, 512, 128])
+        self.assertEqual([call.kwargs["max_tokens"] for call in ingest.call_args_list], [128, 128, 128])
 
     def test_build_collection_rejects_mismatched_document_types(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -523,18 +523,18 @@ class IngestHelperTests(unittest.TestCase):
                 build_collection(
                     [a], session_id="sess-1", document_types=["narrative", "analytical"]
                 )
-            for sizes in ([256], [128, 512]):
-                with self.assertRaises(IngestError):
-                    build_collection([a], session_id="sess-1", chunk_sizes=sizes)
+            with self.assertRaises(IngestError):
+                build_collection([a], session_id="sess-1", chunk_sizes=[128, 512])
 
     def test_parse_chunk_sizes_values(self) -> None:
         types = ["narrative", "analytical"]
-        self.assertEqual(parse_chunk_sizes_values(["512", "128"], types), [512, 128])
-        self.assertEqual(parse_chunk_sizes_values(["[null, 512]"], types), [128, 512])
-        for bad in (256, "256", True, "", "1e2", None, 128.0):
+        self.assertEqual(parse_chunk_sizes_values(["512", "128"], types), [128, 128])
+        self.assertEqual(parse_chunk_sizes_values(["[null, 512]"], types), [128, 128])
+        for bad in (256, 512, "256", "512", True, "", "1e2", None, 128.0):
             with self.assertRaises(ValueError):
                 normalize_chunk_size(bad)
-        for raw in (["128"], ["[128"], ["[256, 128]"]):
+        self.assertEqual(parse_chunk_sizes_values(["[256, 512]"], types), [128, 128])
+        for raw in (["128"], ["[128"]):
             with self.assertRaises(ValueError):
                 parse_chunk_sizes_values(raw, types)
 

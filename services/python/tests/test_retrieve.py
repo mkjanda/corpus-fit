@@ -98,6 +98,18 @@ class QuestionChunkTests(unittest.TestCase):
         self.assertEqual(chunks[1].token_count, 128)
         self.assertEqual(chunks[2].token_count, 108)  # 32 overlap + 76 remaining tokens
 
+    def test_ask_path_chunks_britannica_questions_at_128_tokens(self) -> None:
+        import inspect
+
+        from corpusfit.pipeline import ask_collection
+        from corpusfit.retrieve import retrieve
+
+        self.assertEqual(inspect.signature(retrieve).parameters["max_tokens"].default, 128)
+        self.assertNotIn("max_tokens", inspect.getsource(ask_collection))
+        chunks = chunk_question("What is a piston in a steam engine?")
+        self.assertEqual(len(chunks), 1)
+        self.assertLessEqual(chunks[0].token_count, 128)
+
     def test_empty_question_is_rejected(self) -> None:
         with self.assertRaises(RetrieveError):
             chunk_question("   \n")

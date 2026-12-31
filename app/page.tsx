@@ -42,17 +42,7 @@ import {
   validateCrawlUrl,
   type CrawlResponse,
 } from "@/lib/crawl";
-import {
-  CHUNK_SIZE_NOTE,
-  CHUNK_SIZE_OPTIONS,
-  DEFAULT_CHUNK_SIZE,
-  DEFAULT_DOCUMENT_TYPE,
-  DOCUMENT_TYPE_OPTIONS,
-  DOCUMENT_TYPE_PRESETS,
-  chunkWindowSummary,
-  type ChunkSize,
-  type DocumentType,
-} from "@/lib/document-types";
+import { DEFAULT_DOCUMENT_TYPE, type DocumentType } from "@/lib/document-types";
 import { claudeModelLabel, toClaudeHealth, type ClaudeHealth } from "@/lib/claude-models";
 import type { LogEntry, LogLevel } from "@/lib/log";
 import { formatRetrievalStages, retrievalStatsLogs } from "@/lib/ask-answer";
@@ -109,7 +99,6 @@ type PendingFile = {
   detail: string;
   trained: boolean;
   documentType: DocumentType;
-  chunkSize: ChunkSize;
   sourceUrl?: string;
   restored?: boolean;
   characters?: number;
@@ -147,7 +136,6 @@ function restoredDocumentToPending(doc: {
     detail: `${doc.pageCount} page${doc.pageCount === 1 ? "" : "s"} restored from the saved collection.`,
     trained: true,
     documentType: DEFAULT_DOCUMENT_TYPE,
-    chunkSize: DEFAULT_CHUNK_SIZE,
     restored: true,
   };
 }
@@ -205,7 +193,6 @@ async function inspectLocally(file: File): Promise<PendingFile> {
         detail: `${pages} PDF page${pages === 1 ? "" : "s"} counted in the browser.`,
         trained: false,
         documentType: DEFAULT_DOCUMENT_TYPE,
-        chunkSize: DEFAULT_CHUNK_SIZE,
       };
     }
   }
@@ -227,7 +214,6 @@ async function inspectLocally(file: File): Promise<PendingFile> {
         : `Estimated ${pages} page${pages === 1 ? "" : "s"} at 3,000 characters per page.`,
     trained: false,
     documentType: DEFAULT_DOCUMENT_TYPE,
-    chunkSize: DEFAULT_CHUNK_SIZE,
   };
 }
 
@@ -690,36 +676,6 @@ export default function HomePage() {
     }
   }
 
-  function setDocumentType(id: string, nextType: DocumentType) {
-    const target = files.find((item) => item.id === id);
-    if (!target || target.trained || target.documentType === nextType) {
-      return;
-    }
-    setFiles((prev) =>
-      prev.map((item) => (item.id === id ? { ...item, documentType: nextType } : item)),
-    );
-    append(
-      "debug",
-      "upload",
-      `Set ${target.file.name} type to ${chunkWindowSummary(nextType, target.chunkSize)}.`,
-    );
-  }
-
-  function setChunkSize(id: string, nextSize: ChunkSize) {
-    const target = files.find((item) => item.id === id);
-    if (!target || target.trained || target.chunkSize === nextSize) {
-      return;
-    }
-    setFiles((prev) =>
-      prev.map((item) => (item.id === id ? { ...item, chunkSize: nextSize } : item)),
-    );
-    append(
-      "debug",
-      "upload",
-      `Set ${target.file.name} chunk size to ${chunkWindowSummary(target.documentType, nextSize)}.`,
-    );
-  }
-
   function onDrop(event: DragEvent<HTMLDivElement>) {
     event.preventDefault();
     setDragOver(false);
@@ -875,7 +831,6 @@ export default function HomePage() {
           detail: `Crawled from ${page.url} (${page.characters} chars, estimated ${estPages} page${estPages === 1 ? "" : "s"}).`,
           trained: false,
           documentType: DEFAULT_DOCUMENT_TYPE,
-          chunkSize: DEFAULT_CHUNK_SIZE,
           sourceUrl: page.url,
           characters: page.markdown.length,
         };
@@ -941,7 +896,7 @@ export default function HomePage() {
       for (const item of files) {
         form.append("files", item.file, item.file.name);
         form.append("document_types", item.documentType);
-        form.append("chunk_sizes", String(item.chunkSize));
+        form.append("chunk_sizes", "128");
       }
       const response = await fetch(withBasePath("/api/train"), {
         method: "POST",
@@ -1101,7 +1056,7 @@ export default function HomePage() {
       for (const item of pendingFiles) {
         form.append("files", item.file, item.file.name);
         form.append("document_types", item.documentType);
-        form.append("chunk_sizes", String(item.chunkSize));
+        form.append("chunk_sizes", "128");
       }
       const response = await fetch(withBasePath("/api/train/increment"), {
         method: "POST",
@@ -1714,81 +1669,11 @@ export default function HomePage() {
                               </button>
                             )}
                           </div>
-                          <div
-                            className="doc-type-row"
-                            role="radiogroup"
-                            aria-label={`Document type for ${item.file.name}`}
-                          >
-                            <div className="doc-type-options">
-                              {DOCUMENT_TYPE_OPTIONS.map((option) => {
-                                const preset = DOCUMENT_TYPE_PRESETS[option];
-                                const selected = item.documentType === option;
-                                return (
-                                  <label
-                                    key={option}
-                                    className={`doc-type-option${selected ? " is-selected" : ""}${
-                                      item.trained || training ? " is-locked" : ""
-                                    }`}
-                                  >
-                                    <input
-                                      type="radio"
-                                      name={`doc-type-${item.id}`}
-                                      value={option}
-                                      checked={selected}
-                                      disabled={item.trained || training}
-                                      onChange={() => setDocumentType(item.id, option)}
-                                    />
-                                    <span>{preset.label}</span>
-                                  </label>
-                                );
-                              })}
-                            </div>
-                            <span className="doc-type-meta">
-                              {chunkWindowSummary(item.documentType, item.chunkSize)}
-                            </span>
-                          </div>
-                          <div
-                            className="doc-type-row chunk-size-row"
-                            role="radiogroup"
-                            aria-label={`Chunk size for ${item.file.name}`}
-                            aria-describedby={pendingFiles.length > 0 ? "chunk-size-note" : undefined}
-                          >
-                            <span className="chunk-size-label">Chunk size</span>
-                            <div className="doc-type-options">
-                              {CHUNK_SIZE_OPTIONS.map((size) => {
-                                const selected = item.chunkSize === size;
-                                return (
-                                  <label
-                                    key={size}
-                                    className={`doc-type-option${selected ? " is-selected" : ""}${
-                                      item.trained || training ? " is-locked" : ""
-                                    }`}
-                                  >
-                                    <input
-                                      type="radio"
-                                      name={`chunk-size-${item.id}`}
-                                      value={size}
-                                      checked={selected}
-                                      disabled={item.trained || training}
-                                      onChange={() => setChunkSize(item.id, size)}
-                                    />
-                                    <span>{size} tokens</span>
-                                  </label>
-                                );
-                              })}
-                            </div>
-                          </div>
                         </li>
                       ))}
                     </ul>
                   )}
                 </div>
-                {pendingFiles.length > 0 ? (
-                  <p id="chunk-size-note" className="hint chunk-size-note">
-                    {CHUNK_SIZE_NOTE}
-                  </p>
-                ) : null}
-
                 <div className={`meter${overLimit ? " over" : ""}`}>
                   <div className="meter-label">
                     <span>
