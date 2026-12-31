@@ -802,6 +802,9 @@ def delete_session_corpus(
     conn.commit()
     if deleted:
         delete_encoder_artifacts(corpus_id, encoder_dir=encoder_dir)
+        from corpusfit.pca_cache import drop_pca_vector_cache
+
+        drop_pca_vector_cache(corpus_id)
     return deleted > 0
 
 
@@ -844,8 +847,11 @@ def prune_expired_session_corpora(
         )
         pruned = int(getattr(cursor, "rowcount", 0) or 0)
     conn.commit()
+    from corpusfit.pca_cache import drop_pca_vector_cache
+
     for corpus_id in expired_ids:
         delete_encoder_artifacts(corpus_id, encoder_dir=encoder_dir)
+        drop_pca_vector_cache(corpus_id)
     return pruned
 
 

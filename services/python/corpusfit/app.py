@@ -63,6 +63,11 @@ from corpusfit.jobs import (
     use_cancel_token,
 )
 from corpusfit.pca import PCAProjection
+from corpusfit.pca_cache import (
+    drop_pca_vector_cache,
+    pca_vector_cache_info,
+    preload_britannica_pca_cache,
+)
 from corpusfit.pages import PAGE_LIMIT, PageLimitError
 from corpusfit.pipeline import (
     ask_collection,
@@ -98,6 +103,19 @@ _STREAM_HEADERS = {
 }
 
 app = FastAPI(title="CorpusFit Python service", version="0.1.0")
+
+
+@app.on_event("startup")
+def _preload_britannica_vectors() -> None:
+    """Load corpus 1 PCA-256 vectors in the background so the first ask is warm."""
+
+    def _run() -> None:
+        try:
+            preload_britannica_pca_cache()
+        except Exception:
+            logger.exception("could not preload Britannica PCA-256 vectors")
+
+    threading.Thread(target=_run, daemon=True, name="pca-cache-preload").start()
 
 # Starlette stops parsing at 1,000 files or fields; allow one file per page,
 # plus one document_types field each and a few routing fields.
@@ -445,6 +463,7 @@ def health() -> dict:
         "manifold_dim": MANIFOLD_DIM,
         "pca_chunk_threshold": default_tiered_chunk_threshold(),
         "encoder_dir": str(ENCODER_DIR),
+        "pca_vector_cache": pca_vector_cache_info(),
         "qwen_reachable": qwen_up,
         "qwen_chat_model": chat_model(),
         "claude": claude,
@@ -494,6 +513,8 @@ def train(payload: TrainRequest) -> dict:
     loss = model.reconstruction_loss(matrix)
     path = encoder_path(ENCODER_DIR, payload.collection_id)
     model.save_encoder(path)
+    if cleaned_id.isdigit():
+        drop_pca_vector_cache(int(cleaned_id))
     return {
         "collection_id": payload.collection_id,
         "embedding_dim": model.input_dim,

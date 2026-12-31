@@ -90,6 +90,9 @@ class _Cursor:
     def fetchall(self):
         return self.cursor.fetchall()
 
+    def fetchmany(self, size=None):
+        return self.cursor.fetchmany(size)
+
     def fetchone(self):
         return self.cursor.fetchone()
 
@@ -215,6 +218,10 @@ class PCAProjectionTests(unittest.TestCase):
 
 class CorpusTestCase(unittest.TestCase):
     def setUp(self) -> None:
+        from corpusfit.pca_cache import drop_pca_vector_cache
+
+        drop_pca_vector_cache()
+        self.addCleanup(drop_pca_vector_cache)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -339,7 +346,7 @@ class PCARetrievalTests(CorpusTestCase):
     def test_small_corpus_searches_every_full_vector(self) -> None:
         query = self.data[7]
         self.db.statements.clear()
-        with patch("corpusfit.retrieve.top_corpus_vector_256_sql", side_effect=AssertionError):
+        with patch("corpusfit.retrieve.top_corpus_vector_256", side_effect=AssertionError):
             result = self.retrieve(query)
         self.assertEqual(result.retrieval_path, EXACT_RETRIEVAL_PATH)
         self.assertEqual(result.candidate_count, len(self.ids))
@@ -375,11 +382,17 @@ class PCARetrievalTests(CorpusTestCase):
         self.assertIsNone(result_to_dict(result)["manifold_threshold"])
         self.assertFalse(any("VEC_DISTANCE_COSINE(chunks.vector_32" in s for s in self.db.statements))
 
-        stored = np.asarray([json.loads(v) for v in self.db.column("vector_256")])
+        from corpusfit.retrieve import QuestionChunk, top_corpus_vector_256_sql
+
         q = self.model.encode(query)[0]
-        scores = stored @ q / (np.linalg.norm(stored, axis=1) * np.linalg.norm(q))
-        order = np.lexsort((np.asarray(self.ids), -scores))
-        self.assertEqual(seen, [self.ids[i] for i in order[:PCA_CANDIDATE_LIMIT]])
+        sql_candidates, _by_id = top_corpus_vector_256_sql(
+            self.db,
+            2,
+            [QuestionChunk("q", 0, query, q)],
+            limit=PCA_CANDIDATE_LIMIT,
+        )
+        self.assertEqual(seen, [chunk_id for chunk_id, _score in sql_candidates])
+        self.assertTrue(any("SELECT chunks.id, chunks.vector_256" in s for s in self.db.statements))
         candidates = set(seen)
         expected = [cid for cid in self._exact_ranking(query) if cid in candidates]
         self.assertEqual([h.chunk_id for h in result.hits], expected[: result.keep_count])

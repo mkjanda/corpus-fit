@@ -663,6 +663,9 @@ def _fit_and_store(
             write_conn.close()
     model.save_encoder(path)
     _remove_legacy_artifacts(root, corpus_id)
+    from corpusfit.pca_cache import drop_pca_vector_cache
+
+    drop_pca_vector_cache(corpus_id)
     stats = metrics.finish(vectors, projected if source is vectors else None)
     return FitResult(
         corpus_id=corpus_id,
