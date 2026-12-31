@@ -4,6 +4,11 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Faster corpus counts and PCA candidate search
+
+- `count_corpus_chunks` now counts fitted chunks from `chunks_document_present`, a covering index on `document_id` plus virtual `vector_256_present` and `vector_32_present` flags. The count still excludes rows with NULL `vector_256`, and the `vector_32` total still counts only rows that also have `vector_256`. Existing databases need `db_schema/chunks_presence.sql`. Until that migration runs, retrieval falls back to the previous clustered count.
+- The PCA top-200 query converts each question-chunk vector once, then orders by `VEC_DISTANCE_COSINE` against those converted vectors. `VEC_FromText` is no longer evaluated inside the `ORDER BY`.
+
 ### Clear corpus with a persistent page allowance
 
 - Added **Clear my corpus** with a confirmation. `DELETE /api/corpus` and `POST /collections/clear` remove the session's documents, chunks, vectors, and PCA file. Corpus `#1` is always refused, and clearing returns HTTP 409 while an embedding job is running.

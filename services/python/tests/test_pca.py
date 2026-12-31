@@ -108,7 +108,9 @@ class FakeCorpusDb:
         self.sql.executescript(
             "CREATE TABLE documents (id INTEGER PRIMARY KEY, corpus_id INTEGER);"
             "CREATE TABLE chunks (id INTEGER PRIMARY KEY, document_id INTEGER, body TEXT,"
-            " metadata TEXT, vector_full BLOB, vector_1500 TEXT, vector_256 TEXT, vector_32 TEXT);"
+            " metadata TEXT, vector_full BLOB, vector_1500 TEXT, vector_256 TEXT, vector_32 TEXT,"
+            " vector_256_present INTEGER GENERATED ALWAYS AS (vector_256 IS NOT NULL) VIRTUAL,"
+            " vector_32_present INTEGER GENERATED ALWAYS AS (vector_32 IS NOT NULL) VIRTUAL);"
         )
         self.statements: list[str] = []
 
@@ -391,6 +393,43 @@ class PCARetrievalTests(CorpusTestCase):
         self.assertEqual(len(by_id), 5)
         scores = [s for _, s in candidates]
         self.assertEqual(scores, sorted(scores, reverse=True))
+        topk_sql = next(sql for sql in self.db.statements if "ORDER BY dist_256" in sql)
+        order_by = topk_sql.split("ORDER BY", 1)[1]
+        self.assertNotIn("VEC_FromText", order_by)
+        self.assertIn("CROSS JOIN (SELECT VEC_FromText(?) AS q0, VEC_FromText(?) AS q1)", topk_sql)
+        self.assertIn("query_vec.q0", topk_sql)
+        self.assertIn("query_vec.q1", topk_sql)
+
+    def test_count_excludes_rows_without_vector_256(self) -> None:
+        from corpusfit.retrieve import count_corpus_chunks
+
+        self.db.sql.execute(
+            "UPDATE chunks SET vector_32 = ? WHERE vector_256 IS NOT NULL",
+            (json.dumps([0.0] * 32),),
+        )
+        self.db.sql.execute(
+            "UPDATE chunks SET vector_256 = NULL, vector_32 = NULL WHERE id IN (?, ?)",
+            (self.ids[0], self.ids[1]),
+        )
+        self.db.sql.execute(
+            "UPDATE chunks SET vector_32 = NULL WHERE id = ?",
+            (self.ids[2],),
+        )
+        total_256, total_32, has_vector_32 = count_corpus_chunks(self.db, 2)
+        fitted = len(self.ids) - 2
+        self.assertEqual(total_256, fitted)
+        self.assertEqual(total_32, fitted - 1)
+        self.assertTrue(has_vector_32)
+        count_sql = self.db.statements[-1]
+        self.assertIn("vector_256_present", count_sql)
+        self.assertIn("vector_32_present", count_sql)
+        self.assertNotIn("vector_256 IS NOT NULL", count_sql)
+
+        query = self.data[7]
+        result = self.retrieve(query, tiered_chunk_threshold=100)
+        self.assertEqual(result.corpus_chunk_count, fitted)
+        self.assertNotIn(self.ids[0], [hit.chunk_id for hit in result.hits])
+        self.assertNotIn(self.ids[1], [hit.chunk_id for hit in result.hits])
 
     def test_degenerate_projection_falls_back_to_exact_search(self) -> None:
         self.db.sql.execute("DELETE FROM chunks")

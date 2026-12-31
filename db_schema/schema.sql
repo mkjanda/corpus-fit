@@ -38,7 +38,10 @@ CREATE TABLE chunks (
   vector_256 VECTOR(256),
   vector_32 VECTOR(32),
   metadata JSON,
+  vector_256_present TINYINT(1) AS (vector_256 IS NOT NULL) VIRTUAL,
+  vector_32_present TINYINT(1) AS (vector_32 IS NOT NULL) VIRTUAL,
   PRIMARY KEY (id),
+  KEY chunks_document_present (document_id, vector_256_present, vector_32_present),
   CONSTRAINT chunks_document
     FOREIGN KEY (document_id)
     REFERENCES documents (id)

@@ -327,6 +327,60 @@ class DropoffTests(unittest.TestCase):
         self.assertEqual(keep_count_from_dropoff(scores), 8)
 
 
+class CountCorpusChunksTests(unittest.TestCase):
+    def test_presence_count_matches_rows_with_and_without_vectors(self) -> None:
+        from corpusfit.retrieve import count_corpus_chunks
+
+        rows = [
+            {
+                "id": 1,
+                "corpus_id": 3,
+                "document_id": 1,
+                "body": "fitted",
+                "metadata": {},
+                "vector_32": _unit(COARSE_DIM, 0),
+                "vector_256": _unit(MANIFOLD_DIM, 0),
+                "vector_full": None,
+                "vector_1500": None,
+            },
+            {
+                "id": 2,
+                "corpus_id": 3,
+                "document_id": 1,
+                "body": "missing 256",
+                "metadata": {},
+                "vector_32": _unit(COARSE_DIM, 0),
+                "vector_256": None,
+                "vector_full": None,
+                "vector_1500": None,
+            },
+            {
+                "id": 3,
+                "corpus_id": 3,
+                "document_id": 1,
+                "body": "missing 32",
+                "metadata": {},
+                "vector_32": None,
+                "vector_256": _unit(MANIFOLD_DIM, 1),
+                "vector_full": None,
+                "vector_1500": None,
+            },
+        ]
+        conn = _FakeMariaDBConnection(rows)
+        self.assertEqual(count_corpus_chunks(conn, 3), (2, 1, True))
+        self.assertIn("vector_256_present", conn.executed_sql[0][0])
+        self.assertNotIn("vector_256 IS NOT NULL", conn.executed_sql[0][0])
+
+        fallback = _FakeMariaDBConnection(rows, has_presence_columns=False)
+        self.assertEqual(count_corpus_chunks(fallback, 3), (2, 1, True))
+        self.assertTrue(
+            any("vector_256 IS NOT NULL" in sql for sql, _params in fallback.executed_sql)
+        )
+
+        missing_32 = _FakeMariaDBConnection(rows, has_vector_32_column=False)
+        self.assertEqual(count_corpus_chunks(missing_32, 3), (2, 0, False))
+
+
 class DatabaseReadTests(unittest.TestCase):
     def test_load_256d_vectors_for_one_corpus(self) -> None:
         raw = json.dumps([0.1] * MANIFOLD_DIM)
@@ -448,6 +502,7 @@ class RetrievePipelineTests(unittest.TestCase):
         sql_256 = cursor.execute.call_args_list[1].args[0]
         sql_1500 = cursor.execute.call_args_list[2].args[0]
         self.assertIn("SELECT COUNT(*)", sql_count)
+        self.assertIn("vector_256_present", sql_count)
         self.assertIn("VEC_ToText(chunks.vector_256)", sql_256)
         self.assertIn("VEC_ToText(chunks.vector_1500)", sql_1500)
         self.assertNotIn(200, cursor.execute.call_args_list[2].args[1])
@@ -473,14 +528,26 @@ class _FakeMariaDBCursor:
         self._rows = []
 
         if "SELECT COUNT(*)" in sql:
-            if "chunks.vector_32" in sql and not self._conn.has_vector_32_column:
+            if (
+                "vector_256_present" in sql or "vector_32_present" in sql
+            ) and not self._conn.has_presence_columns:
+                missing = (
+                    "vector_32_present"
+                    if "vector_32_present" in sql
+                    else "vector_256_present"
+                )
+                raise RuntimeError(f"Unknown column 'chunks.{missing}' in 'field list'")
+            wants_vector_32 = "chunks.vector_32" in sql or "vector_32_present" in sql
+            if "vector_32_present" in sql and not self._conn.has_vector_32_column:
+                raise RuntimeError("Unknown column 'chunks.vector_32_present' in 'field list'")
+            if wants_vector_32 and not self._conn.has_vector_32_column:
                 raise RuntimeError("Unknown column 'chunks.vector_32' in 'field list'")
             total_256 = (
                 self._conn.reported_count_256
                 if self._conn.reported_count_256 is not None
                 else sum(1 for row in self._conn.rows if row["vector_256"] is not None)
             )
-            if "chunks.vector_32" in sql:
+            if wants_vector_32:
                 total_32 = (
                     self._conn.reported_count_32
                     if self._conn.reported_count_32 is not None
@@ -607,12 +674,14 @@ class _FakeMariaDBConnection:
         reported_count_32: int | None = None,
         has_vector_32_column: bool = True,
         has_vector_full_column: bool = True,
+        has_presence_columns: bool = True,
     ) -> None:
         self.rows = rows
         self.reported_count_256 = reported_count_256
         self.reported_count_32 = reported_count_32
         self.has_vector_32_column = has_vector_32_column
         self.has_vector_full_column = has_vector_full_column
+        self.has_presence_columns = has_presence_columns
         self.executed_sql: list[tuple[str, tuple]] = []
 
     def cursor(self) -> _FakeMariaDBCursor:
@@ -732,6 +801,8 @@ class TieredRetrievalCascadeTests(unittest.TestCase):
         # Verify SQL stages ran in order: COUNT -> vector_32 VEC_DISTANCE_COSINE -> vector_256 IN (...) -> full.
         sqls = [sql for sql, _params in conn.executed_sql]
         self.assertIn("SELECT COUNT(*)", sqls[0])
+        self.assertIn("vector_256_present", sqls[0])
+        self.assertIn("vector_32_present", sqls[0])
         self.assertIn("VEC_DISTANCE_COSINE(chunks.vector_32", sqls[1])
         self.assertIn("VEC_DISTANCE_COSINE(chunks.vector_256", sqls[2])
         self.assertIn("WHERE chunks.id IN (", sqls[2])
@@ -1016,6 +1087,77 @@ def _database_available() -> bool:
 
 @unittest.skipUnless(_database_available(), "local MariaDB is not reachable or login failed")
 class LiveDatabaseRetrieveTests(unittest.TestCase):
+    def test_live_count_and_topk_match_clustered_scan(self) -> None:
+        from corpusfit.ingest import _param
+        from corpusfit.retrieve import count_corpus_chunks, top_corpus_vector_256_sql
+
+        conn = connect()
+        try:
+            mark = _param(conn)
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT documents.corpus_id, COUNT(*) "
+                    "FROM documents "
+                    "INNER JOIN chunks ON chunks.document_id = documents.id "
+                    "GROUP BY documents.corpus_id "
+                    "ORDER BY COUNT(*) DESC "
+                    "LIMIT 1"
+                )
+                row = cursor.fetchone()
+                if row is None:
+                    self.skipTest("no corpus chunks")
+                corpus_id = int(row[0])
+                cursor.execute(
+                    "SELECT COUNT(*), SUM(chunks.vector_32 IS NOT NULL) "
+                    "FROM chunks "
+                    "INNER JOIN documents ON documents.id = chunks.document_id "
+                    f"WHERE documents.corpus_id = {mark} "
+                    "AND chunks.vector_256 IS NOT NULL",
+                    (corpus_id,),
+                )
+                expected = cursor.fetchone()
+                cursor.execute(
+                    "SELECT VEC_ToText(vector_256) FROM chunks "
+                    "INNER JOIN documents ON documents.id = chunks.document_id "
+                    f"WHERE documents.corpus_id = {mark} "
+                    "AND chunks.vector_256 IS NOT NULL "
+                    "LIMIT 1",
+                    (corpus_id,),
+                )
+                raw = cursor.fetchone()
+            counted = count_corpus_chunks(conn, corpus_id)
+            self.assertEqual(counted[0], int(expected[0] or 0))
+            if counted[2]:
+                self.assertEqual(counted[1], int(expected[1] or 0))
+            if raw is None:
+                self.skipTest("corpus has no vector_256")
+            vector = np.asarray(json.loads(raw[0]), dtype=np.float64)
+            chunk = QuestionChunk(
+                body="question chunk",
+                offset=0,
+                vector_1500=np.zeros(EMBEDDING_DIM),
+                vector_256=vector,
+            )
+            candidates, _by_id = top_corpus_vector_256_sql(
+                conn, corpus_id, [chunk], limit=20
+            )
+            payload = json.dumps([float(v) for v in vector])
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    "SELECT chunks.id FROM chunks "
+                    "INNER JOIN documents ON documents.id = chunks.document_id "
+                    f"WHERE documents.corpus_id = {mark} "
+                    "AND chunks.vector_256 IS NOT NULL "
+                    "ORDER BY COALESCE(VEC_DISTANCE_COSINE("
+                    f"chunks.vector_256, VEC_FromText({mark})), 3.0), chunks.id "
+                    "LIMIT 20",
+                    (corpus_id, payload),
+                )
+                before_ids = [int(item[0]) for item in cursor.fetchall()]
+            self.assertEqual([chunk_id for chunk_id, _score in candidates], before_ids)
+        finally:
+            conn.close()
+
     def test_retrieve_reads_vectors_when_a_fitted_corpus_exists(self) -> None:
         conn = connect()
         try:
