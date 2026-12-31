@@ -988,6 +988,24 @@ button.danger:hover:not(:disabled) {
   align-self: stretch;
 }
 
+.ask-elapsed {
+  margin: 0.7rem 0 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.35rem 0.55rem;
+  color: var(--accent-text);
+  font-size: 0.98rem;
+  line-height: 1.45;
+}
+
+.ask-elapsed-seconds {
+  font-family: var(--font-mono-stack);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+  color: var(--fg);
+}
+
 /* Answer panel & bounded scroll container */
 .answer-panel {
   display: flex;
