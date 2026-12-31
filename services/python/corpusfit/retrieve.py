@@ -492,55 +492,85 @@ def cosine_meets_threshold(score: float, threshold: float) -> bool:
     return float(score) + COSINE_BOUNDARY_EPS >= float(threshold)
 
 
-def _is_missing_vector_32_error(exc: Exception) -> bool:
+def _is_missing_column_error(exc: Exception, column: str) -> bool:
     message = str(exc).lower()
-    return "vector_32" in message and (
+    return column in message and (
         "unknown column" in message
         or "no such column" in message
         or "does not exist" in message
     )
 
 
-def count_corpus_chunks(conn, corpus_id: int) -> tuple[int, int, bool]:
-    """Return ``(count_with_vector_256, count_with_vector_32, has_vector_32_column)``.
+def _is_missing_vector_32_error(exc: Exception) -> bool:
+    # ``vector_32_present`` contains the text ``vector_32``; keep that miss separate.
+    if _is_missing_column_error(exc, "vector_32_present"):
+        return False
+    return _is_missing_column_error(exc, "vector_32")
 
-    Counts chunks belonging to ``corpus_id`` that have a populated ``vector_256``,
-    and how many of those also have a populated ``vector_32``. Falls back cleanly
-    when an older database has not yet added ``chunks.vector_32``.
-    """
-    mark = _param(conn)
-    sql = (
-        "SELECT COUNT(*), SUM(chunks.vector_32 IS NOT NULL) "
-        "FROM chunks "
-        "INNER JOIN documents ON documents.id = chunks.document_id "
-        f"WHERE documents.corpus_id = {mark} "
-        "AND chunks.vector_256 IS NOT NULL"
+
+def _is_missing_presence_error(exc: Exception) -> bool:
+    return _is_missing_column_error(exc, "vector_256_present") or _is_missing_column_error(
+        exc, "vector_32_present"
     )
-    legacy_sql = (
-        "SELECT COUNT(*) "
-        "FROM chunks "
-        "INNER JOIN documents ON documents.id = chunks.document_id "
-        f"WHERE documents.corpus_id = {mark} "
-        "AND chunks.vector_256 IS NOT NULL"
-    )
-    has_vector_32 = True
-    with conn.cursor() as cursor:
-        try:
-            cursor.execute(sql, (corpus_id,))
-            row = cursor.fetchone()
-        except Exception as exc:
-            if not _is_missing_vector_32_error(exc):
-                raise
-            has_vector_32 = False
-            cursor.execute(legacy_sql, (corpus_id,))
-            row = cursor.fetchone()
+
+
+def _count_row(row, has_vector_32: bool) -> tuple[int, int, bool]:
     if not row:
         return 0, 0, has_vector_32
     total_256 = int(row[0] or 0)
     if not has_vector_32 or len(row) < 2:
         return total_256, 0, has_vector_32
-    total_32 = int(row[1] or 0)
-    return total_256, total_32, True
+    return total_256, int(row[1] or 0), True
+
+
+def count_corpus_chunks(conn, corpus_id: int) -> tuple[int, int, bool]:
+    """Return ``(count_with_vector_256, count_with_vector_32, has_vector_32_column)``.
+
+    Counts chunks belonging to ``corpus_id`` that have a populated ``vector_256``,
+    and how many of those also have a populated ``vector_32``. The preferred
+    query reads those flags from the covering ``chunks_document_present`` index
+    so a question does not open clustered rows. Rows with NULL ``vector_256``
+    stay excluded, and the ``vector_32`` total stays limited to rows that also
+    have ``vector_256``. Falls back to the clustered NULL checks when the
+    presence columns are absent, and to a 256-d-only count when
+    ``chunks.vector_32`` has not been added.
+    """
+    mark = _param(conn)
+    corpus_chunks = (
+        "FROM chunks "
+        "INNER JOIN documents ON documents.id = chunks.document_id "
+        f"WHERE documents.corpus_id = {mark} "
+    )
+    presence_sql = (
+        "SELECT COUNT(*), COALESCE(SUM(chunks.vector_32_present), 0) "
+        + corpus_chunks
+        + "AND chunks.vector_256_present = 1"
+    )
+    clustered_sql = (
+        "SELECT COUNT(*), SUM(chunks.vector_32 IS NOT NULL) "
+        + corpus_chunks
+        + "AND chunks.vector_256 IS NOT NULL"
+    )
+    clustered_sql_256 = (
+        "SELECT COUNT(*) " + corpus_chunks + "AND chunks.vector_256 IS NOT NULL"
+    )
+
+    def run(cursor, sql: str):
+        cursor.execute(sql, (corpus_id,))
+        return cursor.fetchone()
+
+    with conn.cursor() as cursor:
+        try:
+            return _count_row(run(cursor, presence_sql), True)
+        except Exception as exc:
+            if not _is_missing_presence_error(exc):
+                raise
+        try:
+            return _count_row(run(cursor, clustered_sql), True)
+        except Exception as clustered_exc:
+            if not _is_missing_vector_32_error(clustered_exc):
+                raise
+            return _count_row(run(cursor, clustered_sql_256), False)
 
 
 def _vector_json_payloads(matrix: np.ndarray) -> list[str]:
@@ -576,6 +606,25 @@ def _build_cosine_distance_sql(
     ]
     where_expr = f"({' OR '.join(where_terms)})"
     return dist_expr, where_expr
+
+
+def _converted_query_join(query_count: int, mark: str) -> str:
+    """Convert each question vector once in a one-row derived table."""
+    columns = ", ".join(
+        f"VEC_FromText({mark}) AS q{index}" for index in range(query_count)
+    )
+    return f"CROSS JOIN (SELECT {columns}) AS query_vec"
+
+
+def _converted_cosine_distance_sql(column: str, query_count: int) -> str:
+    """Distance against query vectors already converted by ``_converted_query_join``."""
+    if query_count == 1:
+        return f"VEC_DISTANCE_COSINE(chunks.{column}, query_vec.q0)"
+    terms = ", ".join(
+        f"VEC_DISTANCE_COSINE(chunks.{column}, query_vec.q{index})"
+        for index in range(query_count)
+    )
+    return f"LEAST({terms})"
 
 
 def filter_corpus_vector_32_sql(
@@ -759,12 +808,13 @@ def top_corpus_vector_256_sql(
     if not payloads:
         return [], {}
     mark = _param(conn)
-    dist_expr, _unused = _build_cosine_distance_sql("vector_256", len(payloads), mark)
+    dist_expr = _converted_cosine_distance_sql("vector_256", len(payloads))
     sql = (
         "SELECT chunks.id, chunks.document_id, chunks.body, chunks.metadata, "
         f"COALESCE({dist_expr}, {_UNDEFINED_DISTANCE}) AS dist_256 "
         "FROM chunks "
         "INNER JOIN documents ON documents.id = chunks.document_id "
+        f"{_converted_query_join(len(payloads), mark)} "
         f"WHERE documents.corpus_id = {mark} "
         "AND chunks.vector_256 IS NOT NULL "
         f"ORDER BY dist_256, chunks.id LIMIT {mark}"

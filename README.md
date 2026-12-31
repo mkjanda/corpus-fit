@@ -110,6 +110,8 @@ Consumed pages are stored in the `page_usage` table under the same session and c
 
 On an existing database whose application user cannot create tables, run `sudo mariadb corpus_fit < db_schema/page_usage.sql` before deploying.
 
+Existing databases also need the covering retrieval-count index: `sudo mariadb corpus_fit < db_schema/chunks_presence.sql`. That adds virtual `vector_256_present` and `vector_32_present` columns and `chunks_document_present`. Until it is applied, question retrieval keeps the previous clustered chunk count.
+
 Each session and each client IP may run one embedding job at a time. Closing the tab or losing the connection cancels the job before its next embedding batch and discards the partial work. Behind nginx, keep Next.js bound to `127.0.0.1` and forward `X-Real-IP`; forwarded headers from any non-loopback peer are ignored. People who share one public IP share this limit.
 
 ## Status
@@ -152,7 +154,7 @@ Copy `.env.example` to `.env.local` and fill in local values. Do not commit secr
 
 The Python service reads these settings from the process environment, then from repo-root `.env.local`, then from `.env`. A process environment value wins over the file. Local Qwen stays on `http://127.0.0.1:11434` (CorpusFit refuses any non-local host or non-11434 port for Qwen). Voyage requests go only to `https://api.voyageai.com/v1/embeddings`, and Claude requests go only to `https://api.anthropic.com/v1/messages`.
 
-Apply `db_schema/schema.sql` to MariaDB 11.7 or later when initializing a fresh database. Existing databases created from an earlier schema are migrated automatically on first ingest via `ALTER TABLE documents ADD COLUMN IF NOT EXISTS page_count ...` and `ALTER TABLE chunks ADD COLUMN IF NOT EXISTS vector_full MEDIUMBLOB` (instant metadata-only DDL in MariaDB InnoDB), or you can run `ALTER TABLE chunks ADD COLUMN IF NOT EXISTS vector_full MEDIUMBLOB;` manually.
+Apply `db_schema/schema.sql` to MariaDB 11.7 or later when initializing a fresh database. Existing databases created from an earlier schema are migrated automatically on first ingest via `ALTER TABLE documents ADD COLUMN IF NOT EXISTS page_count ...` and `ALTER TABLE chunks ADD COLUMN IF NOT EXISTS vector_full MEDIUMBLOB` (instant metadata-only DDL in MariaDB InnoDB), or you can run `ALTER TABLE chunks ADD COLUMN IF NOT EXISTS vector_full MEDIUMBLOB;` manually. Apply `db_schema/chunks_presence.sql` on an existing database so each question can count fitted chunks from a covering index.
 
 Next.js (from the repository root):
 
