@@ -4,6 +4,10 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### Ask elapsed-time counter
+
+- The ask panel shows a visible elapsed-time counter while a question is being answered. It starts when **Ask** is pressed, updates about once a second, and is removed when the answer arrives or the request fails. The counter stays in the ask area when the app is served under `/corpusfit`.
+
 ### Faster corpus counts and PCA candidate search
 
 - `count_corpus_chunks` now counts fitted chunks from `chunks_document_present`, a covering index on `document_id` plus virtual `vector_256_present` and `vector_32_present` flags. The count still excludes rows with NULL `vector_256`, and the `vector_32` total still counts only rows that also have `vector_256`. Existing databases need `db_schema/chunks_presence.sql`. Until that migration runs, retrieval falls back to the previous clustered count.

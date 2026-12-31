@@ -2,8 +2,10 @@
 
 import { DragEvent, FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import AnswerMarkdown from "@/app/components/AnswerMarkdown";
+import AskElapsedTimer from "@/app/components/AskElapsedTimer";
 import DeveloperLog from "@/app/components/DeveloperLog";
 import EmbeddingProgressBar from "@/app/components/EmbeddingProgressBar";
+import { ASK_ELAPSED_TICK_MS, elapsedAskSeconds } from "@/lib/ask-timer";
 import { withBasePath } from "@/lib/base-path";
 import {
   FILE_INPUT_ACCEPT,
@@ -268,6 +270,8 @@ export default function HomePage() {
   const [answeredModel, setAnsweredModel] = useState<string | null>(null);
   const [question, setQuestion] = useState("");
   const [asking, setAsking] = useState(false);
+  const [askElapsedSeconds, setAskElapsedSeconds] = useState(0);
+  const askStartedAt = useRef<number | null>(null);
   const [answer, setAnswer] = useState("");
   const [answerIsMarkdown, setAnswerIsMarkdown] = useState(false);
   const [hits, setHits] = useState<Hit[]>([]);
@@ -369,6 +373,20 @@ export default function HomePage() {
     return () => window.removeEventListener("focus", onFocus);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    if (!asking) {
+      askStartedAt.current = null;
+      setAskElapsedSeconds(0);
+      return;
+    }
+    const started = askStartedAt.current ?? Date.now();
+    askStartedAt.current = started;
+    const tick = () => setAskElapsedSeconds(elapsedAskSeconds(started, Date.now()));
+    tick();
+    const timerId = window.setInterval(tick, ASK_ELAPSED_TICK_MS);
+    return () => window.clearInterval(timerId);
+  }, [asking]);
 
   useEffect(() => {
     if (booted.current) {
@@ -1294,6 +1312,8 @@ export default function HomePage() {
         ? `${BRITANNICA_CORPUS_LABEL} (corpus #${BRITANNICA_CORPUS_ID})`
         : `collection ${trainedCorpusId}`;
 
+    askStartedAt.current = Date.now();
+    setAskElapsedSeconds(0);
     setAsking(true);
     setAnswer("");
     setHits([]);
@@ -2053,6 +2073,7 @@ export default function HomePage() {
                     </button>
                   </div>
                 </form>
+                {asking ? <AskElapsedTimer seconds={askElapsedSeconds} /> : null}
                 {!canAskQuestion(quota.used, quota.limit) ? (
                   <p className="banner warn" role="status">
                     You have used all {QUESTION_DAILY_LIMIT} questions for today.
