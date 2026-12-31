@@ -497,7 +497,7 @@ class RetrievalStatsTests(unittest.TestCase):
         with (
             patch("corpusfit.retrieve.count_corpus_chunks", return_value=(1_000, 0, True)),
             patch(
-                "corpusfit.retrieve.top_corpus_vector_256_sql",
+                "corpusfit.retrieve.top_corpus_vector_256",
                 return_value=(candidates, {i: (1, "b", None) for i, _ in candidates}),
             ),
         ):

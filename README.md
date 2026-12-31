@@ -251,7 +251,7 @@ python -m corpusfit.retrieve --corpus-id 1 --question "What is a piston?"
 
 The question is chunked with the same rules as documents, embedded with the active provider (Voyage AI or local Qwen), and projected through `{corpus_id}.npz`. Live retrieval depends on the corpus's fitted chunk count (`TIERED_CHUNK_THRESHOLD = 10,000`, overridable via `CORPUSFIT_TIERED_CHUNK_THRESHOLD`):
 
-- **Corpora with `> 10,000` chunks**: take the 200 chunks with the highest PCA-256 cosine in MariaDB, with no cutoff, and re-rank them by full-vector cosine.
+- **Corpora with `> 10,000` chunks**: take the 200 chunks with the highest PCA-256 cosine from vectors kept in the Python process, with no cutoff, and re-rank them by full-vector cosine. The 256-d matrix is loaded once per corpus (corpus `#1` is loaded when the Python service starts) and dropped after that corpus is trained, incrementally trained, cleared, or expired.
 - **Corpora with `<= 10,000` chunks**: score every full vector exactly.
 
 The training panel shows which of these applies. Before training, `/chunk-counts` counts the chunks of each uploaded document at 128 tokens, and the estimate assumes that size. After training, the panel shows the actual chunk count.

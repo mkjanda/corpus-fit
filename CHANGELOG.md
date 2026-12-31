@@ -4,6 +4,11 @@ All notable changes to CorpusFit are recorded here.
 
 ## Unreleased
 
+### In-memory PCA-256 candidate search
+
+- Large PCA collections keep each corpus's `vector_256` matrix in the Python process and score the top 200 candidates there. Questions no longer read `chunks.vector_256` from MariaDB after the first load. The existing full-vector rerank still reads `vector_full` / `vector_1500` for those 200 rows only.
+- The Python service loads corpus `#1` at startup when MariaDB is reachable. The cache is dropped when a corpus is trained, incrementally trained, cleared, or expired. Britannica's 133,177 chunks occupy about 140 MB as 256-d float32.
+
 ### Fixed 128-token training for new user documents
 
 - Removed the Narrative, Web Page, and Analytical radios and the 128/512 chunk-size radios from the upload panel. New user documents train at 128 tokens with the existing 25% overlap.

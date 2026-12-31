@@ -8,7 +8,8 @@ embeddings through ``{corpus_id}.npz``.
 With a PCA-256 projection:
 
 - **More than 10,000 chunks**: take the 200 chunks closest to the question by
-  PCA-256 cosine, then rerank them by full-vector cosine.
+  PCA-256 cosine, scored from vectors kept in the Python process, then rerank
+  them by full-vector cosine.
 - **10,000 chunks or fewer**: search every full vector directly and exactly.
 
 Both paths keep the top hits chosen by ``keep_count_from_dropoff``.
@@ -68,6 +69,10 @@ from corpusfit.fit import (
     parse_vector,
 )
 from corpusfit.ingest import IngestError, _param, connect
+from corpusfit.pca_cache import (
+    get_pca_vector_cache,
+    top_cached_pca_candidates,
+)
 from corpusfit.metrics import (
     finalize_retrieval_stats,
     full_score_stats,
@@ -841,6 +846,62 @@ def top_corpus_vector_256_sql(
     return kept, by_id
 
 
+def load_chunk_passages(
+    conn, chunk_ids: Sequence[int]
+) -> dict[int, tuple[int, str, dict | None]]:
+    """Read document id, body, and metadata for the PCA candidate ids."""
+    if not chunk_ids:
+        return {}
+    mark = _param(conn)
+    ordered_ids = [int(chunk_id) for chunk_id in chunk_ids]
+    found: dict[int, tuple[int, str, dict | None]] = {}
+    with conn.cursor() as cursor:
+        for start in range(0, len(ordered_ids), SQL_ID_BATCH_SIZE):
+            batch = ordered_ids[start : start + SQL_ID_BATCH_SIZE]
+            placeholders = ", ".join(mark for _ in batch)
+            sql = (
+                "SELECT chunks.id, chunks.document_id, chunks.body, chunks.metadata "
+                "FROM chunks "
+                f"WHERE chunks.id IN ({placeholders}) "
+                "ORDER BY chunks.id"
+            )
+            cursor.execute(sql, tuple(batch))
+            for chunk_id, document_id, body, metadata in cursor.fetchall():
+                found[int(chunk_id)] = (
+                    int(document_id),
+                    "" if body is None else str(body),
+                    _parse_metadata(metadata),
+                )
+    missing = [cid for cid in ordered_ids if cid not in found]
+    if missing:
+        raise RetrieveError(
+            "candidate chunks are missing passage text: "
+            + ", ".join(str(chunk_id) for chunk_id in missing)
+        )
+    return found
+
+
+def top_corpus_vector_256(
+    conn,
+    corpus_id: int,
+    question_chunks: Sequence[QuestionChunk],
+    limit: int = PCA_CANDIDATE_LIMIT,
+) -> tuple[list[tuple[int, float]], dict[int, tuple[int, str, dict | None]]]:
+    """Return the ``limit`` chunks closest to the question by cached PCA-256 cosine.
+
+    The 256-d matrix is loaded once per corpus and reused. Passage text is
+    still read from MariaDB for the surviving ids. Ranking matches
+    ``top_corpus_vector_256_sql``.
+    """
+    query_matrix = np.vstack([chunk.vector_256 for chunk in question_chunks])
+    cache = get_pca_vector_cache(conn, corpus_id)
+    kept = top_cached_pca_candidates(cache, query_matrix, limit=limit)
+    if not kept:
+        return [], {}
+    by_id = load_chunk_passages(conn, [chunk_id for chunk_id, _score in kept])
+    return kept, by_id
+
+
 def load_corpus_chunks(
     conn, corpus_id: int
 ) -> tuple[list[int], dict[int, tuple[int, str, dict | None]]]:
@@ -1291,7 +1352,7 @@ def _retrieve_pca(
         stats["search_mode"] = "pca256_topk"
         stats["candidate_limit_256"] = PCA_CANDIDATE_LIMIT
         with timed(stats, "topk_256"):
-            candidates, by_id = top_corpus_vector_256_sql(
+            candidates, by_id = top_corpus_vector_256(
                 conn, corpus_id, question_chunks, limit=PCA_CANDIDATE_LIMIT
             )
         if candidates:
@@ -1345,7 +1406,7 @@ def retrieve(
     For a PCA-256 projection:
 
     - ``chunk_count > tiered_chunk_threshold`` (default 10,000):
-      top 200 chunks by PCA-256 cosine -> full-vector ranking.
+      top 200 chunks by in-memory PCA-256 cosine -> full-vector ranking.
     - ``chunk_count <= tiered_chunk_threshold``: exact full-vector search.
 
     ``manifold_threshold``, ``coarse_threshold``, ``tiered_manifold_threshold``,
